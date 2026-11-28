@@ -1,5 +1,5 @@
-use super::*;
 use super::phase_profiles::*;
+use super::*;
 
 fn first_f32_bits_mismatch(expected: &[f32], actual: &[f32]) -> Option<usize> {
     expected

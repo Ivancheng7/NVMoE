@@ -45,6 +45,7 @@ jobs:
           install: >-
             make
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libgomp
 
       - if: matrix.os == 'macos-latest'
         run: brew install libomp
