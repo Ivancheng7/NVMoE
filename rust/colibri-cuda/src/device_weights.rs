@@ -246,76 +246,6 @@ impl LayerDeviceWeights {
     }
 }
 
-/// MTP reuses the ordinary device weight layout only for the kernels that
-/// consume the identical fixed tensors.  Its ratio-0 attention state is
-/// `MtpDraftState`; the zero-length compressor fields are unreachable guards,
-/// not a second persistent state.
-pub(crate) fn upload_mtp_draft_weights(
-    module: &kernels::LoadedModule,
-    stream: &CudaStream,
-    host: &v4_state::MtpDraftWeights,
-) -> Result<LayerDeviceWeights, Box<dyn Error>> {
-    let raw_wo_a = DeviceBuffer::from_host(stream, &host.wo_a.weight)?;
-    let mut wo_a = DeviceBuffer::zeroed(stream, raw_wo_a.len())?;
-    launch_e4m3fn_to_bf16(module, stream, &raw_wo_a, &mut wo_a)?;
-    drop(raw_wo_a);
-    Ok(LayerDeviceWeights {
-        spec: &v4_spec::PRO,
-        layer: v4_state::V4_LAYER_COUNT,
-        compression_ratio: v4_state::CompressionRatio::Hca128,
-        hc_attn_fn: DeviceBuffer::from_host(stream, &host.hc_attn_fn)?,
-        hc_attn_base: DeviceBuffer::from_host(stream, &host.hc_attn_base)?,
-        hc_attn_scale: DeviceBuffer::from_host(stream, &host.hc_attn_scale)?,
-        attn_norm: DeviceBuffer::from_host(stream, &host.attn_norm)?,
-        wq_a: DeviceFp8Matrix::new(stream, &host.wq_a.matrix)?,
-        q_norm: DeviceBuffer::from_host(stream, &host.wq_a.norm)?,
-        wq_b: DeviceFp8Matrix::new(stream, &host.wq_b)?,
-        wkv: DeviceFp8Matrix::new(stream, &host.wkv.matrix)?,
-        kv_norm: DeviceBuffer::from_host(stream, &host.wkv.norm)?,
-        compressor_wkv: DeviceBuffer::zeroed(stream, 0)?,
-        compressor_wgate: DeviceBuffer::zeroed(stream, 0)?,
-        compressor_ape: DeviceBuffer::zeroed(stream, 0)?,
-        compressor_norm: DeviceBuffer::zeroed(stream, 0)?,
-        indexer: None,
-        attn_sink: DeviceBuffer::from_host(stream, &host.attn_sink)?,
-        wo_a,
-        wo_b: DeviceFp8Matrix::new(stream, &host.wo_b)?,
-        hc_ffn_fn: DeviceBuffer::from_host(stream, &host.hc_ffn_fn)?,
-        hc_ffn_base: DeviceBuffer::from_host(stream, &host.hc_ffn_base)?,
-        hc_ffn_scale: DeviceBuffer::from_host(stream, &host.hc_ffn_scale)?,
-        ffn_norm: DeviceBuffer::from_host(stream, &host.ffn_norm)?,
-        gate: DeviceBuffer::from_host(stream, &host.gate)?,
-        router_bias: DeviceBuffer::from_host(stream, &host.router_bias)?,
-        hash_router: false,
-        shared_w1: DeviceFp8Matrix::new(stream, &host.shared.w1)?,
-        shared_w2: DeviceFp8Matrix::new(stream, &host.shared.w2)?,
-        shared_w3: DeviceFp8Matrix::new(stream, &host.shared.w3)?,
-    })
-}
-
-pub(crate) struct MtpDraftPrefixDeviceWeights {
-    pub(crate) hc_attn_fn: DeviceBuffer<f32>,
-    pub(crate) hc_attn_base: DeviceBuffer<f32>,
-    pub(crate) hc_attn_scale: DeviceBuffer<f32>,
-    pub(crate) attn_norm: DeviceBuffer<u16>,
-    pub(crate) wkv: DeviceFp8Matrix,
-    pub(crate) kv_norm: DeviceBuffer<u16>,
-}
-
-pub(crate) fn upload_mtp_draft_prefix_weights(
-    stream: &CudaStream,
-    host: &v4_state::MtpDraftPrefixWeights,
-) -> Result<MtpDraftPrefixDeviceWeights, Box<dyn Error>> {
-    Ok(MtpDraftPrefixDeviceWeights {
-        hc_attn_fn: DeviceBuffer::from_host(stream, &host.hc_attn_fn)?,
-        hc_attn_base: DeviceBuffer::from_host(stream, &host.hc_attn_base)?,
-        hc_attn_scale: DeviceBuffer::from_host(stream, &host.hc_attn_scale)?,
-        attn_norm: DeviceBuffer::from_host(stream, &host.attn_norm)?,
-        wkv: DeviceFp8Matrix::new(stream, &host.wkv.matrix)?,
-        kv_norm: DeviceBuffer::from_host(stream, &host.wkv.norm)?,
-    })
-}
-
 pub(crate) struct LoadedLayerRuntime {
     pub(crate) weights: LayerDeviceWeights,
     pub(crate) expert_shard: safetensors::ShardFile,
@@ -327,41 +257,10 @@ pub(crate) struct RawLoadedLayerRuntime {
     pub(crate) resident_bytes: usize,
 }
 
-pub(crate) struct RawDecodedLayerHost {
-    pub(crate) host: DecodedLayerHost,
-    pub(crate) wo_a_raw: Vec<u8>,
-    pub(crate) resident_bytes: usize,
-}
-
 pub(crate) struct DecodedLayerHost {
     pub(crate) state: v4_state::LayerStateWeights,
     pub(crate) projections: v4_state::L0Fp8Projections,
     pub(crate) tail: v4_state::L0TailWeights,
-}
-
-pub(crate) fn drop_request_hash_ids_before_fixed_retention(
-    router: &mut v4_state::LayerRouterWeights,
-    request_rows: usize,
-) -> Result<usize, Box<dyn Error>> {
-    let v4_state::LayerRouterWeights::Hash { ids } = router else {
-        return Ok(0);
-    };
-    let expected = request_rows
-        .checked_mul(v4_router::V4_TOPK)
-        .ok_or("fixed-retention hash-row count overflow")?;
-    if ids.len() != expected {
-        return Err(format!(
-            "fixed-retention hash IDs have {} values, expected {expected}",
-            ids.len()
-        )
-        .into());
-    }
-    let removed_bytes = ids
-        .len()
-        .checked_mul(std::mem::size_of::<i64>())
-        .ok_or("fixed-retention hash-ID byte count overflow")?;
-    ids.clear();
-    Ok(removed_bytes)
 }
 
 /// 把宿主负载拷进已有的设备缓冲。长度不一致直接报错，不静默读旧数据——槽位是

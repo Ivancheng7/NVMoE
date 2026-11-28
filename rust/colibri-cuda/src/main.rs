@@ -4,7 +4,7 @@
 #![recursion_limit = "256"]
 #![feature(core_float_math)]
 
-#[allow(dead_code)] // wired into model dispatch after the current CUDA smoke phase
+#[allow(dead_code)]
 mod cublas_exact;
 mod safetensors;
 mod v4_certified;
@@ -19,7 +19,7 @@ mod v4_state;
 mod v4_tilelang_ref;
 mod v4_tokenizer;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::io::Write;
 
@@ -29,17 +29,6 @@ use cuda_device::{DisjointSlice, SharedArray, cuda_module, device, kernel, threa
 const CERTIFIED_HEAD_NONFINITE: u32 = 1;
 const CERTIFIED_HEAD_SUBNORMAL: u32 = 2;
 const CERTIFIED_HEAD_OVERFLOW: u32 = 4;
-const CERTIFIED_HEAD_INTERVAL_INVALID: u32 = 8;
-const CERTIFIED_HEAD_ALL_CANDIDATES: u32 = 16;
-const CERTIFIED_HEAD_RUNTIME_ERROR: u32 = 32;
-
-const CERTIFIED_ARGMAX_CHUNK_ROWS: usize = 1_024;
-const CERTIFIED_ARGMAX_DEVICE_TEMP_BYTES: usize = v4_state::HIDDEN * 2
-    + CERTIFIED_ARGMAX_CHUNK_ROWS * v4_state::HIDDEN * 2
-    + CERTIFIED_ARGMAX_CHUNK_ROWS * (std::mem::size_of::<f32>() * 2 + std::mem::size_of::<u32>());
-const CERTIFIED_ARGMAX_HOST_TEMP_BYTES: usize = CERTIFIED_ARGMAX_CHUNK_ROWS * v4_state::HIDDEN * 4
-    + v4_state::VOCAB * (std::mem::size_of::<f32>() * 3)
-    + v4_state::HIDDEN * (std::mem::size_of::<f32>() * 2 + std::mem::size_of::<u16>() * 2);
 
 // TileLang's four-lane xor reduction is (0 + 2) + (1 + 3), not a left fold.
 macro_rules! tilelang_sum4 {
@@ -54,8 +43,6 @@ macro_rules! tilelang_sum4 {
 
 // Business modules extracted from this file. Keep them after the
 // tilelang_sum4 macro so its textual scope still covers them.
-#[allow(dead_code)]
-mod argmax_records;
 mod artifacts;
 mod attention_device_chain;
 mod b2_generate;
@@ -68,28 +55,16 @@ mod expert_slices;
 mod expert_slot;
 mod final_head;
 mod fixed_host_cache;
-#[allow(dead_code)]
-mod fixed_layer_cache;
-#[allow(dead_code)]
-mod fixed_layer_planning;
 mod fixed_layer_slot;
 mod fixed_prefetch;
 mod flash_arms;
 mod generate;
-#[allow(dead_code)]
-mod host_provenance;
 mod l0_bench;
 mod launch_wrappers;
 mod layer_loading;
 mod layer_ops;
 mod layer_rows;
 mod loopback_wire;
-#[allow(dead_code)]
-mod mtp1_draft;
-#[allow(dead_code)]
-mod mtp1_l0;
-#[allow(dead_code)]
-mod mtp1_resources;
 mod phase_profiles;
 #[allow(dead_code)]
 mod qd4;
@@ -100,15 +75,9 @@ mod qd4_routed;
 mod run_records;
 mod slice_checks;
 #[allow(dead_code)]
-mod state_audit;
-#[allow(dead_code)]
-mod stationary_lifecycle;
-#[allow(dead_code)]
 mod v4_loopback;
 
 // Keep the existing call sites in this file working after the moves.
-#[allow(unused_imports)]
-use argmax_records::*;
 use artifacts::*;
 use attention_device_chain::*;
 use b2_generate::*;
@@ -120,28 +89,15 @@ use env_flags::*;
 use expert_slices::*;
 use expert_slot::*;
 use final_head::*;
-#[allow(unused_imports)]
-use fixed_layer_cache::*;
-#[allow(unused_imports)]
-use fixed_layer_planning::*;
 use fixed_prefetch::*;
 use flash_arms::*;
 use generate::*;
-#[allow(unused_imports)]
-use host_provenance::*;
 use l0_bench::*;
 use launch_wrappers::*;
 use layer_loading::*;
 use layer_ops::*;
 use layer_rows::*;
 use loopback_wire::*;
-#[allow(unused_imports)]
-use mtp1_draft::*;
-#[allow(unused_imports)]
-use mtp1_l0::*;
-#[allow(unused_imports)]
-use mtp1_resources::*;
-use phase_profiles::*;
 #[allow(unused_imports)]
 use qd4::*;
 #[allow(unused_imports)]
@@ -150,10 +106,6 @@ use qd4_gates::*;
 use qd4_routed::*;
 use run_records::*;
 use slice_checks::*;
-#[allow(unused_imports)]
-use state_audit::*;
-#[allow(unused_imports)]
-use stationary_lifecycle::*;
 #[allow(unused_imports)]
 use v4_loopback::*;
 

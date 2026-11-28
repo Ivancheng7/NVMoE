@@ -1325,3 +1325,386 @@ pub(crate) unsafe fn launch_v4_fp8_matvec(
     }?;
     Ok(())
 }
+
+pub(crate) fn run_k2_p0_host_contract() -> Result<u64, Box<dyn Error>> {
+    type HostState = (
+        v4_state::V4KvCache,
+        [u32; v4_state::HC],
+        v4_state::V4CompressorState,
+        Option<v4_state::V4CompressorState>,
+    );
+
+    fn exact(left: &HostState, right: &HostState) -> bool {
+        left.0.bits_equal(&right.0)
+            && left.1 == right.1
+            && left.2.bits_equal(&right.2)
+            && match (&left.3, &right.3) {
+                (Some(left), Some(right)) => left.bits_equal(right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    fn projected(width: usize, marker: f32) -> v4_state::CompressorPrepared {
+        v4_state::CompressorPrepared {
+            kv_f32: vec![marker; width],
+            score_f32: vec![marker + 8.0; width],
+            score_plus_ape_f32: vec![marker + 16.0; width],
+        }
+    }
+
+    fn apply(
+        state: &mut HostState,
+        ratio: usize,
+        start_pos: usize,
+        marker: u16,
+    ) -> Result<(), Box<dyn Error>> {
+        let row = vec![v4_router::f32_to_bf16_rne(marker as f32); v4_state::Q_HEAD_DIM];
+        state.0 = state.0.prepare_decode_row(&row, start_pos)?;
+        if start_pos
+            .checked_add(1)
+            .ok_or("K2 host position overflow")?
+            .is_multiple_of(ratio)
+        {
+            let compressed =
+                vec![v4_router::f32_to_bf16_rne((marker + 32) as f32); v4_state::Q_HEAD_DIM];
+            state.0 = state
+                .0
+                .prepare_compressed_row(&compressed, start_pos / ratio)?;
+        }
+        state.1[0] = state.1[0].wrapping_mul(17).wrapping_add(marker as u32);
+        let width = if ratio == 4 { 4 } else { 2 };
+        state.2 = state
+            .2
+            .prepare_decode_row(&projected(width, marker as f32), start_pos)?;
+        if let Some(indexer) = &state.3 {
+            state.3 =
+                Some(indexer.prepare_decode_row(&projected(2, marker as f32 + 64.0), start_pos)?);
+        }
+        Ok(())
+    }
+
+    fn boundary(ratio: usize, start_pos: usize) -> Result<HostState, Box<dyn Error>> {
+        let base = (
+            v4_state::V4KvCache::new(),
+            [0; v4_state::HC],
+            v4_state::V4CompressorState::new_decode(ratio, 2)?,
+            if ratio == 4 {
+                Some(v4_state::V4CompressorState::new_decode(4, 1)?)
+            } else {
+                None
+            },
+        );
+        let mut sequential0 = base.clone();
+        apply(&mut sequential0, ratio, start_pos, 3)?;
+        let mut sequential1 = sequential0.clone();
+        apply(&mut sequential1, ratio, start_pos + 1, 5)?;
+        let validated = v4_state::K2Prepared::prepare(
+            &base,
+            |state| apply(state, ratio, start_pos, 3),
+            |state| apply(state, ratio, start_pos + 1, 5),
+        )?
+        .validate([&sequential0, &sequential1], [7, 11], [7, 11], exact)?;
+        if validated.accepted_rows() != 2 {
+            return Err("K2 host full-accept prefix changed".into());
+        }
+        let mut authoritative = base;
+        validated.commit_prefix(&mut authoritative, 2, exact)?;
+        if !exact(&authoritative, &sequential1) {
+            return Err("K2 host commit differs from sequential S=1".into());
+        }
+        Ok(authoritative)
+    }
+
+    fn hash_state(state: &HostState, mut hash: u64) -> u64 {
+        for &bits in state.0.as_slice() {
+            for byte in bits.to_le_bytes() {
+                hash = (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        for &value in &state.1 {
+            for byte in value.to_le_bytes() {
+                hash = (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        for compressor in std::iter::once(&state.2).chain(state.3.iter()) {
+            for &value in compressor.kv().iter().chain(compressor.score()) {
+                for byte in value.to_bits().to_le_bytes() {
+                    hash = (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+                }
+            }
+        }
+        hash
+    }
+
+    let ratio4 = boundary(4, 3)?;
+    let ratio128 = boundary(128, 127)?;
+    let mut hash = hash_state(&ratio4, 0xcbf2_9ce4_8422_2325);
+    hash = hash_state(&ratio128, hash);
+
+    let execution_order = [6_u16, 3, 1, 5, 2, 4];
+    let contributions: Vec<_> = execution_order
+        .iter()
+        .map(|&expert| (expert, vec![expert as f32 / 8.0; v4_expert::V4_HIDDEN]))
+        .collect();
+    let routed: Vec<_> = contributions
+        .iter()
+        .map(|(expert, values)| (*expert, values.as_slice()))
+        .collect();
+    let shared = vec![2.0_f32; v4_expert::V4_HIDDEN];
+    let canonical = v4_expert::reduce_moe_canonical(&routed, &shared)?;
+    for bits in canonical {
+        for byte in bits.to_le_bytes() {
+            hash = (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    Ok(hash)
+}
+
+pub(crate) fn run_real_v4_compressor_slice_if_available(
+    module: &kernels::LoadedModule,
+    stream: &std::sync::Arc<CudaStream>,
+) -> Result<(), Box<dyn Error>> {
+    let root = v4_model_dir()?;
+    let fixture = v4_state::fp8_projection_fixture()?;
+    let weights = v4_state::load_compressor_weights(&root)?;
+    if weights.range_bytes != 14_942_208 {
+        return Err("V4 Compressor pinned source range changed".into());
+    }
+    let prepared = v4_state::prepare_compressor_cpu(&fixture.input_bf16, &weights)?;
+    let exact = |left: &[f32], right: &[f32]| {
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(left, right)| left.to_bits() == right.to_bits())
+    };
+    let prepared_exact = |kv: &[f32], score: &[f32], score_plus_ape: &[f32]| {
+        kv.iter()
+            .chain(score)
+            .chain(score_plus_ape)
+            .all(|value| value.is_finite())
+            && exact(kv, &fixture.compressor_kv_f32)
+            && exact(score, &fixture.compressor_score_f32)
+            && exact(score_plus_ape, &fixture.compressor_score_plus_ape_f32)
+    };
+    if !prepared_exact(
+        &prepared.kv_f32,
+        &prepared.score_f32,
+        &prepared.score_plus_ape_f32,
+    ) {
+        return Err("V4 Compressor CPU prepare exact gate failed".into());
+    }
+
+    let input = DeviceBuffer::from_host(stream, &fixture.input_bf16)?;
+    let wkv = DeviceBuffer::from_host(stream, &weights.wkv_bf16)?;
+    let wgate = DeviceBuffer::from_host(stream, &weights.wgate_bf16)?;
+    let ape = DeviceBuffer::from_host(stream, &weights.ape_f32)?;
+    let mut kv = DeviceBuffer::<f32>::zeroed(stream, prepared.kv_f32.len())?;
+    let mut score = DeviceBuffer::<f32>::zeroed(stream, prepared.score_f32.len())?;
+    let mut score_plus_ape =
+        DeviceBuffer::<f32>::zeroed(stream, prepared.score_plus_ape_f32.len())?;
+    // SAFETY: the fixed launch and all seven buffers satisfy the kernel's
+    // complete L0 start_pos=0 shapes; every thread owns one output element.
+    unsafe {
+        module.compressor_v4_bf16_f32(
+            stream,
+            LaunchConfig::for_num_elems(u32::try_from(kv.len())?),
+            &input,
+            &wkv,
+            &wgate,
+            &ape,
+            &mut kv,
+            &mut score,
+            &mut score_plus_ape,
+            0,
+            u32::try_from(v4_state::HIDDEN)?,
+            u32::try_from(v4_state::Q_HEAD_DIM)?,
+            u32::try_from(v4_state::COMPRESS_RATIO)?,
+        )?;
+    }
+    let kv_host = kv.to_host_vec(stream)?;
+    let score_host = score.to_host_vec(stream)?;
+    let score_plus_ape_host = score_plus_ape.to_host_vec(stream)?;
+    let (kv_mismatches, _) = report_v4_state_f32(
+        "Compressor kv GPU/fixture",
+        &kv_host,
+        &fixture.compressor_kv_f32,
+    );
+    let (score_mismatches, _) = report_v4_state_f32(
+        "Compressor score GPU/fixture",
+        &score_host,
+        &fixture.compressor_score_f32,
+    );
+    let (score_ape_mismatches, _) = report_v4_state_f32(
+        "Compressor score+ape GPU/fixture",
+        &score_plus_ape_host,
+        &fixture.compressor_score_plus_ape_f32,
+    );
+    if kv_mismatches != 0
+        || score_mismatches != 0
+        || score_ape_mismatches != 0
+        || !prepared_exact(&kv_host, &score_host, &score_plus_ape_host)
+    {
+        return Err("V4 Compressor GPU prepare exact gate failed before state write".into());
+    }
+
+    let write_elements = v4_state::preflight_compressor_commit(
+        fixture.compressor_kv_state_initial_f32.len(),
+        fixture.compressor_score_state_initial_f32.len(),
+        kv.len(),
+        score_plus_ape.len(),
+        1,
+        0,
+        v4_state::IDS.len(),
+        v4_state::COMPRESS_RATIO,
+        false,
+    )?;
+    let write_bytes = write_elements
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or("V4 Compressor commit byte overflow")?;
+    let mut state_kv = DeviceBuffer::from_host(stream, &fixture.compressor_kv_state_initial_f32)?;
+    let mut state_score =
+        DeviceBuffer::from_host(stream, &fixture.compressor_score_state_initial_f32)?;
+    let initial_kv = state_kv.to_host_vec(stream)?;
+    let initial_score = state_score.to_host_vec(stream)?;
+    if !exact(&initial_kv, &fixture.compressor_kv_state_initial_f32)
+        || !exact(&initial_score, &fixture.compressor_score_state_initial_f32)
+    {
+        return Err("V4 Compressor GPU initial state exact gate failed".into());
+    }
+
+    let mut scratch_kv =
+        unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, state_kv.len())? };
+    let mut scratch_score =
+        unsafe { DeviceBuffer::<f32>::uninitialized_async(stream, state_score.len())? };
+    scratch_kv.copy_from_device_async(&state_kv, stream)?;
+    scratch_score.copy_from_device_async(&state_score, stream)?;
+    // SAFETY: preflight proves both prefix copies have the same 8,192-byte
+    // range and fit the paired scratch states. Authoritative buffers are untouched.
+    unsafe {
+        cuda_core::memory::memcpy_dtod_async(
+            scratch_kv.cu_deviceptr(),
+            kv.cu_deviceptr(),
+            write_bytes,
+            stream.cu_stream(),
+        )?;
+        cuda_core::memory::memcpy_dtod_async(
+            scratch_score.cu_deviceptr(),
+            score_plus_ape.cu_deviceptr(),
+            write_bytes,
+            stream.cu_stream(),
+        )?;
+    }
+    let scratch_kv_host = scratch_kv.to_host_vec(stream)?;
+    let scratch_score_host = scratch_score.to_host_vec(stream)?;
+    let (state_kv_mismatches, _) = report_v4_state_f32(
+        "Compressor KV scratch GPU/fixture",
+        &scratch_kv_host,
+        &fixture.compressor_kv_state_after_f32,
+    );
+    let (state_score_mismatches, _) = report_v4_state_f32(
+        "Compressor score scratch GPU/fixture",
+        &scratch_score_host,
+        &fixture.compressor_score_state_after_f32,
+    );
+    if state_kv_mismatches != 0 || state_score_mismatches != 0 {
+        return Err("V4 Compressor paired GPU scratch gate failed".into());
+    }
+    std::mem::swap(&mut state_kv, &mut scratch_kv);
+    std::mem::swap(&mut state_score, &mut scratch_score);
+    let authoritative_kv = state_kv.to_host_vec(stream)?;
+    let authoritative_score = state_score.to_host_vec(stream)?;
+
+    scratch_kv.copy_from_device_async(&state_kv, stream)?;
+    scratch_score.copy_from_device_async(&state_score, stream)?;
+    unsafe {
+        cuda_core::memory::memcpy_dtod_async(
+            scratch_kv.cu_deviceptr(),
+            kv.cu_deviceptr(),
+            write_bytes,
+            stream.cu_stream(),
+        )?;
+        cuda_core::memory::memcpy_dtod_async(
+            scratch_score.cu_deviceptr(),
+            score_plus_ape.cu_deviceptr(),
+            write_bytes,
+            stream.cu_stream(),
+        )?;
+    }
+    let repeat_kv = scratch_kv.to_host_vec(stream)?;
+    let repeat_score = scratch_score.to_host_vec(stream)?;
+    let repeat_idempotent =
+        exact(&repeat_kv, &authoritative_kv) && exact(&repeat_score, &authoritative_score);
+    if !repeat_idempotent {
+        return Err("V4 Compressor repeated GPU commit was not byte-idempotent".into());
+    }
+    std::mem::swap(&mut state_kv, &mut scratch_kv);
+    std::mem::swap(&mut state_score, &mut scratch_score);
+
+    let before_reject_kv = state_kv.to_host_vec(stream)?;
+    let before_reject_score = state_score.to_host_vec(stream)?;
+    let invalid_rejected = v4_state::preflight_compressor_commit(
+        state_kv.len(),
+        state_score.len(),
+        kv.len(),
+        score_plus_ape.len(),
+        1,
+        usize::MAX,
+        v4_state::IDS.len(),
+        v4_state::COMPRESS_RATIO,
+        false,
+    )
+    .is_err();
+    let mut conflict = score_plus_ape_host.clone();
+    conflict[0] = f32::from_bits(conflict[0].to_bits() ^ 1);
+    let conflict_rejected = !prepared_exact(&kv_host, &score_host, &conflict);
+    let mut non_finite = kv_host.clone();
+    non_finite[0] = f32::NAN;
+    let non_finite_rejected = !prepared_exact(&non_finite, &score_host, &score_plus_ape_host);
+    let after_reject_kv = state_kv.to_host_vec(stream)?;
+    let after_reject_score = state_score.to_host_vec(stream)?;
+    let reject_unchanged = exact(&before_reject_kv, &after_reject_kv)
+        && exact(&before_reject_score, &after_reject_score);
+    let cache_before = fixture.cache_after_bf16.clone();
+    let cache_unchanged = fixture.cache_after_bf16 == cache_before;
+    println!(
+        "Compressor commit invariants: bytes={write_bytes}, repeat_idempotent={repeat_idempotent}, invalid_rejected={invalid_rejected}, conflict_rejected={conflict_rejected}, non_finite_rejected={non_finite_rejected}, reject_unchanged={reject_unchanged}, AB_cache_unchanged={cache_unchanged}"
+    );
+    if !invalid_rejected
+        || !conflict_rejected
+        || !non_finite_rejected
+        || !reject_unchanged
+        || !cache_unchanged
+    {
+        return Err("V4 Compressor GPU fail-closed gate failed".into());
+    }
+    println!(
+        "PASS: V4 L0 Compressor C exact prepare -> paired scratch validate -> authoritative commit; stop before attention"
+    );
+    let k2_contract_hash = run_k2_p0_host_contract()?;
+    println!(
+        "K2_HOST_CONTRACT ratio4_start_pos=3 ratio128_start_pos=127 row_equivalence=true partial_commit=0 canonical_expert_order=true shared_last=true fnv1a={k2_contract_hash:016x}"
+    );
+    let renewal = v4_state::evaluate_k2_renewal_gate(v4_state::K2GateInput {
+        draft_matches: 0,
+        trials: 0,
+        t1_lower: f64::NAN,
+        t2_upper: f64::NAN,
+        b1_lower: f64::NAN,
+        b2_upper: f64::NAN,
+    });
+    println!(
+        "K2_SAFE_MINIMAX exact_prerequisite=true samples=0 q_lower={:?} committed_rows_lower={:?} time_ratio_upper={:?} bytes_per_row_upper={:?} decision={} reason={}",
+        renewal.q_lower,
+        renewal.committed_rows_lower,
+        renewal.time_ratio_upper,
+        renewal.bytes_per_row_upper,
+        if renewal.admit { "K2" } else { "AR" },
+        renewal.reason,
+    );
+    if renewal.admit {
+        return Err("unmeasured K2 robust gate admitted production execution".into());
+    }
+    Ok(())
+}

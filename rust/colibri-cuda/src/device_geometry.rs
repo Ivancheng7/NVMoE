@@ -1,5 +1,6 @@
 use super::*;
 
+pub(crate) const V4_QD4_LANES: usize = 4;
 pub(crate) const V4_Q_LORA_RANK: usize = 1_536;
 pub(crate) const V4_DEVICE_TOKEN_STATE_CSA_WITHOUT_Q_LORA_F32_BYTES: usize =
     83_863_054 - V4_Q_LORA_RANK * std::mem::size_of::<f32>();
@@ -17,8 +18,6 @@ pub(crate) const V4_DEVICE_TOKEN_STATE_HCA_BYTES: usize =
     device_token_state_ledger_bytes(false, V4_Q_LORA_RANK);
 pub(crate) const V4_REQUEST_ROPE_LUT_ROWS: usize = 5;
 pub(crate) const V4_SHORT_DEVICE_DECODE_MAX_NEW_TOKENS: usize = 5;
-// ponytail: this is a short exact gate, not paged serving; lift only when a
-// semantic gate covers a paged/rolling DeviceTokenState beyond nine rows.
 pub(crate) const V4_SHORT_DEVICE_DECODE_MAX_ROWS: usize = 9;
 
 pub(crate) fn csa_compressed_rows_after(position: usize) -> usize {

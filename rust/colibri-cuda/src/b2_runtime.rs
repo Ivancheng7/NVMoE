@@ -1,5 +1,56 @@
 use super::*;
 
+/// Device VRAM headroom reserved when clamping fixed-weight residency budgets.
+pub(crate) const V4_DEVICE_CAPACITY_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+pub(crate) fn parse_gib_budget(name: &str) -> Result<usize, Box<dyn Error>> {
+    let value = match std::env::var(name) {
+        Ok(value) => value.parse::<f64>()?,
+        Err(std::env::VarError::NotPresent) => 0.0,
+        Err(error) => return Err(error.into()),
+    };
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!("{name} must be a finite non-negative GiB value").into());
+    }
+    Ok((value * 1024.0 * 1024.0 * 1024.0) as usize)
+}
+
+pub(crate) fn preflight_cache_budget(
+    requested: usize,
+    available: usize,
+    headroom: usize,
+    name: &str,
+) -> usize {
+    let effective = requested.min(available.saturating_sub(headroom));
+    if effective < requested {
+        eprintln!(
+            "CACHE_PREFLIGHT_FALLBACK {name} requested_bytes={requested} effective_bytes={effective} available_bytes={available} headroom_bytes={headroom}"
+        );
+    }
+    effective
+}
+
+pub(crate) fn host_available_bytes() -> Result<usize, Box<dyn Error>> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo")?;
+    let kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|value| value.split_whitespace().next())
+        .ok_or("MemAvailable is missing from /proc/meminfo")?
+        .parse::<usize>()?;
+    kib.checked_mul(1024)
+        .ok_or_else(|| "MemAvailable byte count overflow".into())
+}
+
+pub(crate) fn device_available_bytes() -> Result<usize, Box<dyn Error>> {
+    let (mut free, mut total) = (0_usize, 0_usize);
+    let result = unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) };
+    if result != 0 {
+        return Err(format!("cuMemGetInfo_v2 failed with {result:?}").into());
+    }
+    Ok(free)
+}
+
 pub(crate) struct B2RawRuntime {
     pub(crate) raw: RawLoadedLayerRuntime,
     pub(crate) fixed_source_bytes: usize,
@@ -11,9 +62,7 @@ pub(crate) fn flash_b1_prefetch_enabled(
     spec: &'static v4_spec::V4Spec,
     requests: usize,
 ) -> Result<bool, Box<dyn Error>> {
-    // Confined to the two delivery Flash surfaces, same as the prompt chunk:
-    // DSpark, Pro, QD4 and every multi-row execution keep their existing
-    // loading path.
+    // Confined to single-request Flash-0731 (base and serve).
     if spec != &v4_spec::FLASH_0731 || requests != 1 {
         return Ok(false);
     }
@@ -42,9 +91,7 @@ pub(crate) fn flash_b1_prompt_chunk_enabled(
     spec: &'static v4_spec::V4Spec,
     requests: usize,
 ) -> Result<bool, Box<dyn Error>> {
-    // Confined to the two delivery Flash surfaces so the restructured loop is
-    // exercised where it is measured. Pro, QD4, DSpark and every multi-row row
-    // set keep one position per layer pass.
+    // Confined to single-request Flash-0731 (base and serve).
     if spec != &v4_spec::FLASH_0731 || requests != 1 {
         return Ok(false);
     }

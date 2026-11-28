@@ -1868,8 +1868,7 @@ impl V4SerialPersistentState {
             .layers
             .get(layer)
             .ok_or_else(|| format!("V4 layer {layer} is outside 0..{V4_LAYER_COUNT}"))?;
-        // ponytail: CPU oracle clone/swap proves atomic semantic failure; GPU
-        // production must instead commit a bounded prepared delta.
+        // Clone/swap keeps the CPU oracle transaction atomic on failure.
         let mut scratch = match slot {
             Some(state) => state.clone(),
             None => V4LayerPersistentState::new_for(self.spec, layer, self.plan)?,

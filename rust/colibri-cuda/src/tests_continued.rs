@@ -147,15 +147,6 @@ fn csa_indexer_bf16_weight_projection_matches_cpu_exactly() {
 
 #[test]
 #[ignore = "requires COLIBRI_DSV4_MODEL_DIR pinned snapshot and CUDA device"]
-fn real_full_l0_k2_matches_two_s1_rows() {
-    let context = CudaContext::new(0).expect("create CUDA context");
-    let stream = context.default_stream();
-    let module = kernels::load(&context).expect("load embedded Rust PTX");
-    run_real_l0_k2_if_available(&context, &module, &stream).expect("real V4 full-L0 K2 contract");
-}
-
-#[test]
-#[ignore = "requires COLIBRI_DSV4_MODEL_DIR pinned snapshot and CUDA device"]
 fn real_common_runtime_loads_nonzero_hca_then_csa_with_layer_experts() {
     let root = v4_model_dir().expect("pinned model directory");
     let context = CudaContext::new(0).expect("create CUDA context");
@@ -194,16 +185,6 @@ fn real_common_runtime_loads_nonzero_hca_then_csa_with_layer_experts() {
     assert_eq!(visited, vec![3, 4]);
     assert_eq!(telemetry.len(), 2);
     assert_ne!(hidden, vec![v4_router::f32_to_bf16_rne(1.0)]);
-}
-
-#[test]
-#[ignore = "requires COLIBRI_DSV4_MODEL_DIR pinned snapshot and CUDA device"]
-fn real_l0_compressor_official_cublas_exact_arm_matches_oracle() {
-    let context = CudaContext::new(0).expect("create CUDA context");
-    let stream = context.default_stream();
-    let module = kernels::load(&context).expect("load embedded Rust PTX");
-    run_real_l0_compressor_cublas_exact_if_available(&module, &stream)
-        .expect("official cuBLAS L0 Compressor exact arm");
 }
 
 #[test]

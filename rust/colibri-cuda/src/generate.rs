@@ -1,5 +1,54 @@
 use super::*;
 
+pub(crate) const V4_EOS_TOKEN_ID: i64 = 1;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GreedyStopReason {
+    Eos,
+    MaxNewTokens,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GreedyDecision {
+    IgnorePrompt,
+    EmitAndContinue,
+    EmitAndStop(GreedyStopReason),
+}
+
+pub(crate) fn greedy_argmax_decision(
+    prompt_len: usize,
+    token_position: usize,
+    generated_count: usize,
+    max_new_tokens: usize,
+    argmax: i64,
+) -> GreedyDecision {
+    if token_position + 1 < prompt_len {
+        GreedyDecision::IgnorePrompt
+    } else if argmax == V4_EOS_TOKEN_ID {
+        GreedyDecision::EmitAndStop(GreedyStopReason::Eos)
+    } else if generated_count + 1 == max_new_tokens {
+        GreedyDecision::EmitAndStop(GreedyStopReason::MaxNewTokens)
+    } else {
+        GreedyDecision::EmitAndContinue
+    }
+}
+
+pub(crate) fn b1_needs_final_head(prompt_len: usize, token_position: usize) -> bool {
+    token_position + 1 >= prompt_len
+}
+
+pub(crate) fn greedy_forward_tokens(
+    prompt_len: usize,
+    greedy_steps: usize,
+) -> Result<usize, Box<dyn Error>> {
+    if prompt_len == 0 {
+        return Err("greedy decoding requires at least one prompt token".into());
+    }
+    prompt_len
+        .checked_add(greedy_steps.saturating_sub(1))
+        .ok_or_else(|| "greedy decoding token count overflow".into())
+}
+
 pub(crate) fn process_peak_rss_bytes() -> Result<usize, Box<dyn Error>> {
     let kib = std::fs::read_to_string("/proc/self/status")?
         .lines()

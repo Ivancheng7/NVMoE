@@ -1,5 +1,11 @@
 use super::*;
 
+pub(crate) const V4_LAYER_EXPERT_RETAINED_SLOTS: usize = 32;
+
+pub(crate) fn should_retain_layer_expert(retained: usize) -> bool {
+    retained < V4_LAYER_EXPERT_RETAINED_SLOTS
+}
+
 /// How many threads the Flash B1 routed prefetch uses to read this layer's
 /// experts: one per routed expert, which is the shape the disk serves well
 /// (3.7 GB/s against 1.35 GB/s single-threaded, 2026-09-16 measurements).

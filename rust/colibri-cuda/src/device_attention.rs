@@ -1,5 +1,41 @@
 use super::*;
 
+fn first_mismatch<T: PartialEq>(expected: &[T], actual: &[T]) -> Option<usize> {
+    expected
+        .iter()
+        .zip(actual)
+        .position(|(left, right)| left != right)
+        .or_else(|| (expected.len() != actual.len()).then_some(expected.len().min(actual.len())))
+}
+
+pub(crate) fn check_compressed_boundary_bf16(
+    stage: &str,
+    layer: usize,
+    position: usize,
+    first_row: usize,
+    row_width: usize,
+    expected: &[u16],
+    actual: &[u16],
+) -> Result<(), Box<dyn Error>> {
+    if row_width == 0 {
+        return Err("compressed boundary audit row width is zero".into());
+    }
+    if let Some(flat_index) = first_mismatch(expected, actual) {
+        let row = first_row + flat_index / row_width;
+        let index = flat_index % row_width;
+        let render = |value: Option<&u16>| {
+            value.map_or_else(|| "missing".to_owned(), |value| format!("0x{value:04x}"))
+        };
+        return Err(format!(
+            "stage={stage} layer={layer} position={position} row={row} index={index} old={} new={}",
+            render(expected.get(flat_index)),
+            render(actual.get(flat_index)),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl DeviceRequestScratch {
     pub(crate) fn new(
         stream: &CudaStream,
