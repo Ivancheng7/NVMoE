@@ -4,120 +4,112 @@
 
 Does Your Next LLM Infrastructure Really Need to Be an H100?
 
-| Full checkpoint | Exact optimization chain | Result on this machine |
+[![Rust Preflight](https://github.com/Ivancheng7/NVMoE/actions/workflows/rust-preflight.yml/badge.svg)](https://github.com/Ivancheng7/NVMoE/actions/workflows/rust-preflight.yml)
+[![CI](https://github.com/Ivancheng7/NVMoE/actions/workflows/ci.yml/badge.svg)](https://github.com/Ivancheng7/NVMoE/actions/workflows/ci.yml)
+[![Check](https://github.com/Ivancheng7/NVMoE/actions/workflows/check.yml/badge.svg)](https://github.com/Ivancheng7/NVMoE/actions/workflows/check.yml)
+![CUDA 12.8+ | sm_120](https://img.shields.io/badge/CUDA-12.8%2B%20%7C%20sm__120-76B900?logo=nvidia)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+| Full checkpoint | Steady decode (`RTX 5060 Ti 16GB`, `sm_120`) | Long context & Live HTTP SSE Serve |
 | --- | --- | --- |
-| 1.6T Flash-0731 FP4 weights | 6.50x derived on the steady frame | 0.505tok/s on 16GB RTX 5060 Ti |
+| `DeepSeek-V4-Flash-0731` FP4 (`156 GiB`, 43L, 256→6 routed) | CLI **`0.289–0.338 s/tok` (`2.96–3.46 tok/s`)** on 32–512 tok prompts (`100%` bit-exact); cold 1-tok gate `12.873s → 0.808s/tok` (`pos 1..7`, `0.622–0.668 s/tok` warm tail) | Default **`8192`** ctx (`32768+` capable); live multi-turn SSE ITL **`360–380 ms/tok` (`2.63–2.78 tok/s`)**, Turn 3 TTFT **`67.70s → 18.84s` (`-72.2%`)**, exact prefix hit **`11.99 ms`**, routed disk I/O **`-78.8%`** |
 
 ![sm_120 steady per-token chain](docs/assets/readme/25-sm120-steady-chain.svg)
 
-**NVMoE** (**NV**Me streaming + **NV**IDIA consumer silicon + **MoE**) runs the full-weight DeepSeek-V4-Flash-0731 checkpoint on a single consumer card by treating memory movement as inference work. The model stays on a WSL-native ext4 volume. Each layer brings fixed tensors and six routed experts into a bounded working set, then releases the lease after CUDA finishes with it.
+**NVMoE** (**NV**Me streaming + **NV**IDIA consumer silicon + **MoE**) is a Rust + `cuda-oxide` inference engine that runs the full-weight `deepseek-ai/DeepSeek-V4-Flash-0731` checkpoint (revision `9e165c30e2704aec5d9d593cce3eebd58bbef1cb`, `156 GiB`, 43 layers, 256→6 routed experts at `12.75 MiB` each) on a single 16 GB consumer GPU, exposing both a CLI and an OpenAI-compatible `/v1/chat/completions` HTTP SSE server.
 
-Everything below was measured on one machine: an RTX 5060 Ti with 16GB, compute capability `sm_120`, under WSL2 with CUDA 12.8. A steady token fell from `12.873s` at the pinned baseline to `2.304s` under whole-model residency, and to `1.98s` once the routed fan-out became the default. That is a `6.50x` reduction, derived across three stages measured at different times rather than from one matched block. At the current default it is about `0.505tok/s`.
+Instead of multi-GPU H100 clusters or lossy re-quantization, NVMoE treats NVMe-to-VRAM movement as first-class inference work: weights stay on a WSL-native ext4 block device, `FlashVramBudget` partitions the 16 GB card (`15.93 GiB` VRAM, peak `14.8–15.1 GiB`, `0 OOM`) across 43-layer fixed weights (`6.40 GiB`), a resident BF16 Final Head (`1.01 GiB`), whole-model compressed GPU KV (`DeviceModelKvCache`), and an automatic **VRAM L1 routed-expert cache** (`440–476` slots, `~5.5–5.9 GiB`), backed by 6-stream routed fan-out and cross-layer speculative prefetch.
 
-| Stage | What changed | Exact timing result | How it was measured |
+## Measured Results on RTX 5060 Ti 16 GB (`sm_120`)
+
+All figures below were measured on one machine: **WSL2 + NVIDIA GeForce RTX 5060 Ti 16 GB (`sm_120`, `15.93 GiB` VRAM, `15 GiB` Host RAM) + CUDA 12.8**, with the pinned checkpoint on a WSL-native ext4 block device. Stage 3 OFF/ON pairs share the same release binary (SHA-256 `963e7a32...c1ec6`) and are **100% bit-exact** (`0 OOM`, peak VRAM `14.8–15.1 GiB / 16 GiB`).
+
+### 1. Stage 3 Same-Binary CLI & Live HTTP SSE Benchmarks (`OFF → ON`)
+
+| Workload | Stage 3 OFF | Stage 3 ON (Default) | Speedup / Notes |
+| --- | ---: | ---: | --- |
+| CLI `512-tok + 8-step` (`4×128`, CSA/4=128, HCA/128=4) | `0.653 s/tok` | **`0.289 s/tok` (`3.46 tok/s`)** | **`2.26×`**, VRAM L1 hit `98.8%`, attention steady `114.9 ms/tok` |
+| CLI `260-tok + 8-step` (`2×128+4`) | `0.653 s/tok` | **`0.290 s/tok` (`3.45 tok/s`)** | **`2.25×`**, VRAM L1 hit `98.5%`, `263/263` tok × 43L `100%` bit-exact vs serial host reference |
+| CLI `32-tok + 8-step` (Chinese) | `0.671 s/tok` | **`0.329 s/tok` (`3.04 tok/s`)** | **`2.04×`**, VRAM L1 hit `94.9%`, `routed 130.9 ms` |
+| CLI `zh167 + 16-step` (Chinese `>128`) | — | **`0.338 s/tok` (`2.96 tok/s`)** | VRAM L1 hit `94.6%`, `routed 138.1 ms` |
+| CLI `1-tok + 8-step` (extreme cold start) | `0.812 s/tok` (`pos 1..7: 0.981s`) | **`0.622–0.668 s/tok` (`1.50–1.61 tok/s`)** | `pos 1..7` `0.981 → 0.808 s/tok`, routed disk reads **`-51%`** |
+| **Live HTTP SSE** 3-turn Chinese chat (`>128` & `>256` ctx) | ITL `664–681 ms/tok`<br>3-turn wall `180.76 s`<br>Routed I/O `388.14 GB` | ITL **`360–380 ms/tok` (`2.63–2.78 tok/s`)**<br>3-turn wall **`84.68 s` (`2.13×`)**<br>Routed I/O **`82.36 GB` (`-78.8%`)** | **`1.79×–1.85×`** ITL vs same-binary OFF (`~2.6×` vs Stage 1+2 `905–974 ms/tok`); Turn 2 (`179+24=203t`) TTFT **`43.59s → 16.92s` (`-61.2%`**, prefix `105/179`); Turn 3 (`287+24=311t`) TTFT **`67.70s → 18.84s` (`-72.2%`**, prefix `202/287`); exact prefix hit (`82/82`) TTFT **`11.99 ms`**; VRAM L1 hit `77.3%–77.5%`, 3/3 turns `100%` token-identical |
+
+### 2. Full Optimization Chain (`A → Stage 3`)
+
+| Stage | What landed | Measured latency / throughput | Verification & notes |
 | --- | --- | --- | --- |
-| `C-D-D-C` | Whole-model fixed weights stay resident in VRAM | `3.183s` to `2.304s` per steady token, paired median `1.378x`, `4/4` identical output | One matched 4-round interleaved batch, same binary, one flag |
-| `E` | Routed experts fan out over six streams instead of queueing on one | `2.39s` to `1.98s` per steady token, `−17%`, identical output | Two matched batches (default-first and off-first), 3 rounds per arm, same binary, one flag; `+64MiB` peak, and the serve surface repeats the same eight ids at `−0.464s/char` |
-| `A` | Pinned non-resident baseline | `12.873s` per steady token, e2e `103.381s` | Anchor from an earlier tree, not a baseline taken the same day |
+| `A` | Pinned non-resident baseline (`04bcf43`) | `12.873 s/tok` (8-step e2e `103.381 s`) | Initial `sm_120` 43-layer exact anchor (`1.47 GB` peak VRAM) |
+| `B` | Host fixed cache + prompt chunk + device attention chain + pinned lane read + 6-thread final head (`dc22c8e`) | `12.873 → 3.183 s/tok` (e2e `33.88–36.82 s`) | Attention `18.6 → 13.5 ms/layer`, final head `440 → 102 ms/tok` |
+| `C → D` | 43-layer fixed weights resident in VRAM (`b620ef7`) | `3.183 → 2.304 s/tok` (`1.378×` paired median) | 4-round interleaved A/B, `4/4` bit-exact (`+6.35 GB` VRAM) |
+| `E` | 6-stream routed expert fan-out (`9799a0c`) | `2.39 → 1.98 s/tok` (1-tok); `1.581 s/tok` (32-tok) | Order-balanced A/B on CLI & Serve (`8.24 GB` peak VRAM) |
+| `F` | Cross-request VRAM residency & scratch persistence (`9dc963a`) | Req 2+ TTFT `18.5–19.1s → 13.6–14.4s` | `344/344` resident layer hits across requests |
+| **Stage 1+2 + Long Context** | Full GPU-resident decode + unique-expert batched prefill (4-row tiled FP4 `block32`) + BF16 Final Head (`1.01 GiB`, `~5.6–6.2 ms/step`) + `DeviceModelKvCache` + lift `128`-tok hard limit (`COLIBRI_V4_MAX_CONTEXT=8192`, `32768+` capable) + GPU `indexer_topk_v4_f32` (`74.9 µs/call` @ 32K) + LRU `PrefixKvCache` | Serve baseline `905–974 ms/tok`; 0-stack FP4 (`OFF`) `0.653–0.671 s/tok` | Eliminates `128`-tok context ceiling while preserving `KV_WINDOW = 128` sliding-window semantics; unified `FlashVramBudget` |
+| **Stage 3 (Default)** | **0-stack FP4 kernels** (`0 B stack, 0 STL/LDL`, `7.7×–8.5×` faster) + **VRAM L1 Routed Expert Cache** (`440–476` slots, `2Q/LFRU + TinyLFU`) + **cross-layer routing prefetch** (`76.5 MiB` pinned host pool, `0` VRAM pollution) + async `PinnedHostBuffer` & Serve `CANCEL` drain | CLI **`0.289–0.338 s/tok` (`2.96–3.46 tok/s`)**; Live SSE **`360–380 ms/tok` (`2.63–2.78 tok/s`)** | Same-binary A/B `1.79×–2.26×`, routed disk I/O `-51%` to `-78.8%`, `100%` bit-exact (`14.8–15.1 GiB` peak VRAM, `0 OOM`) |
 
-Two pairs are real matched blocks — the residency pair and the fan-out pair — so their ratios are measurements. The `6.50x` headline joins them to a baseline measured on an earlier tree; each stage is solid on its own, but the end-to-end ratio is derived, not observed in a single run. The figure below plots the residency chain, so its last bar is the residency default rather than today's.
+![sm_120 16 GB VRAM budget and live serve gains](docs/assets/readme/26-sm120-residency-tradeoff.svg)
 
-The compact [run ledger](docs/assets/readme/sm120-steady-ab.csv) lists every run value, its peak device bytes, and the source result file behind it. The residency batch ran on `codex/business-restart` at `8e162a6`; result files carry no binary fingerprint, so those numbers are re-derived from raw JSONL run logs recorded outside the repository rather than from a tracked checksum.
+| Configuration (`RTX 5060 Ti 16 GB`, `15.93 GiB` VRAM) | Steady Decode | Peak VRAM | Notes |
+| --- | ---: | ---: | --- |
+| **Stage 3 Default** (`FlashVramBudget` + VRAM L1 `auto` + Prefetch) | **`0.289–0.338 s/tok`** (`2.96–3.46 tok/s` CLI) / **`360–380 ms/tok`** SSE | `14.8–15.1 GiB` | `6.40 GiB` fixed + `1.01 GiB` BF16 head + `59 MiB` 8K KV + `~5.5–5.9 GiB` VRAM L1 (`440–476` slots), `0 OOM` |
+| Stage 3 OFF (`VRAM_EXPERT_CACHE_SLOTS=0`, `CROSS_LAYER_PREFETCH=0`) | `0.653–0.671 s/tok` (`1.49–1.53 tok/s`) | Excl. `~5.5–5.9 GiB` L1 cache | Keeps `6.40 GiB` fixed weights, `1.01 GiB` BF16 Final Head, 0-stack FP4, and long context |
+| Residency off (`COLIBRI_V4_FIXED_RESIDENT_GIB=0`, `VRAM_EXPERT_CACHE_SLOTS=0`) | `3.183 s/tok` (historical `C`) | `1,825 MB` | Low-VRAM fallback (`~14 GB` free) |
 
-![sm_120 residency tradeoff](docs/assets/readme/26-sm120-residency-tradeoff.svg)
+> [!NOTE]
+> Full run-level records and figure provenance live in [`sm120-steady-ab.csv`](docs/assets/readme/sm120-steady-ab.csv), [`sm120-figure-data.json`](docs/assets/readme/sm120-figure-data.json), and [`docs/experiments/`](docs/experiments/).
 
-Keeping the whole fixed-weight set resident costs `+6.35GB` of device memory — peak rises from `1,825MB` to `8,175MB` — and buys `0.879s` off every steady token. All eight runs in the matched batch produced byte-identical tokens, so this is a pure speed change. On a 16GB card it leaves roughly 8GB free; that budget is the constraint to check before making anything else resident.
+## Architecture Highlights
 
-## One request, one checked CUDA lifetime
+### 1. GPU-Resident Execution, 0-Stack FP4 Kernels & Batched Prefill
+- **Resident non-routed pipeline**: All 43 layers of fixed weights (`6.40 GiB`), the BF16 Final Head (`1.01 GiB`, `~5.6–6.2 ms/step`), and whole-model compressed GPU KV (`DeviceModelKvCache`) remain resident in VRAM across tokens and HTTP requests.
+- **0-stack FP4 dequantization**: Eliminated the `544 B/thread` local-memory stack frame in `decode_fp4_nibble`/`decode_e4m3fn` (`ptxas` verified `0 B stack, 0 STL/LDL`), speeding up FP4 kernels by **`7.7×–8.5×`** while remaining bit-identical (`block32`).
+- **Unique-expert batched prefill**: Multi-token prefill groups tokens by unique routed expert per layer and executes 4-row tiled FP4 `block32` kernels, avoiding redundant expert loads.
 
-Rust makes the lifetime of a request concrete. The request owns CUDA streams, events, pinned staging buffers, cache slots, the checked cuBLAS handle, and its workspace. A queued GPU operation keeps its lease alive. That allows a small set of stateful CUDA objects to stay warm across 43 layers while streamed weights remain bounded.
+### 2. Long Context (`8192` Default, `32768+` Capable) & Prefix KV Reuse
+- **Context ceiling lifted beyond `128`**: `COLIBRI_V4_MAX_CONTEXT` (default `8192`, scalable to `32768+` within VRAM budget) removes the old `128`-token hard limit while preserving the model's `KV_WINDOW = 128` sliding-window semantics.
+- **Compact compressed GPU KV**: Whole-model 43-layer KV costs only **`5.38 MiB + 6.72 KiB/tok`** (`32 MiB` @ 4K, `59 MiB` @ 8K, `220 MiB` @ 32K).
+- **Parallel GPU top-k indexer**: `indexer_topk_v4_f32` runs on device in **`74.9 µs/call`** at 32K (`keys=8192, topk=512`).
+- **Byte-budgeted LRU `PrefixKvCache` & Serve reuse**: Controlled by `COLIBRI_V4_PREFIX_CACHE_MIB` (default `512 MiB`), paired with zero-retransfer multi-turn GPU KV reuse in Serve—cutting Turn 3 (`>256` ctx) TTFT by **`-72.2%`** and exact prefix recovery (`82/82` tok) to **`11.99 ms`**.
+- **Unified `FlashVramBudget`**: Allocates fixed weights → BF16 Final Head → KV & scratch → safety headroom (`COLIBRI_V4_VRAM_HEADROOM_MIB`, default `1024 MiB`) → remaining free VRAM for the L1 expert cache.
 
-The same rule now covers the weights themselves. The fixed tensors for all 43 layers are captured in `B2RawRuntime` after their first read and served from VRAM for every later token; `fixed_source_bytes` and `fixed_h2d_bytes` are reported as zero on a hit, so the ledger shows the saving directly. Prefetch stays on during the fill pass and is skipped only once the next layer is already resident, so the first token is not slower than the streaming path.
+### 3. VRAM L1 Routed Expert Cache & Cross-Layer Speculative Prefetch
+- **Zero-copy VRAM L1 expert cache (`COLIBRI_V4_VRAM_EXPERT_CACHE_SLOTS`)**: Automatically claims remaining free VRAM (`~440–476` slots × `12.75 MiB` ≈ `5.5–5.9 GiB` on a 16 GB card). Cache hits drive FP4 kernels directly in VRAM with **zero disk I/O, zero PCIe H2D, and zero D2D copy**.
+- **Scan- & prefill-resistant admission**: Uses a `2Q/LFRU + TinyLFU` policy to resist 43-layer cyclic scans and prevent batched prefill bursts from evicting hot decode experts, persisting across HTTP requests (`77.3%–77.5%` hit rate in 3-turn SSE, `94.6%–98.8%` steady hit rate in CLI).
+- **Cross-layer routing prefetch (`COLIBRI_V4_CROSS_LAYER_PREFETCH`)**: Uses exact `tid2eid` lookup for hash layers `L0..2` and lightweight predictor kernels for `L3..42` to asynchronously prefetch missing experts into an isolated `76.5 MiB` pinned host pool (`0` VRAM pollution).
+- **Low-contention async execution & instant `CANCEL`**: `PinnedHostBuffer` async H2D transfers overlap with compute, VRAM hits dispatch directly on the main thread (eliminating CUDA driver lock contention), and Serve `CANCEL` immediately aborts and drains in-flight prefetch work.
 
-The server follows the same rule. It runs the same `run_v4_b2_generate_arm` loop as the CLI, and the residency gate covers both the `FLASH_BASE` and `FLASH_SERVE` surfaces.
+### 4. Pinned Numerical Reproducibility on `sm_120`
 
-## Pinned Flash-0731 execution on sm_120
+Every stage is gated on bit-identical 43-layer greedy reproduction:
 
-The exact path pins the numerical work that controls routes and state: FP8 MMA accumulation, ordered reductions, RMSNorm behavior, cuBLAS compressor calls, KV updates, and the final head. On this machine, for token ID `0` with one greedy step, the run reproduces a fixed set of values across every change described here:
-
-```
+```text
 argmax                 55222
 hidden_bf16_digest     5ed8bf88beae3cfe
 layers                 43
 fp4_accum              block32
-final_head             canonical_cpu_streamed_bf16
+final_head             gpu_bf16_resident (default) | canonical_cpu_streamed_bf16 (cpu arm)
 ```
 
-An 8-step request reproduces this digest chain, which the project's own check script compares token by token:
+8-step greedy `hidden_bf16_digest` chain verified by `verify_baseline.py` (with `COLIBRI_V4_FLASH_FINAL_HEAD_ARM=cpu`) and `outputs_match.py`:
 
-```
+```text
 5ed8bf88beae3cfe, 316e5495ca424b39, a521547b2586e458, 1963dfeaaf30264c,
 b970da7913a57a1c, 12c6b45cecf9d53b, e0f441542fa53991, 69ed859929ee9042
 ```
 
-Every optimization in the table above was accepted only after these eight digests, eight 43-layer summary chains, and eight argmax values matched the previous stage bit for bit.
+- **Long-context exactness**: The `260-tok + 8-step` (`2×128+4`) path is verified `100%` bit-exact across all `263/263` tokens × `43` layers against the serial host reference chain; all 3 live SSE turns (`>256` ctx) match the OFF baseline token-for-token.
+- **Note on `sm_120` vs. official TileLang FP4**: On consumer Blackwell (`sm_120`), upstream TileLang 0.1.8 FP4 kernels are non-deterministic across runs; pinning TileLang 0.1.14 stabilizes the official oracle and agrees on token `55222` (layers 0–7 bit-identical before diverging at layer 8 `route_weight_bits`). Earlier Ada `sm_89` `43/43` reference results are in the [archived README](docs/archive/README.sm89-12gb-rtx4080.md).
+- **Speculative decoding (`DSpark`) removed (`2026-10-01`)**: Setting `COLIBRI_V4_FLASH_DSPARK` hard-errors; see [`docs/experiments/2026-09-18-sm120-dspark-acceptance.md`](docs/experiments/2026-09-18-sm120-dspark-acceptance.md).
 
-One honest limit: on `sm_120` the official TileLang FP4 kernel does not reproduce. The same weights and inputs give different outputs between runs — a `M=1, N=2048, K=4096` reproducer reports `2048/2048` elements wrong and a run-to-run spread of `6.912e+01`. The guess is that TileLang 0.1.8 emits `sm_100` code and consumer `sm_120` lacks the tensor-core instruction it targets; that guess is not verified. So the pinned values above are this engine's own reproducible regression gate, not a certificate that we match the official reference on `sm_120`. Pinning the official oracle to a stable TileLang version reached agreement on token `55222`, but the two implementations still first diverge at layer 8 in `route_weight_bits`, and neither side has been judged correct. The `43/43` reference-match certificate in the [archived sm_89 README](docs/archive/README.sm89-12gb-rtx4080.md) was measured on a different card and must not be read as passed here.
+## Quick Start
 
-## The DSpark arm was removed (2026-10-01)
-
-An earlier revision shipped a speculative-decoding arm: DSpark proposed a block, evaluated the base targets, then committed the accepted prefix, carrying the base and three MTP state digests in its state transaction. It is gone, because measurement says it cannot pay for itself.
-
-On `sm_120` the draft accepted `0` of `30` proposals, and `0` of `20` again after the first defect was fixed — while reproducing the base greedy output exactly and running about `16x` slower than decoding directly. Debugging did find one real bug on the way: the `rope_v4_bf16` kernel silently returned for anything wider than four rows, so a five-row draft got zeroed `q` and `query_kv`. The host now refuses that launch with an explicit error instead of returning a zeroed tensor. A second defect was never resolved: the draft `confidence` lands at `10^3..10^4` where the contract wants `O(1)`.
-
-It was dropped rather than fixed because of arithmetic. One round spends one anchor plus five row-by-row base forwards to commit at most six tokens, so accepting all five drafts only breaks even, and the three draft stages make it a net loss. The work that would change that — verifying N rows in one pass — benefits the base path on its own, so there was nothing left for an arm to add. `COLIBRI_V4_FLASH_DSPARK` is now a hard error instead of a silent fall-through. The investigation, its excluded suspects and the unresolved `confidence` entry point stay in [`docs/experiments/2026-09-18-sm120-dspark-acceptance.md`](docs/experiments/2026-09-18-sm120-dspark-acceptance.md).
-
-## What a token costs now
-
-Steady state, current defaults, measured from the phase profile of the residency batch. What each item is, and where it came from:
-
-| # | Item | Per token | What is inside |
-| --- | --- | --- | --- |
-| 1 | Expert path: the `routed` row, six lanes overlapped | `0.58s` | Each lane reads, uploads and runs its own expert on its own stream, and the layer ends on the slowest lane. The reads still sit at the disk ceiling; the old restage copy is gone. The per-lane `setup`/`h2d`/`kernel` figures are sums over overlapping lanes and must not be added |
-| 2 | `attention` | `0.58s` | Compressor `0.20s` and indexer `0.08s` are still host-side; the 16 small steps moved to the device |
-| 3 | `shared` | `0.46s` | Now the MLP alone. The six lanes push it up by about `9.9ms` per layer through their uploads (about `4.5ms`, sharing PCIe) and kernels (about `5.4ms`, sharing SMs), but the slowest lane is still longer, so it does not bind |
-| 4 | `router` | `0.13s` | |
-| 5 | `final head` (outside the layer loop) | `0.10s` | 1.01GiB of weights per token, across 6 threads instead of 1 |
-| 6 | `fixed` | `0` | Resident by default; returns to about `0.81s` with `COLIBRI_V4_FIXED_RESIDENT_GIB=0` |
-
-The steady wall is `1.98s`. Each row is a per-token phase mean over tokens 1–7 with the first layer of every token excluded, so the rows sum slightly below the wall.
-
-This is a profile of moving bytes, not of arithmetic: the 18 GEMMs inside attention account for `0.2–0.3%`. The only two directions are to move less or to overlap it with something else. The floor is the larger of the two sides, not their sum: the 3.45GB of expert bytes that must come off the disk each token are worth `0.94s` at the measured `3.66GB/s`, while the non-read side (shared MLP, attention, router, expert kernels) is about `1.4s` — so roughly `1.3–1.4s` per token, and the fan-out default has already been measured at `1.549s` on a real prompt, with an ablation that skips the lane kernels landing at `1.352s`.
-
-Two things about this table are worth stating so it does not mislead. The `shared` row used to wrap two activities at once — the MLP on the main thread and six workers reading routed experts — and about three quarters of it belonged to the expert path; since the fan-out became the default those reads live inside the lanes, so the row is the MLP alone after its cost of sharing PCIe and SMs. And `final head` was once recorded as `~0.13s` by reading only its disk portion; the full wall is the `outer.wall_ns` number, and it is a real fourth item.
-
-## From a single 16GB card
-
-The card is now the budget. `fixed` is zero because 6.71GB of weights live in VRAM; peak is `8.24GB`, leaving about 8GB. The values below are the measured steady frame and its remaining headroom, not projections.
-
-| Configuration | Steady per token | Peak device memory | Left free on a 16GB card |
-| --- | ---: | ---: | ---: |
-| Current default (residency + fan-out) | `1.98s` | `8,242MB` | `~8GB` |
-| Fan-out off (`COLIBRI_V4_FLASH_ROUTED_FANOUT=0`) | `2.39s` | `8,175MB` | `~8GB` |
-| Residency off (`COLIBRI_V4_FIXED_RESIDENT_GIB=0`) | `3.183s` | `1,825MB` | `~14GB` |
-
-The two fan-out rows are from one 2026-09-30 batch (single-token prompt, both orderings); the residency row is from the residency batch, so the three absolute values are not from one block.
-
-Two known ceilings bound what is left. The input cap is 128 total tokens (`prompt + generated − 1`), so a prompt longer than 121 tokens is rejected with `CONTEXT_WINDOW_EXCEEDED`, and time to first token still grows by roughly `2.6s` per prompt token. And the service surface writes a per-phase split only when you opt in (`COLIBRI_V4_FLASH_SERVE_PHASE_JSONL`), so its per-phase split is measured for one prompt rather than in general — though the two surfaces have been checked at the same speed on steady state.
-
-## Repository layout
-
-| Path | Role |
-| --- | --- |
-| [`rust/colibri-cuda/`](rust/colibri-cuda/) | Primary Rust + `cuda-oxide` engine for `DeepSeek-V4-Flash-0731` on `sm_120` (see [`MODULE_LAYOUT.md`](rust/colibri-cuda/MODULE_LAYOUT.md)) |
-| [`rust/colibri-cuda/tools/`](rust/colibri-cuda/tools/) | CLI & server launchers (`run_flash_cli.sh`, `run_flash_serve.sh`), A/B harnesses, and golden-value checks (`verify/`) |
-| [`c/`](c/) | Upstream Colibri C/CUDA engine and [`openai_server.py`](c/openai_server.py) OpenAI-compatible HTTP gateway |
-| [`tools/download_modelscope_0731.py`](tools/download_modelscope_0731.py) | Resumable, SHA-256-verified downloader for the pinned `Flash-0731` checkpoint |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | End-to-end execution path, VRAM budget, and design notes |
-| [`docs/experiments/`](docs/experiments/) | Hardware-verified optimization logs and ablation records on RTX 5060 Ti (`sm_120`) |
-
-## Run it
-
-The Flash path targets WSL2/Linux, CUDA 12.8+, Blackwell `sm_120`, and a model directory on a WSL-native ext4 block device. The runtime rejects model paths under `/mnt/c` and `/mnt/d`.
+### Prerequisites
+- **OS & Storage**: WSL2 / Linux with the model checkpoint stored on a **native ext4 block device** (paths under `/mnt/c` and `/mnt/d` are rejected at runtime).
+- **GPU & Toolkit**: NVIDIA Blackwell `sm_120` GPU (16 GB VRAM recommended for full residency + VRAM L1 cache) with **CUDA Toolkit 12.8+**.
 
 ### 1. Prepare weights & build
 
-Download the pinned `deepseek-ai/DeepSeek-V4-Flash-0731` (`9e165c30e2704aec5d9d593cce3eebd58bbef1cb`) checkpoint onto a native ext4 volume (from Hugging Face or via `python3 tools/download_modelscope_0731.py`), then build the `sm_120` release binary:
+Download the pinned `deepseek-ai/DeepSeek-V4-Flash-0731` (`9e165c30e2704aec5d9d593cce3eebd58bbef1cb`) checkpoint onto a native ext4 volume (via Hugging Face or `python3 tools/download_modelscope_0731.py`), then build the `sm_120` release binary:
 
 ```bash
 git clone https://github.com/Ivancheng7/NVMoE.git
@@ -131,22 +123,37 @@ cargo oxide doctor
 ./run-identified.sh build --arch sm_120 -- --release -p colibri-cuda
 ```
 
-### 2. CLI generation & golden-value verification
+### 2. CLI generation & baseline check
 
-Run an 8-step greedy decode with the default launcher:
+Run an 8-step greedy decode (pass `COLIBRI_V4_FLASH_FINAL_HEAD_ARM=cpu` when running the legacy `verify_baseline.py` check):
 
 ```bash
 COLIBRI_V4_RESULT_JSONL="$PWD/flash-result.jsonl" ./colibri-cuda/tools/run_flash_cli.sh
-python3 colibri-cuda/tools/verify/verify_baseline.py "$PWD/flash-result.jsonl"
+COLIBRI_V4_FLASH_FINAL_HEAD_ARM=cpu COLIBRI_V4_RESULT_JSONL="$PWD/flash-cpu-check.jsonl" ./colibri-cuda/tools/run_flash_cli.sh
+python3 colibri-cuda/tools/verify/verify_baseline.py "$PWD/flash-cpu-check.jsonl"
 ```
 
-Or invoke the binary directly with explicit environment flags (leaving `FP4_ACCUM_ARM` and `FINAL_HEAD_ARM` unset to confirm the defaults remain `block32` and `canonical_cpu_streamed_bf16`):
+<details>
+<summary>Runtime environment variables & tuning flags</summary>
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `COLIBRI_V4_MAX_CONTEXT` | `8192` | Unified max context length (supports `32768+` within VRAM budget; preserves `KV_WINDOW = 128`) |
+| `COLIBRI_V4_PREFIX_CACHE_MIB` | `512` | Host RAM byte budget (MiB) for LRU `PrefixKvCache` (`0` disables) |
+| `COLIBRI_V4_VRAM_EXPERT_CACHE_SLOTS` | `auto` | VRAM L1 routed-expert slots (`auto` ≈ `440–476` slots on 16 GB; `0` disables; `<N>` caps slot count) |
+| `COLIBRI_V4_CROSS_LAYER_PREFETCH` | `1` | Cross-layer routing prefetch into `76.5 MiB` pinned host pool (`1` on, `0` off) |
+| `COLIBRI_V4_VRAM_HEADROOM_MIB` | `1024` | Safety headroom (MiB) reserved by `FlashVramBudget` |
+| `COLIBRI_V4_FIXED_RESIDENT_GIB` | `10` | 43-layer fixed-weight VRAM residency budget (`0` disables residency for `~1.8 GB` VRAM peak) |
+| `COLIBRI_V4_FLASH_FINAL_HEAD_ARM` | `gpu_bf16` | Final-head arm (`gpu_bf16` resident `1.01 GiB`, `~5.6–6.2 ms/step`; `cpu` streamed BF16) |
+
+Direct binary invocation example:
 
 ```bash
 env \
   COLIBRI_V4_FLASH_BASE=1 \
   COLIBRI_V4_FLASH_TOKEN_IDS=0 \
   COLIBRI_V4_GREEDY_STEPS=8 \
+  COLIBRI_V4_MAX_CONTEXT=8192 \
   COLIBRI_V4_STREAM_READ_MODE=buffered \
   COLIBRI_V4_FLASH_PREFETCH=1 \
   COLIBRI_V4_FLASH_MHC_LINEAR_ARM=cublas \
@@ -155,15 +162,14 @@ env \
   COLIBRI_V4_RESULT_JSONL="$PWD/flash-result.jsonl" \
   "$PWD/target/release/colibri-cuda"
 ```
-
-Inspect `flash-result.jsonl` for `layers: 43`, `hidden_bf16_digest: 5ed8bf88beae3cfe`, and `generated_ids` starting `55222, 33832, ...`. The `status: PASS` field means the 43-layer run completed, not that any oracle gate passed. Whole-model VRAM residency is on by default; set `COLIBRI_V4_FIXED_RESIDENT_GIB=0` to fall back to streaming and recover the `1,825MB` peak.
+</details>
 
 ### 3. OpenAI-compatible HTTP server
 
-Start the local `/v1/chat/completions` endpoint (fixed weights stay resident in VRAM across requests):
+Start the local `/v1/chat/completions` SSE endpoint (defaults to `COLIBRI_V4_MAX_CONTEXT=8192`, `MAX_TOKENS=1024`, with fixed weights, BF16 Final Head, VRAM L1 expert cache, and prefix KV cache persisting across requests):
 
 ```bash
-./colibri-cuda/tools/run_flash_serve.sh
+COLIBRI_V4_MAX_CONTEXT=8192 MAX_TOKENS=1024 ./colibri-cuda/tools/run_flash_serve.sh
 ```
 
 Query it from another terminal:
@@ -173,14 +179,25 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "deepseek-v4-flash-0731",
-    "messages": [{"role": "user", "content": "Hello! Introduce yourself in one sentence."}],
-    "max_tokens": 32,
+    "messages": [{"role": "user", "content": "Hello! Introduce yourself in two sentences."}],
+    "max_tokens": 128,
     "stream": true
   }'
 ```
 
-Raw run logs behind the timing tables live outside the repository, so timing figures cannot be re-derived from tracked files alone. The checkpoint license governs model use. NVMoE code is available under the [Apache License 2.0](LICENSE).
+## Repository Layout
 
-## Inspiration
+| Path | Role |
+| --- | --- |
+| [`rust/colibri-cuda/`](rust/colibri-cuda/) | Primary Rust + `cuda-oxide` engine for `DeepSeek-V4-Flash-0731` on `sm_120` (including `vram_expert_cache.rs` and `expert_prefetch.rs`) |
+| [`rust/colibri-cuda/tools/`](rust/colibri-cuda/tools/) | CLI & server launchers (`run_flash_cli.sh`, `run_flash_serve.sh`), A/B harnesses, and golden-value checks (`verify/`) |
+| [`c/`](c/) | Upstream Colibri C/CUDA engine and [`openai_server.py`](c/openai_server.py) OpenAI-compatible HTTP SSE gateway |
+| [`tools/download_modelscope_0731.py`](tools/download_modelscope_0731.py) | Resumable, SHA-256-verified downloader for the pinned `Flash-0731` checkpoint |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | End-to-end execution path, VRAM budget, and design notes |
+| [`docs/experiments/`](docs/experiments/) | Hardware-verified optimization logs and ablation records on RTX 5060 Ti (`sm_120`) |
 
-NVMoE builds upon [andyzpb/localMoE](https://github.com/andyzpb/localMoE) and [JustVugg/colibri](https://github.com/JustVugg/colibri), continuing toward usable full-weight MoE inference on consumer Blackwell (`sm_120`) hardware. The earlier `sm_89` measurements on a 12GB RTX 4080 Laptop are kept in [docs/archive](docs/archive/README.sm89-12gb-rtx4080.md).
+## License & Inspiration
+
+NVMoE code is licensed under the [Apache License 2.0](LICENSE); model weights are governed by the checkpoint license. Raw JSONL timing logs live outside the repository.
+
+NVMoE builds upon [andyzpb/localMoE](https://github.com/andyzpb/localMoE) and [JustVugg/colibri](https://github.com/JustVugg/colibri), advancing full-weight MoE inference on consumer Blackwell (`sm_120`) hardware. Earlier `sm_89` measurements on a 12 GB RTX 4080 Laptop are preserved in [docs/archive](docs/archive/README.sm89-12gb-rtx4080.md).

@@ -7,7 +7,8 @@
 # Optional overrides:
 #   HOST                        Bind address (default: 127.0.0.1)
 #   PORT                        Bind port (default: 8000)
-#   MAX_TOKENS                  Max completion tokens per request, <= 64 (default: 64)
+#   MAX_TOKENS                  Max completion tokens per request (default: 1024)
+#   COLIBRI_V4_MAX_CONTEXT      Unified max context window (default: 8192)
 #   COLIBRI_CUBLAS_EXACT_LIB    Path to CUDA 12.8+ libcublas.so.<ver>
 #   BIN                         Path to built colibri-cuda binary
 set -euo pipefail
@@ -40,6 +41,7 @@ fi
 CUBLAS_DIR=$(dirname -- "$COLIBRI_CUBLAS_EXACT_LIB")
 export LD_LIBRARY_PATH="$CUBLAS_DIR:${LD_LIBRARY_PATH:-}"
 
+export COLIBRI_V4_MAX_CONTEXT="${COLIBRI_V4_MAX_CONTEXT:-8192}"
 export COLIBRI_V4_STREAM_READ_MODE="${COLIBRI_V4_STREAM_READ_MODE:-buffered}"
 export COLIBRI_V4_FLASH_PREFETCH="${COLIBRI_V4_FLASH_PREFETCH:-1}"
 export COLIBRI_V4_FLASH_MHC_LINEAR_ARM="${COLIBRI_V4_FLASH_MHC_LINEAR_ARM:-cublas}"
@@ -54,5 +56,5 @@ exec python3 "$REPO_ROOT/c/openai_server.py" \
   --host "${HOST:-127.0.0.1}" \
   --port "${PORT:-8000}" \
   --kv-slots 1 \
-  --max-tokens "${MAX_TOKENS:-64}" \
+  --max-tokens "${MAX_TOKENS:-1024}" \
   "$@"

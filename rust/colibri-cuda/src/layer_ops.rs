@@ -364,11 +364,12 @@ pub(crate) fn step_l0_rmsnorm_device_into(
     Ok(())
 }
 
-pub(crate) fn step_flash_learned_rmsnorm_4096_device_into(
+pub(crate) fn step_flash_learned_rmsnorm_4096_device_with_scratch(
     module: &kernels::LoadedModule,
     stream: &CudaStream,
     input: &DeviceBuffer<u16>,
     norm: &DeviceBuffer<u16>,
+    squares: &mut DeviceBuffer<f32>,
     output: &mut DeviceBuffer<u16>,
     trace: &mut DeviceBuffer<f32>,
 ) -> Result<Vec<f32>, Box<dyn Error>> {
@@ -376,13 +377,13 @@ pub(crate) fn step_flash_learned_rmsnorm_4096_device_into(
     if input.is_empty()
         || !input.len().is_multiple_of(WIDTH)
         || norm.len() != WIDTH
+        || squares.len() != input.len()
         || output.len() != input.len()
         || !(trace.is_empty() || trace.len() == input.len() / WIDTH * 3)
     {
         return Err("Flash learned RMSNorm 4096 workspace contract mismatch".into());
     }
     let rows = input.len() / WIDTH;
-    let mut squares = DeviceBuffer::<f32>::zeroed(stream, input.len())?;
     // SAFETY: the fixed Flash contract proves contiguous [rows, 4096] BF16
     // input, one square per element, and one 512-thread reduction block per row.
     unsafe {
@@ -390,7 +391,7 @@ pub(crate) fn step_flash_learned_rmsnorm_4096_device_into(
             stream,
             LaunchConfig::for_num_elems(u32::try_from(input.len())?),
             input,
-            &mut squares,
+            squares,
         )?;
     }
     let traced_squares = if trace.is_empty() {
@@ -408,12 +409,32 @@ pub(crate) fn step_flash_learned_rmsnorm_4096_device_into(
             },
             input,
             norm,
-            &squares,
+            squares,
             output,
             trace,
         )?;
     }
     Ok(traced_squares)
+}
+
+pub(crate) fn step_flash_learned_rmsnorm_4096_device_into(
+    module: &kernels::LoadedModule,
+    stream: &CudaStream,
+    input: &DeviceBuffer<u16>,
+    norm: &DeviceBuffer<u16>,
+    output: &mut DeviceBuffer<u16>,
+    trace: &mut DeviceBuffer<f32>,
+) -> Result<Vec<f32>, Box<dyn Error>> {
+    let mut squares = DeviceBuffer::<f32>::zeroed(stream, input.len())?;
+    step_flash_learned_rmsnorm_4096_device_with_scratch(
+        module,
+        stream,
+        input,
+        norm,
+        &mut squares,
+        output,
+        trace,
+    )
 }
 
 pub(crate) fn step_l0_rmsnorm(
@@ -462,9 +483,13 @@ pub(crate) fn step_l0_fp8_linear_device_into(
     }
     // SAFETY: all activation groups and matrix/output geometries were checked.
     unsafe {
+        let threads = scales
+            .len()
+            .checked_mul(32)
+            .ok_or("device FP8 quantize launch overflow")?;
         module.quantize_v4_fp8_bf16(
             stream,
-            LaunchConfig::for_num_elems(u32::try_from(scales.len())?),
+            LaunchConfig::for_num_elems(u32::try_from(threads)?),
             input,
             quantized,
             scales,
@@ -473,6 +498,49 @@ pub(crate) fn step_l0_fp8_linear_device_into(
             u32::try_from(matrix.in_features)?,
             u32::try_from(v4_state::FP8_BLOCK)?,
         )?;
+        launch_v4_fp8_matvec(
+            module,
+            stream,
+            quantized,
+            scales,
+            &matrix.weight,
+            &matrix.scale,
+            output_f32,
+            output_bf16,
+            matrix.in_features,
+            matrix.out_features,
+            strict_k_order,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_l0_fp8_linear_from_quantized_device_into(
+    module: &kernels::LoadedModule,
+    stream: &CudaStream,
+    quantized: &DeviceBuffer<u8>,
+    scales: &DeviceBuffer<u8>,
+    matrix: &DeviceFp8Matrix,
+    output_f32: &mut DeviceBuffer<f32>,
+    output_bf16: &mut DeviceBuffer<u16>,
+    strict_k_order: bool,
+) -> Result<(), Box<dyn Error>> {
+    if quantized.is_empty()
+        || !quantized.len().is_multiple_of(matrix.in_features)
+        || !matrix.in_features.is_multiple_of(v4_state::FP8_BLOCK)
+    {
+        return Err("device prequantized FP8 linear input contract mismatch".into());
+    }
+    let rows = quantized.len() / matrix.in_features;
+    if scales.len() != rows * matrix.in_features / v4_state::FP8_BLOCK
+        || output_f32.len() != rows * matrix.out_features
+        || output_bf16.len() != output_f32.len()
+    {
+        return Err("device prequantized FP8 linear workspace contract mismatch".into());
+    }
+    // SAFETY: all prequantized activation and matrix/output geometries were checked.
+    unsafe {
         launch_v4_fp8_matvec(
             module,
             stream,
@@ -928,9 +996,13 @@ pub(crate) fn step_l0_kv_quantize_device_into(
             input.num_bytes(),
             stream.cu_stream(),
         )?;
+        let threads = scales
+            .len()
+            .checked_mul(32)
+            .ok_or("device KV quantize launch overflow")?;
         module.quantize_v4_fp8_bf16(
             stream,
-            LaunchConfig::for_num_elems(u32::try_from(scales.len())?),
+            LaunchConfig::for_num_elems(u32::try_from(threads)?),
             input,
             empty,
             scales,
@@ -1004,8 +1076,10 @@ pub(crate) fn step_layer_compressor(
         // at once, so that pass keeps the per-row implementation below.
         let scratch = strict_scratch.filter(|scratch| input.len() == scratch.hidden());
         if let Some(scratch) = scratch {
-            return scratch.run_from_device(
+            return scratch.run_from_host_gpu(
+                module,
                 stream,
+                cublas,
                 input,
                 &weights.compressor_wkv,
                 &weights.compressor_wgate,
@@ -1128,15 +1202,17 @@ pub(crate) struct StrictCompressorArena {
     pub(crate) input_f32: Vec<f32>,
     pub(crate) wkv_f32: Vec<f32>,
     pub(crate) wgate_f32: Vec<f32>,
-    pub(crate) kv_f32: Vec<f32>,
-    pub(crate) score_f32: Vec<f32>,
-    pub(crate) score_plus_ape_f32: Vec<f32>,
+    pub(crate) kv_f32: PinnedHostBuffer<f32>,
+    pub(crate) score_f32: PinnedHostBuffer<f32>,
+    pub(crate) score_plus_ape_f32: PinnedHostBuffer<f32>,
+    pub(crate) input_bf16_device: DeviceBuffer<u16>,
     pub(crate) input_device: DeviceBuffer<f32>,
     pub(crate) wkv_device: DeviceBuffer<f32>,
     pub(crate) wgate_device: DeviceBuffer<f32>,
     pub(crate) workspace: DeviceBuffer<u8>,
     pub(crate) kv_device: DeviceBuffer<f32>,
     pub(crate) score_device: DeviceBuffer<f32>,
+    pub(crate) score_plus_ape_device: DeviceBuffer<f32>,
 }
 
 impl StrictCompressorArena {
@@ -1146,31 +1222,36 @@ impl StrictCompressorArena {
         outputs: usize,
         ratio: usize,
     ) -> Result<Self, Box<dyn Error>> {
+        let context = stream.context();
         let weights = outputs
             .checked_mul(hidden)
             .ok_or("strict Compressor arena weight size overflow")?;
-        let ape = outputs
+        let _ape = outputs
             .checked_mul(ratio)
             .ok_or("strict Compressor arena APE size overflow")?;
         Ok(Self {
             hidden,
             outputs,
             ratio,
-            wkv_bf16: vec![0; weights],
-            wgate_bf16: vec![0; weights],
-            ape_f32: vec![0.0; ape],
-            input_f32: vec![0.0; hidden],
-            wkv_f32: vec![0.0; weights],
-            wgate_f32: vec![0.0; weights],
-            kv_f32: vec![0.0; outputs],
-            score_f32: vec![0.0; outputs],
-            score_plus_ape_f32: vec![0.0; outputs],
+            // Host expansion buffers are only materialized if the legacy host-oracle
+            // `run_from_device` test path is called; production stays 100% GPU-side.
+            wkv_bf16: Vec::new(),
+            wgate_bf16: Vec::new(),
+            ape_f32: Vec::new(),
+            input_f32: Vec::new(),
+            wkv_f32: Vec::new(),
+            wgate_f32: Vec::new(),
+            kv_f32: PinnedHostBuffer::zeroed(context, outputs)?,
+            score_f32: PinnedHostBuffer::zeroed(context, outputs)?,
+            score_plus_ape_f32: PinnedHostBuffer::zeroed(context, outputs)?,
+            input_bf16_device: DeviceBuffer::zeroed(stream, hidden)?,
             input_device: DeviceBuffer::zeroed(stream, hidden)?,
             wkv_device: DeviceBuffer::zeroed(stream, weights)?,
             wgate_device: DeviceBuffer::zeroed(stream, weights)?,
             workspace: DeviceBuffer::zeroed(stream, cublas_exact::WORKSPACE_BYTES)?,
             kv_device: DeviceBuffer::zeroed(stream, outputs)?,
             score_device: DeviceBuffer::zeroed(stream, outputs)?,
+            score_plus_ape_device: DeviceBuffer::zeroed(stream, outputs)?,
         })
     }
 
@@ -1190,6 +1271,157 @@ impl StrictCompressorArena {
             .ok_or_else(|| "strict Compressor host arena size overflow".into())
     }
 
+    /// Pure-GPU strict compressor path: expands BF16 weights and input on GPU,
+    /// runs pinned cuBLAS SGEMM and GPU APE add, then downloads only the compact
+    /// `outputs`-wide FP32 rows. Bit-identical to the legacy host round-trip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_from_device_gpu(
+        &mut self,
+        module: &kernels::LoadedModule,
+        cublas: &cublas_exact::CublasExact,
+        stream: &CudaStream,
+        input_device: &DeviceBuffer<u16>,
+        wkv: &DeviceBuffer<u16>,
+        wgate: &DeviceBuffer<u16>,
+        ape: &DeviceBuffer<f32>,
+        outputs: usize,
+        ratio: usize,
+        start_pos: usize,
+    ) -> Result<v4_state::CompressorPrepared, Box<dyn Error>> {
+        if input_device.len() != self.hidden
+            || outputs != self.outputs
+            || ratio != self.ratio
+            || wkv.len() != self.wkv_device.len()
+            || wgate.len() != self.wgate_device.len()
+            || ape.len() != outputs * ratio
+        {
+            return Err("strict Compressor GPU arena geometry mismatch".into());
+        }
+        step_exact_compressor_buffers_device_into(
+            module,
+            stream,
+            input_device,
+            wkv,
+            wgate,
+            ape,
+            &mut self.kv_device,
+            &mut self.score_device,
+            &mut self.score_plus_ape_device,
+            cublas,
+            &self.workspace,
+            &mut self.input_device,
+            &mut self.wkv_device,
+            &mut self.wgate_device,
+            ratio,
+            start_pos,
+            true,
+        )?;
+        // SAFETY: all three pinned host buffers stay live inside `self` until
+        // `stream.synchronize()` completes immediately below.
+        unsafe {
+            self.kv_device
+                .copy_to_pinned_host_async(stream, &mut self.kv_f32)?;
+            self.score_device
+                .copy_to_pinned_host_async(stream, &mut self.score_f32)?;
+            self.score_plus_ape_device
+                .copy_to_pinned_host_async(stream, &mut self.score_plus_ape_f32)?;
+        }
+        stream.synchronize()?;
+        if self
+            .kv_f32
+            .as_slice()
+            .iter()
+            .chain(self.score_f32.as_slice())
+            .chain(self.score_plus_ape_f32.as_slice())
+            .any(|value| !value.is_finite())
+        {
+            return Err("strict cuBLAS Compressor produced non-finite output".into());
+        }
+        Ok(v4_state::CompressorPrepared {
+            kv_f32: self.kv_f32.as_slice().to_vec(),
+            score_f32: self.score_f32.as_slice().to_vec(),
+            score_plus_ape_f32: self.score_plus_ape_f32.as_slice().to_vec(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_from_host_gpu(
+        &mut self,
+        module: &kernels::LoadedModule,
+        cublas: &cublas_exact::CublasExact,
+        stream: &CudaStream,
+        input_bf16: &[u16],
+        wkv: &DeviceBuffer<u16>,
+        wgate: &DeviceBuffer<u16>,
+        ape: &DeviceBuffer<f32>,
+        outputs: usize,
+        ratio: usize,
+        start_pos: usize,
+    ) -> Result<v4_state::CompressorPrepared, Box<dyn Error>> {
+        if input_bf16.len() != self.hidden
+            || outputs != self.outputs
+            || ratio != self.ratio
+            || wkv.len() != self.wkv_device.len()
+            || wgate.len() != self.wgate_device.len()
+            || ape.len() != outputs * ratio
+        {
+            return Err("strict Compressor GPU arena host input length mismatch".into());
+        }
+        // SAFETY: `input_bf16` and the three host output slices all remain live
+        // until `stream.synchronize()` completes before returning.
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                self.input_bf16_device.cu_deviceptr(),
+                input_bf16.as_ptr(),
+                std::mem::size_of_val(input_bf16),
+                stream.cu_stream(),
+            )?;
+        }
+        step_exact_compressor_buffers_device_into(
+            module,
+            stream,
+            &self.input_bf16_device,
+            wkv,
+            wgate,
+            ape,
+            &mut self.kv_device,
+            &mut self.score_device,
+            &mut self.score_plus_ape_device,
+            cublas,
+            &self.workspace,
+            &mut self.input_device,
+            &mut self.wkv_device,
+            &mut self.wgate_device,
+            ratio,
+            start_pos,
+            true,
+        )?;
+        unsafe {
+            self.kv_device
+                .copy_to_pinned_host_async(stream, &mut self.kv_f32)?;
+            self.score_device
+                .copy_to_pinned_host_async(stream, &mut self.score_f32)?;
+            self.score_plus_ape_device
+                .copy_to_pinned_host_async(stream, &mut self.score_plus_ape_f32)?;
+        }
+        stream.synchronize()?;
+        if self
+            .kv_f32
+            .as_slice()
+            .iter()
+            .chain(self.score_f32.as_slice())
+            .chain(self.score_plus_ape_f32.as_slice())
+            .any(|value| !value.is_finite())
+        {
+            return Err("strict cuBLAS Compressor produced non-finite output".into());
+        }
+        Ok(v4_state::CompressorPrepared {
+            kv_f32: self.kv_f32.as_slice().to_vec(),
+            score_f32: self.score_f32.as_slice().to_vec(),
+            score_plus_ape_f32: self.score_plus_ape_f32.as_slice().to_vec(),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_from_device(
         &mut self,
@@ -1203,6 +1435,16 @@ impl StrictCompressorArena {
         ratio: usize,
         start_pos: usize,
     ) -> Result<v4_state::CompressorPrepared, Box<dyn Error>> {
+        let weights = outputs * self.hidden;
+        let ape_len = outputs * ratio;
+        if self.wkv_bf16.len() != weights {
+            self.wkv_bf16.resize(weights, 0);
+            self.wgate_bf16.resize(weights, 0);
+            self.ape_f32.resize(ape_len, 0.0);
+            self.input_f32.resize(self.hidden, 0.0);
+            self.wkv_f32.resize(weights, 0.0);
+            self.wgate_f32.resize(weights, 0.0);
+        }
         if input_bf16.len() != self.hidden
             || outputs != self.outputs
             || ratio != self.ratio
@@ -1271,9 +1513,10 @@ impl StrictCompressorArena {
         )?;
         probe_laps[6] = probe_mark.elapsed().as_micros();
         probe_mark = std::time::Instant::now();
-        self.kv_device.copy_to_host(stream, &mut self.kv_f32)?;
+        self.kv_device
+            .copy_to_host(stream, self.kv_f32.as_mut_slice())?;
         self.score_device
-            .copy_to_host(stream, &mut self.score_f32)?;
+            .copy_to_host(stream, self.score_f32.as_mut_slice())?;
         probe_laps[7] = probe_mark.elapsed().as_micros();
         probe_mark = std::time::Instant::now();
         let ape_offset = start_pos
@@ -1282,17 +1525,19 @@ impl StrictCompressorArena {
             .ok_or("strict Compressor APE offset overflow")?;
         for ((dst, &score), &ape) in self
             .score_plus_ape_f32
+            .as_mut_slice()
             .iter_mut()
-            .zip(&self.score_f32)
+            .zip(self.score_f32.as_slice())
             .zip(&self.ape_f32[ape_offset..][..outputs])
         {
             *dst = score + ape;
         }
         if self
             .kv_f32
+            .as_slice()
             .iter()
-            .chain(&self.score_f32)
-            .chain(&self.score_plus_ape_f32)
+            .chain(self.score_f32.as_slice())
+            .chain(self.score_plus_ape_f32.as_slice())
             .any(|value| !value.is_finite())
         {
             return Err("strict cuBLAS Compressor produced non-finite output".into());
@@ -1317,16 +1562,15 @@ impl StrictCompressorArena {
             );
         }
         Ok(v4_state::CompressorPrepared {
-            kv_f32: self.kv_f32.clone(),
-            score_f32: self.score_f32.clone(),
-            score_plus_ape_f32: self.score_plus_ape_f32.clone(),
+            kv_f32: self.kv_f32.as_slice().to_vec(),
+            score_f32: self.score_f32.as_slice().to_vec(),
+            score_plus_ape_f32: self.score_plus_ape_f32.as_slice().to_vec(),
         })
     }
 }
 
 pub(crate) struct StrictCompressorScratch {
-    pub(crate) hca_cublas: cublas_exact::CublasExact,
-    pub(crate) csa_cublas: cublas_exact::CublasExact,
+    pub(crate) owned_cublas: Option<cublas_exact::CublasExact>,
     pub(crate) hca: StrictCompressorArena,
     pub(crate) csa: StrictCompressorArena,
     pub(crate) csa_indexer: StrictCompressorArena,
@@ -1335,8 +1579,24 @@ pub(crate) struct StrictCompressorScratch {
 impl StrictCompressorScratch {
     pub(crate) fn new(stream: &CudaStream, hidden: usize) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
-            hca_cublas: cublas_exact::CublasExact::load()?,
-            csa_cublas: cublas_exact::CublasExact::load()?,
+            owned_cublas: Some(cublas_exact::CublasExact::load()?),
+            hca: StrictCompressorArena::new(stream, hidden, 512, 128)?,
+            csa: StrictCompressorArena::new(stream, hidden, 1_024, 4)?,
+            csa_indexer: StrictCompressorArena::new(stream, hidden, 256, 4)?,
+        })
+    }
+
+    /// Reuses an already-loaded `CublasExact` handle (e.g. from `FlashCublasSession`)
+    /// instead of re-hashing and re-loading `libcublas.so`.
+    pub(crate) fn new_with_shared_cublas(
+        stream: &CudaStream,
+        hidden: usize,
+        has_external_cublas: bool,
+    ) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            owned_cublas: (!has_external_cublas)
+                .then(cublas_exact::CublasExact::load)
+                .transpose()?,
             hca: StrictCompressorArena::new(stream, hidden, 512, 128)?,
             csa: StrictCompressorArena::new(stream, hidden, 1_024, 4)?,
             csa_indexer: StrictCompressorArena::new(stream, hidden, 256, 4)?,
@@ -1362,9 +1622,69 @@ impl StrictCompressorScratch {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_from_device(
+    pub(crate) fn run_from_device_gpu(
         &mut self,
+        module: &kernels::LoadedModule,
         stream: &CudaStream,
+        external_cublas: Option<&cublas_exact::CublasExact>,
+        input_device: &DeviceBuffer<u16>,
+        wkv: &DeviceBuffer<u16>,
+        wgate: &DeviceBuffer<u16>,
+        ape: &DeviceBuffer<f32>,
+        outputs: usize,
+        ratio: usize,
+        start_pos: usize,
+    ) -> Result<v4_state::CompressorPrepared, Box<dyn Error>> {
+        let cublas = external_cublas
+            .or(self.owned_cublas.as_ref())
+            .ok_or("strict Compressor scratch has no cuBLAS handle")?;
+        match (outputs, ratio) {
+            (512, 128) => self.hca.run_from_device_gpu(
+                module,
+                cublas,
+                stream,
+                input_device,
+                wkv,
+                wgate,
+                ape,
+                outputs,
+                ratio,
+                start_pos,
+            ),
+            (1_024, 4) => self.csa.run_from_device_gpu(
+                module,
+                cublas,
+                stream,
+                input_device,
+                wkv,
+                wgate,
+                ape,
+                outputs,
+                ratio,
+                start_pos,
+            ),
+            (256, 4) => self.csa_indexer.run_from_device_gpu(
+                module,
+                cublas,
+                stream,
+                input_device,
+                wkv,
+                wgate,
+                ape,
+                outputs,
+                ratio,
+                start_pos,
+            ),
+            _ => Err("strict Compressor scratch received unsupported layout".into()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_from_host_gpu(
+        &mut self,
+        module: &kernels::LoadedModule,
+        stream: &CudaStream,
+        external_cublas: Option<&cublas_exact::CublasExact>,
         input_bf16: &[u16],
         wkv: &DeviceBuffer<u16>,
         wgate: &DeviceBuffer<u16>,
@@ -1373,39 +1693,18 @@ impl StrictCompressorScratch {
         ratio: usize,
         start_pos: usize,
     ) -> Result<v4_state::CompressorPrepared, Box<dyn Error>> {
+        let cublas = external_cublas
+            .or(self.owned_cublas.as_ref())
+            .ok_or("strict Compressor scratch has no cuBLAS handle")?;
         match (outputs, ratio) {
-            (512, 128) => self.hca.run_from_device(
-                &self.hca_cublas,
-                stream,
-                input_bf16,
-                wkv,
-                wgate,
-                ape,
-                outputs,
-                ratio,
-                start_pos,
+            (512, 128) => self.hca.run_from_host_gpu(
+                module, cublas, stream, input_bf16, wkv, wgate, ape, outputs, ratio, start_pos,
             ),
-            (1_024, 4) => self.csa.run_from_device(
-                &self.csa_cublas,
-                stream,
-                input_bf16,
-                wkv,
-                wgate,
-                ape,
-                outputs,
-                ratio,
-                start_pos,
+            (1_024, 4) => self.csa.run_from_host_gpu(
+                module, cublas, stream, input_bf16, wkv, wgate, ape, outputs, ratio, start_pos,
             ),
-            (256, 4) => self.csa_indexer.run_from_device(
-                &self.csa_cublas,
-                stream,
-                input_bf16,
-                wkv,
-                wgate,
-                ape,
-                outputs,
-                ratio,
-                start_pos,
+            (256, 4) => self.csa_indexer.run_from_host_gpu(
+                module, cublas, stream, input_bf16, wkv, wgate, ape, outputs, ratio, start_pos,
             ),
             _ => Err("strict Compressor scratch received unsupported layout".into()),
         }
@@ -2025,8 +2324,10 @@ pub(crate) fn step_csa_indexer_projections(
         // pool holds one row's worth of buffers.
         let scratch = strict_scratch.filter(|scratch| attention_input.len() == scratch.hidden());
         if let Some(scratch) = scratch {
-            scratch.run_from_device(
+            scratch.run_from_host_gpu(
+                module,
                 stream,
+                cublas,
                 attention_input,
                 &indexer.compressor_wkv,
                 &indexer.compressor_wgate,
@@ -2134,7 +2435,7 @@ pub(crate) fn run_indexer_topk_gpu(
     unsafe {
         module.indexer_topk_v4_f32(
             stream,
-            LaunchConfig::for_num_elems(u32::try_from(selected.len())?),
+            indexer_topk_launch_config(rows)?,
             &scores,
             &valid,
             &mut selected,

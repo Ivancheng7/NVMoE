@@ -305,17 +305,21 @@ pub(crate) struct MhcCublasBuffers {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn step_flash_mhc_cublas_linear_device_into(
+pub(crate) fn step_flash_mhc_cublas_linear_device_with_scratch(
     session: &FlashCublasSession,
     module: &kernels::LoadedModule,
     stream: &CudaStream,
     input: &DeviceBuffer<u16>,
     hc_fn: &DeviceBuffer<f32>,
     mixes: &mut DeviceBuffer<f32>,
+    input_f32: &mut DeviceBuffer<f32>,
+    squares: &mut DeviceBuffer<f32>,
+    raw_dot: &mut DeviceBuffer<f32>,
+    rsqrt: &mut DeviceBuffer<f32>,
+    debug: &mut DeviceBuffer<u32>,
     rows: usize,
     hidden: usize,
-    capture_rsqrt_debug: bool,
-) -> Result<MhcCublasBuffers, Box<dyn Error>> {
+) -> Result<(), Box<dyn Error>> {
     let k = v4_state::HC
         .checked_mul(hidden)
         .ok_or("Flash mHC cuBLAS K overflow")?;
@@ -325,17 +329,14 @@ pub(crate) fn step_flash_mhc_cublas_linear_device_into(
         || input.len() != rows * k
         || hc_fn.len() != v4_state::MIX * k
         || mixes.len() != rows * v4_state::MIX
+        || input_f32.len() != input.len()
+        || squares.len() != input.len()
+        || raw_dot.len() != mixes.len()
+        || rsqrt.len() != rows
     {
-        return Err("Flash mHC cuBLAS SGEMM geometry must be rows x 24 x 16384".into());
+        return Err("Flash mHC cuBLAS SGEMM scratch geometry mismatch".into());
     }
-    let mut input_f32 = DeviceBuffer::<f32>::zeroed(stream, input.len())?;
-    let mut squares = DeviceBuffer::<f32>::zeroed(stream, input.len())?;
-    let raw_dot = DeviceBuffer::<f32>::zeroed(stream, mixes.len())?;
-    let mut rsqrt = DeviceBuffer::<f32>::zeroed(stream, rows)?;
-    let mut rsqrt_debug = capture_rsqrt_debug
-        .then(|| DeviceBuffer::<u32>::zeroed(stream, rows * FLASH_MHC_RSQRT_DEBUG_FIELDS))
-        .transpose()?;
-    launch_v4_bf16_to_f32(module, stream, input, &mut input_f32)?;
+    launch_v4_bf16_to_f32(module, stream, input, input_f32)?;
     let device_const = |pointer: u64| pointer as usize as *const std::ffi::c_void;
     let device_mut = |pointer: u64| pointer as usize as *mut std::ffi::c_void;
     for row in 0..rows {
@@ -368,8 +369,6 @@ pub(crate) fn step_flash_mhc_cublas_linear_device_into(
             k,
         )?;
     }
-    let mut empty_debug = DeviceBuffer::<u32>::zeroed(stream, 0)?;
-    let debug = rsqrt_debug.as_mut().unwrap_or(&mut empty_debug);
     // SAFETY: the square launch owns each input lane, the fixed reduction owns
     // one complete 16,384-wide row, and the final scale owns 24 disjoint dots.
     unsafe {
@@ -377,7 +376,7 @@ pub(crate) fn step_flash_mhc_cublas_linear_device_into(
             stream,
             LaunchConfig::for_num_elems(u32::try_from(input.len())?),
             input,
-            &mut squares,
+            squares,
         )?;
         module.mhc_flash_reduce_rsqrt_16384(
             stream,
@@ -386,18 +385,57 @@ pub(crate) fn step_flash_mhc_cublas_linear_device_into(
                 block_dim: (512, 1, 1),
                 shared_mem_bytes: 0,
             },
-            &squares,
-            &mut rsqrt,
+            squares,
+            rsqrt,
             debug,
         )?;
         module.mhc_scale_raw_dot_by_rsqrt_v4(
             stream,
             LaunchConfig::for_num_elems(u32::try_from(rows)?),
-            &raw_dot,
-            &rsqrt,
+            raw_dot,
+            rsqrt,
             mixes,
         )?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_flash_mhc_cublas_linear_device_into(
+    session: &FlashCublasSession,
+    module: &kernels::LoadedModule,
+    stream: &CudaStream,
+    input: &DeviceBuffer<u16>,
+    hc_fn: &DeviceBuffer<f32>,
+    mixes: &mut DeviceBuffer<f32>,
+    rows: usize,
+    hidden: usize,
+    capture_rsqrt_debug: bool,
+) -> Result<MhcCublasBuffers, Box<dyn Error>> {
+    let mut input_f32 = DeviceBuffer::<f32>::zeroed(stream, input.len())?;
+    let mut squares = DeviceBuffer::<f32>::zeroed(stream, input.len())?;
+    let mut raw_dot = DeviceBuffer::<f32>::zeroed(stream, mixes.len())?;
+    let mut rsqrt = DeviceBuffer::<f32>::zeroed(stream, rows)?;
+    let mut rsqrt_debug = capture_rsqrt_debug
+        .then(|| DeviceBuffer::<u32>::zeroed(stream, rows * FLASH_MHC_RSQRT_DEBUG_FIELDS))
+        .transpose()?;
+    let mut empty_debug = DeviceBuffer::<u32>::zeroed(stream, 0)?;
+    let debug = rsqrt_debug.as_mut().unwrap_or(&mut empty_debug);
+    step_flash_mhc_cublas_linear_device_with_scratch(
+        session,
+        module,
+        stream,
+        input,
+        hc_fn,
+        mixes,
+        &mut input_f32,
+        &mut squares,
+        &mut raw_dot,
+        &mut rsqrt,
+        debug,
+        rows,
+        hidden,
+    )?;
     Ok(MhcCublasBuffers {
         _input_f32: input_f32,
         _squares: squares,
@@ -412,33 +450,44 @@ pub(crate) struct RouterCublasBuffers {
     pub(crate) _gate_f32: DeviceBuffer<f32>,
 }
 
-pub(crate) fn step_flash_router_cublas_linear_device_into(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_flash_router_cublas_linear_device_with_scratch(
     session: &FlashCublasSession,
     module: &kernels::LoadedModule,
     stream: &CudaStream,
     input: &DeviceBuffer<u16>,
     gate: &DeviceBuffer<u16>,
+    cached_gate_f32: Option<&DeviceBuffer<f32>>,
+    input_f32: &mut DeviceBuffer<f32>,
+    gate_f32_scratch: &mut DeviceBuffer<f32>,
     logits: &mut DeviceBuffer<f32>,
     rows: usize,
     hidden: usize,
     experts: usize,
-) -> Result<RouterCublasBuffers, Box<dyn Error>> {
+) -> Result<(), Box<dyn Error>> {
     if hidden != v4_spec::FLASH_0731.hidden
         || experts != v4_spec::FLASH_0731.routed_experts
         || rows == 0
         || input.len() != rows * hidden
         || gate.len() != experts * hidden
         || logits.len() != rows * experts
+        || input_f32.len() != input.len()
     {
         return Err("Flash router cuBLAS SGEMM geometry must be rows x 256 x 4096".into());
     }
-    let mut input_f32 = DeviceBuffer::<f32>::zeroed(stream, input.len())?;
-    let mut gate_f32 = DeviceBuffer::<f32>::zeroed(stream, gate.len())?;
-    // ponytail: converts the 256x4096 gate per router call; merge into an
-    // existing fixed-weight cache only after this arm proves parity and a
-    // profile attributes material time to conversion.
-    launch_v4_bf16_to_f32(module, stream, input, &mut input_f32)?;
-    launch_v4_bf16_to_f32(module, stream, gate, &mut gate_f32)?;
+    launch_v4_bf16_to_f32(module, stream, input, input_f32)?;
+    let gate_ptr = if let Some(cached) = cached_gate_f32 {
+        if cached.len() != gate.len() {
+            return Err("cached router gate_f32 length mismatch".into());
+        }
+        cached.cu_deviceptr()
+    } else {
+        if gate_f32_scratch.len() != gate.len() {
+            return Err("router gate_f32 scratch length mismatch".into());
+        }
+        launch_v4_bf16_to_f32(module, stream, gate, gate_f32_scratch)?;
+        gate_f32_scratch.cu_deviceptr()
+    };
     let device_const = |pointer: u64| pointer as usize as *const std::ffi::c_void;
     let device_mut = |pointer: u64| pointer as usize as *mut std::ffi::c_void;
     for row in 0..rows {
@@ -454,7 +503,7 @@ pub(crate) fn step_flash_router_cublas_linear_device_into(
             stream.cu_stream().cast::<std::ffi::c_void>(),
             device_mut(session.workspace.cu_deviceptr()),
             session.workspace.num_bytes(),
-            device_const(gate_f32.cu_deviceptr()),
+            device_const(gate_ptr),
             device_const(
                 input_f32
                     .cu_deviceptr()
@@ -471,6 +520,37 @@ pub(crate) fn step_flash_router_cublas_linear_device_into(
             hidden,
         )?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_flash_router_cublas_linear_device_into(
+    session: &FlashCublasSession,
+    module: &kernels::LoadedModule,
+    stream: &CudaStream,
+    input: &DeviceBuffer<u16>,
+    gate: &DeviceBuffer<u16>,
+    logits: &mut DeviceBuffer<f32>,
+    rows: usize,
+    hidden: usize,
+    experts: usize,
+) -> Result<RouterCublasBuffers, Box<dyn Error>> {
+    let mut input_f32 = DeviceBuffer::<f32>::zeroed(stream, input.len())?;
+    let mut gate_f32 = DeviceBuffer::<f32>::zeroed(stream, gate.len())?;
+    step_flash_router_cublas_linear_device_with_scratch(
+        session,
+        module,
+        stream,
+        input,
+        gate,
+        None,
+        &mut input_f32,
+        &mut gate_f32,
+        logits,
+        rows,
+        hidden,
+        experts,
+    )?;
     Ok(RouterCublasBuffers {
         _input_f32: input_f32,
         _gate_f32: gate_f32,
@@ -603,9 +683,13 @@ pub(crate) struct LayerStageTelemetry {
     pub(crate) routed_source_bytes: usize,
     pub(crate) routed_h2d_bytes: usize,
     pub(crate) routed_expert_loads: usize,
-    /// Route slots served from the identity cache instead of a disk read, when
-    /// `COLIBRI_V4_ROUTED_EXPERT_CACHE` is on. 0 on every other path.
+    /// Route slots served from cache (VRAM L1 or host L2) instead of a disk read.
     pub(crate) routed_cache_hits: usize,
+    pub(crate) routed_vram_hits: usize,
+    pub(crate) routed_vram_misses: usize,
+    pub(crate) routed_vram_fills: usize,
+    pub(crate) routed_vram_evictions: usize,
+    pub(crate) routed_vram_bypasses: usize,
     pub(crate) routed_parallel_batch_wall_ns: Option<u64>,
     pub(crate) routed_parallel_read_horizon_ns: Option<u64>,
 }
@@ -687,6 +771,11 @@ impl std::ops::AddAssign for LayerStageTelemetry {
             routed_h2d_bytes,
             routed_expert_loads,
             routed_cache_hits,
+            routed_vram_hits,
+            routed_vram_misses,
+            routed_vram_fills,
+            routed_vram_evictions,
+            routed_vram_bypasses,
         );
         self.routed_prefetched = self.routed_prefetched && other.routed_prefetched;
         self.routed_fanout = self.routed_fanout && other.routed_fanout;

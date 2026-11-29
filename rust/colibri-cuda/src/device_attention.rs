@@ -1118,7 +1118,7 @@ pub(crate) fn prepare_generic_device_attention_row(
         unsafe {
             module.indexer_topk_v4_f32(
                 stream,
-                LaunchConfig::for_num_elems(u32::try_from(selected)?),
+                indexer_topk_launch_config(1)?,
                 &scratch.indexer_scores,
                 &scratch.indexer_valid,
                 &mut scratch.indexer_selected,
@@ -2111,13 +2111,15 @@ pub(crate) fn step_exact_compressor_buffers_device_into(
     refresh_weights: bool,
 ) -> Result<(), Box<dyn Error>> {
     let outputs = kv.len();
-    if input.len() != v4_state::HIDDEN
-        || wkv.len() != outputs * v4_state::HIDDEN
+    let hidden = input.len();
+    if hidden == 0
+        || outputs == 0
+        || wkv.len() != outputs * hidden
         || wgate.len() != wkv.len()
         || ape.len() != ratio * outputs
         || score.len() != outputs
         || score_plus_ape.len() != outputs
-        || input_f32.len() != input.len()
+        || input_f32.len() != hidden
         || wkv_f32.len() != wkv.len()
         || wgate_f32.len() != wgate.len()
     {
@@ -2138,7 +2140,7 @@ pub(crate) fn step_exact_compressor_buffers_device_into(
         device_const(input_f32.cu_deviceptr()),
         device_mut(kv.cu_deviceptr()),
         outputs,
-        v4_state::HIDDEN,
+        hidden,
     )?;
     cublas.sgemm_mn1(
         stream.cu_stream().cast::<std::ffi::c_void>(),
@@ -2148,7 +2150,7 @@ pub(crate) fn step_exact_compressor_buffers_device_into(
         device_const(input_f32.cu_deviceptr()),
         device_mut(score.cu_deviceptr()),
         outputs,
-        v4_state::HIDDEN,
+        hidden,
     )?;
     let ape_offset = (start_pos % ratio)
         .checked_mul(outputs)
@@ -2698,7 +2700,7 @@ pub(crate) fn step_device_attention_after_commit(
             )?;
             module.indexer_topk_v4_f32(
                 stream,
-                LaunchConfig::for_num_elems(u32::try_from(csa_compressed_rows)?),
+                indexer_topk_launch_config(1)?,
                 &state.indexer_scores,
                 &state.indexer_valid,
                 &mut state.indexer_selected,

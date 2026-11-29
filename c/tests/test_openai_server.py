@@ -164,7 +164,7 @@ class ProtocolTest(unittest.TestCase):
                  patch.object(APIServer, "serve_forever", side_effect=RuntimeError("stop")):
                 with self.assertRaisesRegex(RuntimeError, "stop"):
                     serve("/native/flash", engine="flash-engine", env=child_env,
-                          flash_base=True, max_tokens=64, port=port)
+                          flash_base=True, max_tokens=1024, port=port)
             self.assertEqual(captured["COLIBRI_V4_FLASH_SERVE"], "1")
             self.assertEqual(captured["COLIBRI_DSV4_MODEL_DIR"], "/native/flash")
             self.assertNotIn("COLIBRI_V4_RESULT_JSONL", captured)
@@ -822,6 +822,17 @@ class EngineErrorFrameTest(unittest.TestCase):
         err = _engine_error(["CONTEXT_EXCEEDED"], "CONTEXT_EXCEEDED")
         self.assertIsInstance(err, APIError)
         self.assertEqual(err.status, 400)
+
+    def test_legacy_context_window_exceeded_also_becomes_a_400(self):
+        err = _engine_error(
+            ["CONTEXT_WINDOW_EXCEEDED", "200", "128"],
+            "CONTEXT_WINDOW_EXCEEDED 200 128",
+        )
+        self.assertIsInstance(err, APIError)
+        self.assertEqual(err.status, 400)
+        self.assertEqual(err.code, "context_length_exceeded")
+        self.assertIn("128", err.message)
+        self.assertIn("200", err.message)
 class UnclosedToolCallTest(unittest.TestCase):
     """#401: the model opens <tool_call>, emits a well-formed call, then stops without the
     closing tag (budget ran out, or quantization mangled it). The strict regex needs both tags,

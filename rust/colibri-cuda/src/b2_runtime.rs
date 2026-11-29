@@ -3,6 +3,260 @@ use super::*;
 /// Device VRAM headroom reserved when clamping fixed-weight residency budgets.
 pub(crate) const V4_DEVICE_CAPACITY_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
+/// Incremental compressed-KV VRAM cost per context token on Flash-0731:
+/// 21 CSA/4 layers * (512 + 128) * 2 B / 4 (= 6720 B/tok) +
+/// 20 HCA/128 layers * 512 * 2 B / 128 (= 160 B/tok) = 6880 B/tok.
+#[cfg(test)]
+pub(crate) const FLASH_KV_BYTES_PER_TOKEN: usize = 6_880;
+
+/// Conservative upper bound for Flash-0731's 43-layer fixed-weight residency
+/// pool plus cached learned-router `gate_f32` tables (~6.65 GiB measured).
+pub(crate) const FLASH_FIXED_RESIDENT_ESTIMATE_BYTES: usize = 7 * 1024 * 1024 * 1024;
+
+/// Conservative estimate for non-KV, non-attention runtime GPU scratch
+/// (single-row FFN scratch + 128-row batched prefill FFN scratch + 6 routed
+/// fan-out execution slots).
+pub(crate) const FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Unified priority-ordered VRAM budget shared by Module A (long-context KV +
+/// attention scratch) and Module B (VRAM routed-expert cache).
+///
+/// Priority order:
+/// 1. `fixed_resident_bytes` (43-layer fixed weights)
+/// 2. `final_head_bytes` (resident BF16 / exact final head)
+/// 3. `kv_cache_bytes + attention_scratch_bytes + runtime_scratch_bytes`
+/// 4. `safety_headroom_bytes` (`COLIBRI_V4_VRAM_HEADROOM_MIB`, default 1024 MiB)
+/// 5. Remaining VRAM -> `available_for_vram_expert_cache_bytes` (Module B)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FlashVramBudget {
+    pub(crate) available_vram_bytes: usize,
+    pub(crate) fixed_resident_bytes: usize,
+    pub(crate) final_head_bytes: usize,
+    pub(crate) kv_cache_bytes: usize,
+    pub(crate) attention_scratch_bytes: usize,
+    pub(crate) runtime_scratch_bytes: usize,
+    pub(crate) safety_headroom_bytes: usize,
+    pub(crate) requested_max_context: usize,
+    pub(crate) effective_max_context: usize,
+    pub(crate) available_for_vram_expert_cache_bytes: usize,
+    pub(crate) configured_expert_cache_slots: Option<usize>,
+}
+
+impl FlashVramBudget {
+    /// Incremental KV bytes per context token for `spec` (`6880` for Flash-0731).
+    pub(crate) fn kv_bytes_per_token(spec: &'static v4_spec::V4Spec) -> usize {
+        let mut total = 0_usize;
+        for layer in 0..spec.layers {
+            match spec.compression_ratio(layer) {
+                Ok(4) => {
+                    total = total.saturating_add(
+                        (v4_state::Q_HEAD_DIM + 128) * std::mem::size_of::<u16>() / 4,
+                    );
+                }
+                Ok(128) => {
+                    total = total
+                        .saturating_add(v4_state::Q_HEAD_DIM * std::mem::size_of::<u16>() / 128);
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
+    /// Combined `(kv_cache_bytes, attention_scratch_bytes)` for `max_context`.
+    pub(crate) fn kv_and_scratch_bytes(
+        spec: &'static v4_spec::V4Spec,
+        max_context: usize,
+    ) -> Result<(usize, usize), Box<dyn Error>> {
+        let ctx = max_context.clamp(v4_state::KV_WINDOW, MAX_V4_MAX_CONTEXT);
+        let kv_bytes = DeviceModelKvCache::estimate_bytes(spec, ctx)?;
+        let scratch_bytes =
+            AttentionDeviceScratch::estimate_bytes(spec, ATTENTION_DEVICE_CHAIN_MAX_ROWS, ctx)?;
+        Ok((kv_bytes, scratch_bytes))
+    }
+
+    /// Estimated VRAM footprint for the requested final-head execution arm.
+    pub(crate) fn estimate_final_head_bytes(
+        spec: &'static v4_spec::V4Spec,
+        arm: FlashFinalHeadArm,
+    ) -> usize {
+        match arm {
+            FlashFinalHeadArm::Cpu => 0,
+            FlashFinalHeadArm::GpuBf16 => spec
+                .vocab
+                .saturating_mul(spec.hidden)
+                .saturating_mul(std::mem::size_of::<u16>())
+                .saturating_add(spec.vocab.saturating_mul(std::mem::size_of::<f32>()))
+                .saturating_add(spec.hidden.saturating_mul(std::mem::size_of::<u16>())),
+            FlashFinalHeadArm::GpuExact => spec
+                .vocab
+                .saturating_mul(spec.hidden)
+                .saturating_mul(std::mem::size_of::<f32>()),
+        }
+    }
+
+    /// Estimated fixed-weight residency claim for planning before warmup,
+    /// respecting `COLIBRI_V4_FIXED_RESIDENT_GIB` (`0` disables residency).
+    pub(crate) fn estimate_fixed_resident_bytes(
+        spec: &'static v4_spec::V4Spec,
+    ) -> Result<usize, Box<dyn Error>> {
+        if !flash_b1_resident_enabled(spec, 1)? {
+            return Ok(0);
+        }
+        let requested = match std::env::var_os("COLIBRI_V4_FIXED_RESIDENT_GIB") {
+            None => 10 * 1024 * 1024 * 1024,
+            Some(value) => {
+                let text = value.to_string_lossy();
+                let gib = text
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| "COLIBRI_V4_FIXED_RESIDENT_GIB must be a GiB value")?;
+                if !gib.is_finite() || gib < 0.0 {
+                    return Err(
+                        "COLIBRI_V4_FIXED_RESIDENT_GIB must be finite and non-negative".into(),
+                    );
+                }
+                (gib * 1024.0 * 1024.0 * 1024.0) as usize
+            }
+        };
+        Ok(requested.min(FLASH_FIXED_RESIDENT_ESTIMATE_BYTES))
+    }
+
+    /// Plans the unified VRAM budget given `available_vram_bytes` and priority
+    /// reservations. If `requested_max_context` exceeds the remaining KV+scratch
+    /// capacity, `effective_max_context` is safely clamped downward (at least
+    /// `KV_WINDOW = 128`) and a warning is emitted to stderr.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan(
+        spec: &'static v4_spec::V4Spec,
+        available_vram_bytes: usize,
+        fixed_resident_bytes: usize,
+        final_head_bytes: usize,
+        runtime_scratch_bytes: usize,
+        safety_headroom_bytes: usize,
+        requested_max_context: usize,
+        configured_expert_cache_slots: Option<usize>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let requested_max_context =
+            requested_max_context.clamp(v4_state::KV_WINDOW, MAX_V4_MAX_CONTEXT);
+        let reserved_non_kv = fixed_resident_bytes
+            .saturating_add(final_head_bytes)
+            .saturating_add(runtime_scratch_bytes)
+            .saturating_add(safety_headroom_bytes);
+        let kv_and_scratch_cap = available_vram_bytes.saturating_sub(reserved_non_kv);
+
+        let (req_kv, req_scratch) = Self::kv_and_scratch_bytes(spec, requested_max_context)?;
+        let req_total = req_kv.saturating_add(req_scratch);
+
+        let (effective_max_context, kv_cache_bytes, attention_scratch_bytes) = if req_total
+            <= kv_and_scratch_cap
+        {
+            (requested_max_context, req_kv, req_scratch)
+        } else {
+            let (base_kv, base_scratch) = Self::kv_and_scratch_bytes(spec, v4_state::KV_WINDOW)?;
+            let base_total = base_kv.saturating_add(base_scratch);
+            if kv_and_scratch_cap <= base_total {
+                eprintln!(
+                    "VRAM_BUDGET_CLAMP requested_max_context={requested_max_context} effective_max_context={} kv_and_scratch_cap={kv_and_scratch_cap} base_required={base_total}",
+                    v4_state::KV_WINDOW
+                );
+                (v4_state::KV_WINDOW, base_kv, base_scratch)
+            } else {
+                let mut lo = v4_state::KV_WINDOW;
+                let mut hi = requested_max_context;
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    let (kv_b, sc_b) = Self::kv_and_scratch_bytes(spec, mid)?;
+                    if kv_b.saturating_add(sc_b) <= kv_and_scratch_cap {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                let clamped = (lo / 4 * 4).max(v4_state::KV_WINDOW);
+                let (kv_b, sc_b) = Self::kv_and_scratch_bytes(spec, clamped)?;
+                eprintln!(
+                    "VRAM_BUDGET_CLAMP requested_max_context={requested_max_context} effective_max_context={clamped} kv_and_scratch_cap={kv_and_scratch_cap} kv_bytes={kv_b} scratch_bytes={sc_b} kv_bytes_per_token={}",
+                    Self::kv_bytes_per_token(spec)
+                );
+                (clamped, kv_b, sc_b)
+            }
+        };
+
+        let total_committed = reserved_non_kv
+            .saturating_add(kv_cache_bytes)
+            .saturating_add(attention_scratch_bytes);
+        let available_for_vram_expert_cache_bytes =
+            available_vram_bytes.saturating_sub(total_committed);
+
+        Ok(Self {
+            available_vram_bytes,
+            fixed_resident_bytes,
+            final_head_bytes,
+            kv_cache_bytes,
+            attention_scratch_bytes,
+            runtime_scratch_bytes,
+            safety_headroom_bytes,
+            requested_max_context,
+            effective_max_context,
+            available_for_vram_expert_cache_bytes,
+            configured_expert_cache_slots,
+        })
+    }
+
+    /// Plans the budget directly from live `cuMemGetInfo_v2` and `env_flags`.
+    pub(crate) fn plan_from_device(
+        spec: &'static v4_spec::V4Spec,
+        fixed_resident_bytes: usize,
+        final_head_bytes: usize,
+        runtime_scratch_bytes: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        let available_vram_bytes = device_available_bytes()?;
+        let safety_headroom_bytes = v4_vram_headroom_mib().saturating_mul(1024 * 1024);
+        let requested_max_context = v4_max_context();
+        let configured_expert_cache_slots = v4_vram_expert_cache_slots();
+        Self::plan(
+            spec,
+            available_vram_bytes,
+            fixed_resident_bytes,
+            final_head_bytes,
+            runtime_scratch_bytes,
+            safety_headroom_bytes,
+            requested_max_context,
+            configured_expert_cache_slots,
+        )
+    }
+
+    /// Refreshes remaining VRAM available for Module B's routed-expert cache
+    /// from live free VRAM after fixed weights, final head, KV cache, and
+    /// attention scratches have been allocated.
+    pub(crate) fn refresh_available_for_expert_cache(
+        &self,
+        live_free_vram_bytes: usize,
+        unallocated_runtime_scratch_bytes: usize,
+    ) -> Self {
+        let mut refreshed = *self;
+        refreshed.available_for_vram_expert_cache_bytes = live_free_vram_bytes
+            .saturating_sub(unallocated_runtime_scratch_bytes)
+            .saturating_sub(self.safety_headroom_bytes);
+        refreshed
+    }
+
+    /// Computes how many VRAM routed-expert cache slots Module B may allocate
+    /// given the byte footprint of one expert slot (`expert_slot_bytes`).
+    pub(crate) fn vram_expert_cache_slots(&self, expert_slot_bytes: usize) -> usize {
+        if expert_slot_bytes == 0 {
+            return 0;
+        }
+        let budget_cap = self.available_for_vram_expert_cache_bytes / expert_slot_bytes;
+        match self.configured_expert_cache_slots {
+            None => budget_cap,
+            Some(0) => 0,
+            Some(configured) => configured.min(budget_cap),
+        }
+    }
+}
+
 pub(crate) fn parse_gib_budget(name: &str) -> Result<usize, Box<dyn Error>> {
     let value = match std::env::var(name) {
         Ok(value) => value.parse::<f64>()?,
@@ -182,7 +436,7 @@ pub(crate) fn flash_b1_compressor_arena_enabled(
 /// bit-identical outputs. `=0` puts the streaming path back so runs recorded
 /// against it stay reproducible; any other whole number of GiB becomes the
 /// budget. The result is clamped to what the card actually has free (minus
-/// headroom) by [`flash_b1_resident_budget_bytes`], so a small card keeps a
+/// headroom) by [`flash_b1_resident_budget_bytes_with_existing`], so a small card keeps a
 /// prefix resident instead of failing to allocate.
 pub(crate) fn flash_b1_resident_enabled(
     spec: &'static v4_spec::V4Spec,
@@ -207,19 +461,34 @@ pub(crate) fn flash_b1_resident_enabled(
     }
 }
 
-/// The residency budget in bytes for this run, or zero when residency is off.
-///
-/// The requested budget is clamped to the device's free memory minus the same
-/// headroom the fixed-layer cache preflight uses, so the resident set can never
-/// turn into an allocation failure on a smaller card. When the clamp bites, the
-/// capture loop stops once the budget is spent and the remaining layers keep
-/// streaming; the `CACHE_PREFLIGHT_FALLBACK` line says what it was cut to.
-pub(crate) fn flash_b1_resident_budget_bytes(
+pub(crate) fn clamp_resident_budget_with_existing(
+    requested: usize,
+    existing_resident_bytes: usize,
+    available_device_bytes: usize,
+) -> usize {
+    let remaining_requested = requested.saturating_sub(existing_resident_bytes);
+    if remaining_requested == 0 {
+        return existing_resident_bytes;
+    }
+    let additional = preflight_cache_budget(
+        remaining_requested,
+        available_device_bytes,
+        V4_DEVICE_CAPACITY_HEADROOM_BYTES,
+        "fixed_resident",
+    );
+    existing_resident_bytes.saturating_add(additional)
+}
+
+/// Computes the total residency budget in bytes taking already-resident bytes
+/// into account so repeated serve requests never exceed `COLIBRI_V4_FIXED_RESIDENT_GIB`
+/// or repeatedly claim fresh VRAM headroom beyond the configured cap.
+pub(crate) fn flash_b1_resident_budget_bytes_with_existing(
     spec: &'static v4_spec::V4Spec,
     requests: usize,
+    existing_resident_bytes: usize,
 ) -> Result<usize, Box<dyn Error>> {
     if !flash_b1_resident_enabled(spec, requests)? {
-        return Ok(0);
+        return Ok(existing_resident_bytes);
     }
     let requested = match std::env::var_os("COLIBRI_V4_FIXED_RESIDENT_GIB") {
         None => 10 * 1024 * 1024 * 1024,
@@ -235,11 +504,10 @@ pub(crate) fn flash_b1_resident_budget_bytes(
             (gib * 1024.0 * 1024.0 * 1024.0) as usize
         }
     };
-    Ok(preflight_cache_budget(
+    Ok(clamp_resident_budget_with_existing(
         requested,
+        existing_resident_bytes,
         device_available_bytes()?,
-        V4_DEVICE_CAPACITY_HEADROOM_BYTES,
-        "fixed_resident",
     ))
 }
 
@@ -392,9 +660,9 @@ pub(crate) fn load_b2_raw_runtime_from_host_ref_with_weights(
             weights,
             // The slot restages the weights but not the expert shard handle,
             // which each layer pass opens for the routed read.
-            expert_shard: safetensors::ShardFile::open(
+            expert_shard: std::sync::Arc::new(safetensors::ShardFile::open(
                 model_dir.join(spec.shard_name(layer + 2)?),
-            )?,
+            )?),
         },
         None => upload_layer_runtime_for(spec, model_dir, layer, host, stream)?,
     };
@@ -428,6 +696,7 @@ pub(crate) fn load_b2_raw_runtime_from_host_ref_with_weights(
         raw: RawLoadedLayerRuntime {
             runtime,
             wo_a_raw,
+            gate_f32: None,
             resident_bytes,
         },
     })

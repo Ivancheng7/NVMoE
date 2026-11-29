@@ -248,12 +248,13 @@ impl LayerDeviceWeights {
 
 pub(crate) struct LoadedLayerRuntime {
     pub(crate) weights: LayerDeviceWeights,
-    pub(crate) expert_shard: safetensors::ShardFile,
+    pub(crate) expert_shard: std::sync::Arc<safetensors::ShardFile>,
 }
 
 pub(crate) struct RawLoadedLayerRuntime {
     pub(crate) runtime: LoadedLayerRuntime,
     pub(crate) wo_a_raw: DeviceBuffer<u8>,
+    pub(crate) gate_f32: Option<DeviceBuffer<f32>>,
     pub(crate) resident_bytes: usize,
 }
 

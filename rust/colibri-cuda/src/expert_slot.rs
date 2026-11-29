@@ -1,5 +1,195 @@
 use super::*;
 
+pub(crate) struct ExpertBatchScratch {
+    pub(crate) rows_cap: usize,
+    pub(crate) input_fp8: DeviceBuffer<u8>,
+    pub(crate) input_scales: DeviceBuffer<u8>,
+    pub(crate) gate: DeviceBuffer<u16>,
+    pub(crate) up: DeviceBuffer<u16>,
+    pub(crate) routed: DeviceBuffer<u16>,
+    pub(crate) routed_fp8: DeviceBuffer<u8>,
+    pub(crate) routed_scales: DeviceBuffer<u8>,
+    pub(crate) output_bf16: DeviceBuffer<u16>,
+    pub(crate) output_f32: DeviceBuffer<f32>,
+    pub(crate) route_weights_host: PinnedHostBuffer<f32>,
+    pub(crate) route_weights_dev: DeviceBuffer<f32>,
+}
+
+impl ExpertBatchScratch {
+    fn new(
+        context: &std::sync::Arc<CudaContext>,
+        stream: &CudaStream,
+        spec: &'static v4_spec::V4Spec,
+        rows_cap: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            rows_cap,
+            input_fp8: DeviceBuffer::zeroed(stream, rows_cap * spec.hidden)?,
+            input_scales: DeviceBuffer::zeroed(
+                stream,
+                rows_cap * spec.hidden / v4_state::FP8_BLOCK,
+            )?,
+            gate: DeviceBuffer::zeroed(stream, rows_cap * spec.moe_intermediate)?,
+            up: DeviceBuffer::zeroed(stream, rows_cap * spec.moe_intermediate)?,
+            routed: DeviceBuffer::zeroed(stream, rows_cap * spec.moe_intermediate)?,
+            routed_fp8: DeviceBuffer::zeroed(stream, rows_cap * spec.moe_intermediate)?,
+            routed_scales: DeviceBuffer::zeroed(
+                stream,
+                rows_cap * spec.moe_intermediate / v4_state::FP8_BLOCK,
+            )?,
+            output_bf16: DeviceBuffer::zeroed(stream, rows_cap * spec.hidden)?,
+            output_f32: DeviceBuffer::zeroed(stream, rows_cap * spec.hidden)?,
+            route_weights_host: PinnedHostBuffer::zeroed(context, rows_cap)?,
+            route_weights_dev: DeviceBuffer::zeroed(stream, rows_cap)?,
+        })
+    }
+}
+
+/// Persistent worker pool replacing per-layer `std::thread::scope` spawn/join.
+/// Each thread binds the CUDA context once at startup and waits on an mpsc channel.
+pub(crate) struct RoutedWorkerPool {
+    senders: Vec<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send + 'static>>>,
+    dones: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl RoutedWorkerPool {
+    pub(crate) fn new(
+        context: &std::sync::Arc<CudaContext>,
+        count: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut senders = Vec::with_capacity(count);
+        let mut dones = Vec::with_capacity(count);
+        let mut handles = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (task_tx, task_rx) =
+                std::sync::mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+            let ctx = context.clone();
+            let handle = std::thread::spawn(move || {
+                let _ = ctx.bind_to_thread();
+                while let Ok(task) = task_rx.recv() {
+                    let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                    {
+                        Ok(()) => Ok(()),
+                        Err(payload) => {
+                            let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                                (*s).to_owned()
+                            } else if let Some(s) = payload.downcast_ref::<String>() {
+                                s.clone()
+                            } else {
+                                "unknown panic payload".to_owned()
+                            };
+                            Err(message)
+                        }
+                    };
+                    if done_tx.send(status).is_err() {
+                        break;
+                    }
+                }
+            });
+            senders.push(task_tx);
+            dones.push(done_rx);
+            handles.push(handle);
+        }
+        Ok(Self {
+            senders,
+            dones,
+            handles,
+        })
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.senders.len()
+    }
+
+    /// Dispatches up to `self.width()` scoped tasks onto the persistent worker
+    /// threads while running `main_fn` on the caller thread, unconditionally
+    /// joining every dispatched worker before returning or unwinding.
+    ///
+    /// Returns `Err` if any dispatched worker panicked (after all sibling
+    /// workers have finished and leaving the pool healthy for future rounds).
+    pub(crate) fn scope_dispatch<'env, M, R>(
+        &self,
+        tasks: Vec<Box<dyn FnOnce() + Send + 'env>>,
+        main_fn: M,
+    ) -> Result<R, String>
+    where
+        M: FnOnce() -> R,
+    {
+        struct JoinGuard<'a> {
+            dones: &'a [std::sync::mpsc::Receiver<Result<(), String>>],
+            dispatched: usize,
+        }
+        impl JoinGuard<'_> {
+            fn finish(mut self) -> Result<(), String> {
+                let mut first_error = None;
+                for (index, rx) in self.dones[..self.dispatched].iter().enumerate() {
+                    match rx.recv() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(message)) => {
+                            if first_error.is_none() {
+                                first_error = Some(format!(
+                                    "persistent routed worker {index} panicked: {message}"
+                                ));
+                            }
+                        }
+                        Err(_) => {
+                            if first_error.is_none() {
+                                first_error = Some(format!(
+                                    "persistent routed worker {index} exited unexpectedly"
+                                ));
+                            }
+                        }
+                    }
+                }
+                self.dispatched = 0;
+                match first_error {
+                    Some(message) => Err(message),
+                    None => Ok(()),
+                }
+            }
+        }
+        impl Drop for JoinGuard<'_> {
+            fn drop(&mut self) {
+                for rx in &self.dones[..self.dispatched] {
+                    let _ = rx.recv();
+                }
+            }
+        }
+        assert!(
+            tasks.len() <= self.senders.len(),
+            "RoutedWorkerPool received more tasks than persistent workers"
+        );
+        let mut guard = JoinGuard {
+            dones: &self.dones,
+            dispatched: 0,
+        };
+        for (index, task) in tasks.into_iter().enumerate() {
+            // SAFETY: `JoinGuard::finish` / `JoinGuard::drop` unconditionally
+            // waits for every dispatched worker to finish before `scope_dispatch`
+            // returns or unwinds, so `'env` strictly outlives every worker execution.
+            let erased: Box<dyn FnOnce() + Send + 'static> = unsafe { std::mem::transmute(task) };
+            self.senders[index]
+                .send(erased)
+                .expect("persistent routed worker thread exited unexpectedly");
+            guard.dispatched += 1;
+        }
+        let result = main_fn();
+        guard.finish()?;
+        Ok(result)
+    }
+}
+
+impl Drop for RoutedWorkerPool {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub(crate) struct ExpertSlot<'a> {
     pub(crate) spec: &'static v4_spec::V4Spec,
     pub(crate) fp4_accum_arm: FlashFp4AccumArm,
@@ -38,6 +228,7 @@ pub(crate) struct ExpertSlot<'a> {
     pub(crate) kernel_start: cuda_core::CudaEvent,
     pub(crate) kernel_end: cuda_core::CudaEvent,
     pub(crate) complete: cuda_core::CudaEvent,
+    pub(crate) batch: Option<ExpertBatchScratch>,
 }
 
 /// One routed expert slot held for a whole request instead of one layer.
@@ -54,6 +245,8 @@ pub(crate) struct RoutedSlotScratch<'a> {
     /// stream. The single `slot` above stays the whole-request slot for the
     /// pipelined drain; this set is only built when the fan-out asks for it.
     fanout_lanes: Vec<ExpertSlot<'a>>,
+    /// Persistent OS worker pool replacing per-layer `std::thread::scope`.
+    worker_pool: Option<RoutedWorkerPool>,
 }
 
 impl<'a> RoutedSlotScratch<'a> {
@@ -63,7 +256,27 @@ impl<'a> RoutedSlotScratch<'a> {
             pool: None,
             cache: None,
             fanout_lanes: Vec::new(),
+            worker_pool: None,
         }
+    }
+
+    pub(crate) fn ensure_worker_pool(
+        &mut self,
+        context: &std::sync::Arc<CudaContext>,
+        width: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        if self.worker_pool.as_ref().map(RoutedWorkerPool::width) != Some(width) {
+            self.worker_pool = Some(RoutedWorkerPool::new(context, width)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn take_worker_pool(&mut self) -> Option<RoutedWorkerPool> {
+        self.worker_pool.take()
+    }
+
+    pub(crate) fn put_worker_pool(&mut self, pool: RoutedWorkerPool) {
+        self.worker_pool = Some(pool);
     }
 
     /// Hands the slot to the layer being run, leaving the scratch empty.
@@ -74,6 +287,14 @@ impl<'a> RoutedSlotScratch<'a> {
     /// Takes the layer's last slot back so the next layer can restage into it.
     pub(crate) fn put_slot(&mut self, slot: ExpertSlot<'a>) {
         self.slot = Some(slot);
+    }
+
+    pub(crate) fn has_pool(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    pub(crate) fn has_fanout_lanes(&self, count: usize) -> bool {
+        self.fanout_lanes.len() >= count
     }
 
     /// Hands the pinned read pool to the layer's prefetch, leaving it empty.
@@ -131,6 +352,21 @@ impl<'a> RoutedSlotScratch<'a> {
         }
     }
 
+    /// Returns this layer's lanes to the identity cache, only caching lanes whose
+    /// bytes are known-valid (`valid[i] == true`) and returning failed/unloaded
+    /// lanes to `spares` so a read error can never poison the cache.
+    pub(crate) fn give_cache_lanes_checked(
+        &mut self,
+        layer: usize,
+        route_ids: &[i32],
+        lanes: Vec<RoutedReadLane>,
+        valid: &[bool],
+    ) {
+        if let Some(cache) = self.cache.as_mut() {
+            cache.give_back_checked(layer, route_ids, lanes, valid);
+        }
+    }
+
     /// Hands out one execution slot per route slot, building the missing ones
     /// (and their streams) on first use.
     ///
@@ -159,7 +395,7 @@ impl<'a> RoutedSlotScratch<'a> {
     /// Takes the fan-out lanes back after the layer's drain placed their
     /// outputs, so the next layer reuses the same device weights and streams.
     pub(crate) fn put_fanout_lanes(&mut self, lanes: Vec<ExpertSlot<'a>>) {
-        self.fanout_lanes = lanes;
+        self.fanout_lanes.extend(lanes);
     }
 }
 
@@ -167,7 +403,7 @@ impl<'a> RoutedSlotScratch<'a> {
 /// the range plan reads them. Mirrors the arithmetic `new_empty_for` uses for
 /// the device side; a divergence fails loudly on the range plan's length check
 /// rather than quietly reading less than an expert.
-fn routed_lane_bytes(spec: &v4_spec::V4Spec) -> [usize; 6] {
+pub(crate) fn routed_lane_bytes(spec: &v4_spec::V4Spec) -> [usize; 6] {
     let w1 = spec.moe_intermediate * spec.hidden / 2;
     let w1_scale = spec.moe_intermediate * spec.hidden / 32;
     let w2 = spec.hidden * spec.moe_intermediate / 2;
@@ -183,62 +419,91 @@ fn routed_lane_bytes(spec: &v4_spec::V4Spec) -> [usize; 6] {
 /// the fresh zeroed `Vec` the streamed reader allocated per tensor. The
 /// 2026-09-17 replay measured pinned staging reading at the reuse-buffer rate,
 /// not the fresh-buffer rate, so neither removal should cost read bandwidth.
+/// One routed slot's worth of page-locked staging, stored as two contiguous
+/// buffers (`w1||w2||w3` weights and `w1_scale||w2_scale||w3_scale` scales) so
+/// real Flash-0731 shards fill the entire expert in 2 coalesced `pread`s.
 pub(crate) struct RoutedReadLane {
     spec: &'static v4_spec::V4Spec,
-    w1_host: PinnedHostBuffer<u8>,
-    w1_scale_host: PinnedHostBuffer<u8>,
-    w2_host: PinnedHostBuffer<u8>,
-    w2_scale_host: PinnedHostBuffer<u8>,
-    w3_host: PinnedHostBuffer<u8>,
-    w3_scale_host: PinnedHostBuffer<u8>,
+    weights_host: PinnedHostBuffer<u8>,
+    scales_host: PinnedHostBuffer<u8>,
+    w1_bytes: usize,
+    w2_bytes: usize,
+    w3_bytes: usize,
+    w1_scale_bytes: usize,
+    w2_scale_bytes: usize,
+    w3_scale_bytes: usize,
     read_ns: u64,
 }
 
 impl RoutedReadLane {
-    fn new(
+    pub(crate) fn new(
         context: &std::sync::Arc<CudaContext>,
         spec: &'static v4_spec::V4Spec,
     ) -> Result<Self, Box<dyn Error>> {
         let [w1, w1_scale, w2, w2_scale, w3, w3_scale] = routed_lane_bytes(spec);
         Ok(Self {
             spec,
-            w1_host: PinnedHostBuffer::zeroed(context, w1)?,
-            w1_scale_host: PinnedHostBuffer::zeroed(context, w1_scale)?,
-            w2_host: PinnedHostBuffer::zeroed(context, w2)?,
-            w2_scale_host: PinnedHostBuffer::zeroed(context, w2_scale)?,
-            w3_host: PinnedHostBuffer::zeroed(context, w3)?,
-            w3_scale_host: PinnedHostBuffer::zeroed(context, w3_scale)?,
+            weights_host: PinnedHostBuffer::zeroed(context, w1 + w2 + w3)?,
+            scales_host: PinnedHostBuffer::zeroed(context, w1_scale + w2_scale + w3_scale)?,
+            w1_bytes: w1,
+            w2_bytes: w2,
+            w3_bytes: w3,
+            w1_scale_bytes: w1_scale,
+            w2_scale_bytes: w2_scale,
+            w3_scale_bytes: w3_scale,
             read_ns: 0,
         })
     }
 
     fn shapes_match(&self, spec: &v4_spec::V4Spec) -> bool {
         let [w1, w1_scale, w2, w2_scale, w3, w3_scale] = routed_lane_bytes(spec);
-        self.w1_host.len() == w1
-            && self.w1_scale_host.len() == w1_scale
-            && self.w2_host.len() == w2
-            && self.w2_scale_host.len() == w2_scale
-            && self.w3_host.len() == w3
-            && self.w3_scale_host.len() == w3_scale
+        self.w1_bytes == w1
+            && self.w1_scale_bytes == w1_scale
+            && self.w2_bytes == w2
+            && self.w2_scale_bytes == w2_scale
+            && self.w3_bytes == w3
+            && self.w3_scale_bytes == w3_scale
+            && self.weights_host.len() == w1 + w2 + w3
+            && self.scales_host.len() == w1_scale + w2_scale + w3_scale
     }
 
     pub(crate) fn h2d_bytes(&self) -> usize {
-        self.w1_host.num_bytes()
-            + self.w1_scale_host.num_bytes()
-            + self.w2_host.num_bytes()
-            + self.w2_scale_host.num_bytes()
-            + self.w3_host.num_bytes()
-            + self.w3_scale_host.num_bytes()
+        self.weights_host.num_bytes() + self.scales_host.num_bytes()
     }
 
     pub(crate) fn read_ns(&self) -> u64 {
         self.read_ns
     }
 
-    /// Reads the layer's expert straight into this lane's page-locked staging.
-    /// The range plan enforces the same six-tensor shape and E8M0 scale check
-    /// the `RoutedExpert` load path performed, so the bytes are validated
-    /// identically before they reach the device.
+    #[cfg(test)]
+    pub(crate) fn fill_from_parts_for_test(
+        &mut self,
+        w1: &[u8],
+        w1_scale: &[u8],
+        w2: &[u8],
+        w2_scale: &[u8],
+        w3: &[u8],
+        w3_scale: &[u8],
+    ) {
+        assert_eq!(w1.len(), self.w1_bytes);
+        assert_eq!(w2.len(), self.w2_bytes);
+        assert_eq!(w3.len(), self.w3_bytes);
+        assert_eq!(w1_scale.len(), self.w1_scale_bytes);
+        assert_eq!(w2_scale.len(), self.w2_scale_bytes);
+        assert_eq!(w3_scale.len(), self.w3_scale_bytes);
+        let w = self.weights_host.as_mut_slice();
+        w[..self.w1_bytes].copy_from_slice(w1);
+        w[self.w1_bytes..self.w1_bytes + self.w2_bytes].copy_from_slice(w2);
+        w[self.w1_bytes + self.w2_bytes..].copy_from_slice(w3);
+        let s = self.scales_host.as_mut_slice();
+        s[..self.w1_scale_bytes].copy_from_slice(w1_scale);
+        s[self.w1_scale_bytes..self.w1_scale_bytes + self.w2_scale_bytes].copy_from_slice(w2_scale);
+        s[self.w1_scale_bytes + self.w2_scale_bytes..].copy_from_slice(w3_scale);
+    }
+
+    /// Reads the layer's expert straight into this lane's two contiguous
+    /// page-locked buffers (2 coalesced `pread`s on contiguous shards, skipping
+    /// the redundant 768 KiB CPU scale validation scan).
     pub(crate) fn read_into(
         &mut self,
         shard: &safetensors::ShardFile,
@@ -247,16 +512,10 @@ impl RoutedReadLane {
     ) -> Result<(), Box<dyn Error>> {
         let plan = v4_expert::RoutedExpertRangePlan::new_for(self.spec, shard, layer, expert_id)?;
         let started = std::time::Instant::now();
-        plan.read_into(
+        plan.read_into_coalesced_fast(
             shard,
-            [
-                self.w1_host.as_mut_slice(),
-                self.w1_scale_host.as_mut_slice(),
-                self.w2_host.as_mut_slice(),
-                self.w2_scale_host.as_mut_slice(),
-                self.w3_host.as_mut_slice(),
-                self.w3_scale_host.as_mut_slice(),
-            ],
+            self.weights_host.as_mut_slice(),
+            self.scales_host.as_mut_slice(),
         )?;
         self.read_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         Ok(())
@@ -417,12 +676,27 @@ impl RoutedExpertCache {
         route_ids: &[i32],
         lanes: Vec<RoutedReadLane>,
     ) {
-        for (lane, &raw) in lanes.into_iter().zip(route_ids) {
+        let valid = vec![true; lanes.len()];
+        self.give_back_checked(layer, route_ids, lanes, &valid);
+    }
+
+    /// Like [`Self::give_back`], but any lane with `valid[i] == false` is
+    /// returned to `self.spares` without inserting into `self.entries`, so an
+    /// aborted or failed read can never poison an expert's cached weights.
+    pub(crate) fn give_back_checked(
+        &mut self,
+        layer: usize,
+        route_ids: &[i32],
+        lanes: Vec<RoutedReadLane>,
+        valid: &[bool],
+    ) {
+        for (index, (lane, &raw)) in lanes.into_iter().zip(route_ids).enumerate() {
+            let is_valid = valid.get(index).copied().unwrap_or(false);
             let Ok(expert) = u16::try_from(raw) else {
                 self.spares.push(lane);
                 continue;
             };
-            if self.capacity == 0 {
+            if !is_valid || self.capacity == 0 {
                 self.spares.push(lane);
                 continue;
             }
@@ -570,6 +844,7 @@ impl<'a> ExpertSlot<'a> {
             kernel_start,
             kernel_end,
             complete,
+            batch: None,
         })
     }
 
@@ -654,47 +929,140 @@ impl<'a> ExpertSlot<'a> {
         Ok(())
     }
 
-    /// Uploads one already-read lane's pinned staging to this slot's device
-    /// weights and records the H2D time, without touching the slot's own pinned
-    /// staging at all.
-    ///
-    /// This is the read-straight-into-pinned path's counterpart to
-    /// [`Self::restage_weights`]: the bytes are already in the lane's
-    /// page-locked buffers, so the per-expert host-side copy disappears. The
-    /// slot's own `w*_host` staging is left idle on this path; it costs its
-    /// one-time page-lock either way, and the first expert of the first layer
-    /// builds the slot through [`Self::new_empty_for`] instead of [`Self::new`].
-    pub(crate) fn upload_lane(&mut self, lane: &RoutedReadLane) -> Result<(), Box<dyn Error>> {
-        if lane.w1_host.len() != self.w1_device.len()
-            || lane.w1_scale_host.len() != self.w1_scale_device.len()
-            || lane.w2_host.len() != self.w2_device.len()
-            || lane.w2_scale_host.len() != self.w2_scale_device.len()
-            || lane.w3_host.len() != self.w3_device.len()
-            || lane.w3_scale_host.len() != self.w3_scale_device.len()
+    /// Enqueues async H2D of a coalesced pinned read lane onto `self.stream`
+    /// without synchronizing the host thread. Stream FIFO order guarantees the
+    /// subsequent kernels wait for the weight upload without a CPU bubble.
+    pub(crate) fn upload_lane_async(
+        &mut self,
+        lane: &RoutedReadLane,
+    ) -> Result<(), Box<dyn Error>> {
+        if lane.w1_bytes != self.w1_device.len()
+            || lane.w1_scale_bytes != self.w1_scale_device.len()
+            || lane.w2_bytes != self.w2_device.len()
+            || lane.w2_scale_bytes != self.w2_scale_device.len()
+            || lane.w3_bytes != self.w3_device.len()
+            || lane.w3_scale_bytes != self.w3_scale_device.len()
         {
             return Err("pinned read lane does not match the execution slot geometry".into());
         }
         self.weight_start.record(&self.stream)?;
-        // SAFETY: the lane's pinned sources outlive the synchronized
-        // completion event below, and the device destinations have the exact
-        // matching allocation (checked above). Overwriting the device weights
-        // is ordered after the previous expert's kernels because `execute_into`
-        // synchronizes its own completion event before returning.
+        // SAFETY: `lane.weights_host` and `lane.scales_host` are pinned buffers
+        // laid out as w1||w2||w3 and s1||s2||s3; callers retain `lane` alive
+        // until after `self.complete` synchronizes (or is waited on the main stream).
         unsafe {
-            self.w1_device
-                .copy_from_pinned_host_async(&self.stream, &lane.w1_host)?;
-            self.w1_scale_device
-                .copy_from_pinned_host_async(&self.stream, &lane.w1_scale_host)?;
-            self.w2_device
-                .copy_from_pinned_host_async(&self.stream, &lane.w2_host)?;
-            self.w2_scale_device
-                .copy_from_pinned_host_async(&self.stream, &lane.w2_scale_host)?;
-            self.w3_device
-                .copy_from_pinned_host_async(&self.stream, &lane.w3_host)?;
-            self.w3_scale_device
-                .copy_from_pinned_host_async(&self.stream, &lane.w3_scale_host)?;
+            let w_ptr = lane.weights_host.as_ptr();
+            let s_ptr = lane.scales_host.as_ptr();
+            let cu_stream = self.stream.cu_stream();
+            cuda_core::memory::memcpy_htod_async(
+                self.w1_device.cu_deviceptr(),
+                w_ptr,
+                lane.w1_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                self.w1_scale_device.cu_deviceptr(),
+                s_ptr,
+                lane.w1_scale_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                self.w2_device.cu_deviceptr(),
+                w_ptr.add(lane.w1_bytes),
+                lane.w2_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                self.w2_scale_device.cu_deviceptr(),
+                s_ptr.add(lane.w1_scale_bytes),
+                lane.w2_scale_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                self.w3_device.cu_deviceptr(),
+                w_ptr.add(lane.w1_bytes + lane.w2_bytes),
+                lane.w3_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                self.w3_scale_device.cu_deviceptr(),
+                s_ptr.add(lane.w1_scale_bytes + lane.w2_scale_bytes),
+                lane.w3_scale_bytes,
+                cu_stream,
+            )?;
         }
         self.weight_end.record(&self.stream)?;
+        Ok(())
+    }
+
+    /// Enqueues async H2D of a coalesced pinned read lane onto `self.stream`
+    /// directly into an external `VramExpertWeightSlot` (zero D2D, zero host sync).
+    /// Callers must order `self.stream.wait(&dst.last_use_event)` beforehand and
+    /// keep `lane` alive until `self.complete` finishes (or is waited on the main stream).
+    pub(crate) fn upload_lane_async_into(
+        &self,
+        lane: &RoutedReadLane,
+        dst: &mut VramExpertWeightSlot,
+    ) -> Result<(), Box<dyn Error>> {
+        if lane.w1_bytes != dst.w1.len()
+            || lane.w1_scale_bytes != dst.w1_scale.len()
+            || lane.w2_bytes != dst.w2.len()
+            || lane.w2_scale_bytes != dst.w2_scale.len()
+            || lane.w3_bytes != dst.w3.len()
+            || lane.w3_scale_bytes != dst.w3_scale.len()
+        {
+            return Err("pinned read lane does not match VRAM expert cache slot geometry".into());
+        }
+        self.weight_start.record(&self.stream)?;
+        // SAFETY: `lane.weights_host` and `lane.scales_host` are pinned buffers
+        // laid out as w1||w2||w3 and s1||s2||s3; `dst` is exclusively borrowed
+        // and callers keep `lane` alive until `self.complete` finishes.
+        unsafe {
+            let w_ptr = lane.weights_host.as_ptr();
+            let s_ptr = lane.scales_host.as_ptr();
+            let cu_stream = self.stream.cu_stream();
+            cuda_core::memory::memcpy_htod_async(
+                dst.w1.cu_deviceptr(),
+                w_ptr,
+                lane.w1_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                dst.w1_scale.cu_deviceptr(),
+                s_ptr,
+                lane.w1_scale_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                dst.w2.cu_deviceptr(),
+                w_ptr.add(lane.w1_bytes),
+                lane.w2_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                dst.w2_scale.cu_deviceptr(),
+                s_ptr.add(lane.w1_scale_bytes),
+                lane.w2_scale_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                dst.w3.cu_deviceptr(),
+                w_ptr.add(lane.w1_bytes + lane.w2_bytes),
+                lane.w3_bytes,
+                cu_stream,
+            )?;
+            cuda_core::memory::memcpy_htod_async(
+                dst.w3_scale.cu_deviceptr(),
+                s_ptr.add(lane.w1_scale_bytes + lane.w2_scale_bytes),
+                lane.w3_scale_bytes,
+                cu_stream,
+            )?;
+        }
+        self.weight_end.record(&self.stream)?;
+        Ok(())
+    }
+
+    pub(crate) fn upload_lane(&mut self, lane: &RoutedReadLane) -> Result<(), Box<dyn Error>> {
+        self.upload_lane_async(lane)?;
         self.weight_end.synchronize()?;
         self.weight_h2d_ms = self.weight_start.elapsed_ms(&self.weight_end)? as f64;
         Ok(())
@@ -776,6 +1144,8 @@ impl<'a> ExpertSlot<'a> {
         let weight_start = context.new_event(Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         let weight_end = context.new_event(Some(sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?;
         let complete = context.new_event(None)?;
+        weight_start.record(stream)?;
+        weight_end.record(stream)?;
         complete.record(stream)?;
         complete.synchronize()?;
         Ok(Self {
@@ -816,6 +1186,7 @@ impl<'a> ExpertSlot<'a> {
             kernel_start,
             kernel_end,
             complete,
+            batch: None,
         })
     }
 
@@ -1254,6 +1625,483 @@ impl<'a> ExpertSlot<'a> {
         let gpu_ns = (self.kernel_start.elapsed_ms(&self.kernel_end)? as f64 * 1_000_000.0) as u64;
         output.copy_from_slice(self.output_host.as_slice());
         Ok(gpu_ns)
+    }
+
+    /// Executes this expert on GPU using an already FP8-quantized shared
+    /// `ffn_input` buffer, skipping CPU NaN scans, input H2D, input quantize,
+    /// and per-lane output D2H. Leaves the FP32 contribution in `self.output`
+    /// and records `self.complete` so the main stream can `stream.wait(&slot.complete)`.
+    pub(crate) fn execute_prequantized_device_no_d2h(
+        &mut self,
+        input_fp8: &DeviceBuffer<u8>,
+        input_scales: &DeviceBuffer<u8>,
+        input_ready: &cuda_core::CudaEvent,
+        route_weight: f32,
+    ) -> Result<(), Box<dyn Error>> {
+        self.execute_prequantized_device_no_d2h_inner(
+            input_fp8,
+            input_scales,
+            input_ready,
+            route_weight,
+            None,
+        )
+    }
+
+    /// Zero-copy variant of [`Self::execute_prequantized_device_no_d2h`] that
+    /// reads weights directly from `weights` (e.g., a resident `VramExpertWeightSlot`)
+    /// without any H2D or D2D copy.
+    pub(crate) fn execute_prequantized_device_no_d2h_with_weights(
+        &mut self,
+        input_fp8: &DeviceBuffer<u8>,
+        input_scales: &DeviceBuffer<u8>,
+        input_ready: &cuda_core::CudaEvent,
+        route_weight: f32,
+        weights: ExpertDeviceWeightsRef<'_>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.execute_prequantized_device_no_d2h_inner(
+            input_fp8,
+            input_scales,
+            input_ready,
+            route_weight,
+            Some(weights),
+        )
+    }
+
+    fn execute_prequantized_device_no_d2h_inner(
+        &mut self,
+        input_fp8: &DeviceBuffer<u8>,
+        input_scales: &DeviceBuffer<u8>,
+        input_ready: &cuda_core::CudaEvent,
+        route_weight: f32,
+        weights: Option<ExpertDeviceWeightsRef<'_>>,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.fp4_accum_arm.uses_raw_fp8() {
+            return Err("prequantized GPU expert path requires raw-FP8 FP4 arm".into());
+        }
+        if !route_weight.is_finite()
+            || input_fp8.len() != self.spec.hidden
+            || input_scales.len() != self.spec.hidden / v4_state::FP8_BLOCK
+        {
+            return Err("prequantized GPU expert input contract mismatch".into());
+        }
+        let (w1, w1_scale, w2, w2_scale, w3, w3_scale) = match weights {
+            Some(w) => (w.w1, w.w1_scale, w.w2, w.w2_scale, w.w3, w.w3_scale),
+            None => (
+                &self.w1_device,
+                &self.w1_scale_device,
+                &self.w2_device,
+                &self.w2_scale_device,
+                &self.w3_device,
+                &self.w3_scale_device,
+            ),
+        };
+        self.stream.wait(input_ready)?;
+        self.kernel_start.record(&self.stream)?;
+        match self.fp4_accum_arm {
+            FlashFp4AccumArm::Block32 => {
+                launch_v4_fp4_matvec_block32(
+                    self.module,
+                    &self.stream,
+                    input_fp8,
+                    input_scales,
+                    w1,
+                    w1_scale,
+                    &mut self.gate,
+                    1,
+                    self.spec.moe_intermediate,
+                    self.spec.hidden,
+                )?;
+                launch_v4_fp4_matvec_block32(
+                    self.module,
+                    &self.stream,
+                    input_fp8,
+                    input_scales,
+                    w3,
+                    w3_scale,
+                    &mut self.up,
+                    1,
+                    self.spec.moe_intermediate,
+                    self.spec.hidden,
+                )?;
+            }
+            FlashFp4AccumArm::TilelangRef => {
+                let reference = self
+                    .tilelang_ref
+                    .as_ref()
+                    .ok_or("tilelang_ref arm lost its validated reference")?;
+                launch_v4_fp4_tilelang_ref(
+                    reference,
+                    &self.stream,
+                    input_fp8,
+                    input_scales,
+                    w1,
+                    w1_scale,
+                    &mut self.gate,
+                    1,
+                    self.spec.moe_intermediate,
+                    self.spec.hidden,
+                )?;
+                launch_v4_fp4_tilelang_ref(
+                    reference,
+                    &self.stream,
+                    input_fp8,
+                    input_scales,
+                    w3,
+                    w3_scale,
+                    &mut self.up,
+                    1,
+                    self.spec.moe_intermediate,
+                    self.spec.hidden,
+                )?;
+            }
+            FlashFp4AccumArm::Fp8Mma => {
+                launch_v4_fp4_matvec_mma(
+                    self.module,
+                    &self.stream,
+                    input_fp8,
+                    input_scales,
+                    w1,
+                    w1_scale,
+                    &mut self.gate,
+                    1,
+                    self.spec.moe_intermediate,
+                    self.spec.hidden,
+                )?;
+                launch_v4_fp4_matvec_mma(
+                    self.module,
+                    &self.stream,
+                    input_fp8,
+                    input_scales,
+                    w3,
+                    w3_scale,
+                    &mut self.up,
+                    1,
+                    self.spec.moe_intermediate,
+                    self.spec.hidden,
+                )?;
+            }
+            FlashFp4AccumArm::Current => unreachable!(),
+        }
+        launch_v4_swiglu_route(
+            self.module,
+            &self.stream,
+            &self.gate,
+            &self.up,
+            &mut self.routed,
+            route_weight,
+        )?;
+        {
+            let routed_fp8 = self
+                .routed_fp8
+                .as_mut()
+                .ok_or("Flash raw-FP8 arm lost its routed FP8 buffer")?;
+            let routed_scales = self
+                .routed_fp8_scales
+                .as_mut()
+                .ok_or("Flash raw-FP8 arm lost its routed FP8 scales")?;
+            launch_v4_activation_quantize_raw(
+                self.module,
+                &self.stream,
+                &self.routed,
+                routed_fp8,
+                routed_scales,
+            )?;
+        }
+        let routed_fp8 = self
+            .routed_fp8
+            .as_ref()
+            .ok_or("Flash raw-FP8 arm lost its routed FP8 buffer")?;
+        let routed_scales = self
+            .routed_fp8_scales
+            .as_ref()
+            .ok_or("Flash raw-FP8 arm lost its routed FP8 scales")?;
+        match self.fp4_accum_arm {
+            FlashFp4AccumArm::Block32 => launch_v4_fp4_matvec_block32(
+                self.module,
+                &self.stream,
+                routed_fp8,
+                routed_scales,
+                w2,
+                w2_scale,
+                &mut self.output_bf16,
+                1,
+                self.spec.hidden,
+                self.spec.moe_intermediate,
+            )?,
+            FlashFp4AccumArm::TilelangRef => launch_v4_fp4_tilelang_ref(
+                self.tilelang_ref
+                    .as_ref()
+                    .ok_or("tilelang_ref arm lost its validated reference")?,
+                &self.stream,
+                routed_fp8,
+                routed_scales,
+                w2,
+                w2_scale,
+                &mut self.output_bf16,
+                1,
+                self.spec.hidden,
+                self.spec.moe_intermediate,
+            )?,
+            FlashFp4AccumArm::Fp8Mma => launch_v4_fp4_matvec_mma(
+                self.module,
+                &self.stream,
+                routed_fp8,
+                routed_scales,
+                w2,
+                w2_scale,
+                &mut self.output_bf16,
+                1,
+                self.spec.hidden,
+                self.spec.moe_intermediate,
+            )?,
+            FlashFp4AccumArm::Current => unreachable!(),
+        }
+        launch_v4_bf16_to_f32(
+            self.module,
+            &self.stream,
+            &self.output_bf16,
+            &mut self.output,
+        )?;
+        self.kernel_end.record(&self.stream)?;
+        self.complete.record(&self.stream)?;
+        Ok(())
+    }
+
+    /// Executes a deduplicated expert across `k = row_indices.len()` prefill
+    /// tokens in one batched FP4 GEMM pass (4-row tiling reuses weights in
+    /// registers), scattering each output row via D2D to `dest_ptrs[u]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_batched_prequantized_scatter(
+        &mut self,
+        chunk_fp8: &DeviceBuffer<u8>,
+        chunk_scales: &DeviceBuffer<u8>,
+        input_ready: &cuda_core::CudaEvent,
+        row_indices: &[usize],
+        route_weights: &[f32],
+        dest_ptrs: &[u64],
+    ) -> Result<(u64, f64), Box<dyn Error>> {
+        self.execute_batched_prequantized_scatter_inner(
+            chunk_fp8,
+            chunk_scales,
+            input_ready,
+            row_indices,
+            route_weights,
+            dest_ptrs,
+            None,
+            true,
+        )
+    }
+
+    /// Zero-copy variant of [`Self::execute_batched_prequantized_scatter`] using
+    /// external `weights` (e.g., a resident `VramExpertWeightSlot`). Pass
+    /// `measure_weight_h2d = false` on VRAM cache hits to avoid reading stale
+    /// `weight_start..weight_end` timestamps.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_batched_prequantized_scatter_with_weights(
+        &mut self,
+        chunk_fp8: &DeviceBuffer<u8>,
+        chunk_scales: &DeviceBuffer<u8>,
+        input_ready: &cuda_core::CudaEvent,
+        row_indices: &[usize],
+        route_weights: &[f32],
+        dest_ptrs: &[u64],
+        weights: ExpertDeviceWeightsRef<'_>,
+        measure_weight_h2d: bool,
+    ) -> Result<(u64, f64), Box<dyn Error>> {
+        self.execute_batched_prequantized_scatter_inner(
+            chunk_fp8,
+            chunk_scales,
+            input_ready,
+            row_indices,
+            route_weights,
+            dest_ptrs,
+            Some(weights),
+            measure_weight_h2d,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_batched_prequantized_scatter_inner(
+        &mut self,
+        chunk_fp8: &DeviceBuffer<u8>,
+        chunk_scales: &DeviceBuffer<u8>,
+        input_ready: &cuda_core::CudaEvent,
+        row_indices: &[usize],
+        route_weights: &[f32],
+        dest_ptrs: &[u64],
+        weights: Option<ExpertDeviceWeightsRef<'_>>,
+        measure_weight_h2d: bool,
+    ) -> Result<(u64, f64), Box<dyn Error>> {
+        let k = row_indices.len();
+        let hidden = self.spec.hidden;
+        let inter = self.spec.moe_intermediate;
+        let act_blocks_in = hidden / v4_state::FP8_BLOCK;
+        let act_blocks_inter = inter / v4_state::FP8_BLOCK;
+        let [w1_b, w1s_b, w2_b, w2s_b, w3_b, w3s_b] = routed_lane_bytes(self.spec);
+        let (w1, w1_scale, w2, w2_scale, w3, w3_scale) = match weights {
+            Some(w) => (w.w1, w.w1_scale, w.w2, w.w2_scale, w.w3, w.w3_scale),
+            None => (
+                &self.w1_device,
+                &self.w1_scale_device,
+                &self.w2_device,
+                &self.w2_scale_device,
+                &self.w3_device,
+                &self.w3_scale_device,
+            ),
+        };
+        if k == 0
+            || route_weights.len() != k
+            || dest_ptrs.len() != k
+            || self.fp4_accum_arm != FlashFp4AccumArm::Block32
+            || w1.len() != w1_b
+            || w1_scale.len() != w1s_b
+            || w2.len() != w2_b
+            || w2_scale.len() != w2s_b
+            || w3.len() != w3_b
+            || w3_scale.len() != w3s_b
+            || route_weights.iter().any(|w| !w.is_finite())
+            || row_indices.iter().any(|&row| {
+                row.checked_add(1)
+                    .and_then(|end| end.checked_mul(hidden))
+                    .is_none_or(|end| end > chunk_fp8.len())
+                    || row
+                        .checked_add(1)
+                        .and_then(|end| end.checked_mul(act_blocks_in))
+                        .is_none_or(|end| end > chunk_scales.len())
+            })
+        {
+            return Err("batched prequantized expert scatter contract mismatch".into());
+        }
+        let needs_grow = self.batch.as_ref().is_none_or(|b| b.rows_cap < k);
+        if needs_grow {
+            let cap = k.next_power_of_two().max(8);
+            self.batch = Some(ExpertBatchScratch::new(
+                self.stream.context(),
+                &self.stream,
+                self.spec,
+                cap,
+            )?);
+        }
+        let batch = self.batch.as_mut().expect("just ensured");
+        self.stream.wait(input_ready)?;
+        let cu_stream = self.stream.cu_stream();
+        // Gather the `k` selected prefill rows' FP8 activations & scales into contiguous batch buffers.
+        for (u, &row) in row_indices.iter().enumerate() {
+            unsafe {
+                cuda_core::memory::memcpy_dtod_async(
+                    batch.input_fp8.cu_deviceptr() + u64::try_from(u * hidden)?,
+                    chunk_fp8.cu_deviceptr() + u64::try_from(row * hidden)?,
+                    hidden,
+                    cu_stream,
+                )?;
+                cuda_core::memory::memcpy_dtod_async(
+                    batch.input_scales.cu_deviceptr() + u64::try_from(u * act_blocks_in)?,
+                    chunk_scales.cu_deviceptr() + u64::try_from(row * act_blocks_in)?,
+                    act_blocks_in,
+                    cu_stream,
+                )?;
+            }
+        }
+        batch.route_weights_host.as_mut_slice()[..k].copy_from_slice(route_weights);
+        unsafe {
+            cuda_core::memory::memcpy_htod_async(
+                batch.route_weights_dev.cu_deviceptr(),
+                batch.route_weights_host.as_ptr(),
+                k * std::mem::size_of::<f32>(),
+                cu_stream,
+            )?;
+        }
+        self.kernel_start.record(&self.stream)?;
+        let row_tiles = k.div_ceil(4);
+        let w13_threads = u32::try_from(row_tiles * inter * 32)?;
+        let w2_threads = u32::try_from(row_tiles * hidden * 32)?;
+        let swiglu_elems = u32::try_from(k * inter)?;
+        let quant_groups = u32::try_from(k * act_blocks_inter)?;
+        let out_elems = u32::try_from(k * hidden)?;
+        unsafe {
+            self.module.matvec_v4_fp4_block32_rows(
+                &self.stream,
+                LaunchConfig::for_num_elems(w13_threads),
+                &batch.input_fp8,
+                &batch.input_scales,
+                w1,
+                w1_scale,
+                &mut batch.gate,
+                u32::try_from(k)?,
+                u32::try_from(hidden)?,
+                u32::try_from(inter)?,
+            )?;
+            self.module.matvec_v4_fp4_block32_rows(
+                &self.stream,
+                LaunchConfig::for_num_elems(w13_threads),
+                &batch.input_fp8,
+                &batch.input_scales,
+                w3,
+                w3_scale,
+                &mut batch.up,
+                u32::try_from(k)?,
+                u32::try_from(hidden)?,
+                u32::try_from(inter)?,
+            )?;
+            self.module.swiglu_route_bf16_batched_n(
+                &self.stream,
+                LaunchConfig::for_num_elems(swiglu_elems),
+                &batch.gate,
+                &batch.up,
+                &batch.route_weights_dev,
+                &mut batch.routed,
+                u32::try_from(k)?,
+                u32::try_from(inter)?,
+            )?;
+            self.module.quantize_v4_activation_raw_n(
+                &self.stream,
+                LaunchConfig::for_num_elems(quant_groups * 32),
+                &batch.routed,
+                &mut batch.routed_fp8,
+                &mut batch.routed_scales,
+                quant_groups,
+            )?;
+            self.module.matvec_v4_fp4_block32_rows(
+                &self.stream,
+                LaunchConfig::for_num_elems(w2_threads),
+                &batch.routed_fp8,
+                &batch.routed_scales,
+                w2,
+                w2_scale,
+                &mut batch.output_bf16,
+                u32::try_from(k)?,
+                u32::try_from(inter)?,
+                u32::try_from(hidden)?,
+            )?;
+            self.module.bf16_to_f32_rows_n(
+                &self.stream,
+                LaunchConfig::for_num_elems(out_elems),
+                &batch.output_bf16,
+                &mut batch.output_f32,
+                out_elems,
+            )?;
+            let row_f32_bytes = hidden * std::mem::size_of::<f32>();
+            for (u, &dest_ptr) in dest_ptrs.iter().enumerate() {
+                cuda_core::memory::memcpy_dtod_async(
+                    dest_ptr,
+                    batch.output_f32.cu_deviceptr() + u64::try_from(u * row_f32_bytes)?,
+                    row_f32_bytes,
+                    cu_stream,
+                )?;
+            }
+        }
+        self.kernel_end.record(&self.stream)?;
+        self.complete.record(&self.stream)?;
+        self.complete.synchronize()?;
+        let h2d_ms = if measure_weight_h2d {
+            self.weight_start.elapsed_ms(&self.weight_end)? as f64
+        } else {
+            0.0
+        };
+        self.weight_h2d_ms = h2d_ms;
+        let kernel_ns =
+            (self.kernel_start.elapsed_ms(&self.kernel_end)? as f64 * 1_000_000.0) as u64;
+        Ok((kernel_ns, h2d_ms))
     }
 
     pub(crate) fn copy_weight_tensors_from(

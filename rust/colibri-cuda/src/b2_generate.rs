@@ -81,18 +81,20 @@ pub(crate) fn parse_b2_generate_token_ids_for<const REQUESTS: usize>(
     })
 }
 
-pub(crate) fn validate_b2_generate_inputs<const REQUESTS: usize>(
+pub(crate) fn validate_b2_generate_inputs_with_max_context<const REQUESTS: usize>(
     prompts: &[Vec<i64>; REQUESTS],
     greedy_steps: usize,
+    max_context: usize,
 ) -> Result<[usize; REQUESTS], Box<dyn Error>> {
     if greedy_steps == 0 {
         return Err("COLIBRI_V4_GREEDY_STEPS must be at least 1 for row-set generation".into());
     }
+    let effective_max_context = max_context.clamp(v4_state::KV_WINDOW, MAX_V4_MAX_CONTEXT);
     let forward_tokens = |request: usize| -> Result<usize, Box<dyn Error>> {
         let forward_tokens = greedy_forward_tokens(prompts[request].len(), greedy_steps)?;
-        if forward_tokens > v4_state::KV_WINDOW {
+        if forward_tokens > effective_max_context {
             return Err(format!(
-                "row-set request {request} prompt plus greedy decode exceeds the existing V4 KV window"
+                "row-set request {request} prompt plus greedy decode ({forward_tokens}) exceeds V4 max context ({effective_max_context})"
             )
             .into());
         }
@@ -103,6 +105,14 @@ pub(crate) fn validate_b2_generate_inputs<const REQUESTS: usize>(
         .collect::<Result<Vec<_>, _>>()?
         .try_into()
         .map_err(|_| "row-set request count changed".into())
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_b2_generate_inputs<const REQUESTS: usize>(
+    prompts: &[Vec<i64>; REQUESTS],
+    greedy_steps: usize,
+) -> Result<[usize; REQUESTS], Box<dyn Error>> {
+    validate_b2_generate_inputs_with_max_context(prompts, greedy_steps, v4_max_context())
 }
 
 pub(crate) fn b2_generate_inputs_from_env<const REQUESTS: usize>(
@@ -651,6 +661,11 @@ pub(crate) fn flash_b1_layer_phase_profile_json(
                     "h2d_bytes": stage.routed_h2d_bytes,
                     "expert_loads": stage.routed_expert_loads,
                     "cache_hits": stage.routed_cache_hits,
+                    "vram_hits": stage.routed_vram_hits,
+                    "vram_misses": stage.routed_vram_misses,
+                    "vram_fills": stage.routed_vram_fills,
+                    "vram_evictions": stage.routed_vram_evictions,
+                    "vram_bypasses": stage.routed_vram_bypasses,
                 },
             },
         },

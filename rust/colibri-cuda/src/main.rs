@@ -51,6 +51,7 @@ mod device_attention;
 mod device_geometry;
 mod device_weights;
 mod env_flags;
+mod expert_prefetch;
 mod expert_slices;
 mod expert_slot;
 mod final_head;
@@ -76,6 +77,7 @@ mod run_records;
 mod slice_checks;
 #[allow(dead_code)]
 mod v4_loopback;
+mod vram_expert_cache;
 
 // Keep the existing call sites in this file working after the moves.
 use artifacts::*;
@@ -86,6 +88,7 @@ use device_attention::*;
 use device_geometry::*;
 use device_weights::*;
 use env_flags::*;
+use expert_prefetch::*;
 use expert_slices::*;
 use expert_slot::*;
 use final_head::*;
@@ -108,6 +111,7 @@ use run_records::*;
 use slice_checks::*;
 #[allow(unused_imports)]
 use v4_loopback::*;
+use vram_expert_cache::*;
 
 // DeepSeek-V4-Flash E2M1 nibbles converted exactly to raw E4M3 bytes.
 // Packed immediates keep this LUT in registers instead of thread-local memory.

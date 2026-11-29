@@ -73,64 +73,68 @@ mod kernels {
         ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16
     }
 
-    fn decode_fp4(byte: u8, pair: usize) -> f32 {
-        let nibble = if pair == 0 { byte & 0x0f } else { byte >> 4 };
-        let magnitude = match nibble & 0x07 {
-            0 => 0.0,
-            1 => 0.5,
-            2 => 1.0,
-            3 => 1.5,
-            4 => 2.0,
-            5 => 3.0,
-            6 => 4.0,
-            _ => 6.0,
-        };
-        if magnitude == 0.0 || nibble & 0x08 == 0 {
-            magnitude
+    #[inline(always)]
+    fn decode_fp4_nibble(nibble: u8) -> f32 {
+        // Packed half-integer magnitudes [0,1,2,3,4,6,8,12] in a single u32 immediate
+        // so NVPTX keeps decoding 100% in registers (0 bytes local stack frame).
+        // Negating 0 produces 0 -> +0.0, preserving LUT[8] == +0.0 bit-exact.
+        let idx = (nibble & 7) as u32;
+        let half_units = ((0xC864_3210_u32 >> (idx << 2)) & 0x0f) as i32;
+        let signed = if (nibble & 8) != 0 {
+            -half_units
         } else {
-            -magnitude
-        }
+            half_units
+        };
+        (signed as f32) * 0.5_f32
     }
 
+    #[inline(always)]
+    fn decode_fp4(byte: u8, pair: usize) -> f32 {
+        let nibble = if pair == 0 { byte & 0x0f } else { byte >> 4 };
+        decode_fp4_nibble(nibble)
+    }
+
+    #[inline(always)]
     fn decode_e4m3fn(bits: u8) -> f32 {
-        let negative = bits & 0x80 != 0;
+        let sign = ((bits & 0x80) as u32) << 24;
         let magnitude = bits & 0x7f;
         if magnitude == 0x7f {
             return f32::NAN;
         }
-        let exponent = magnitude >> 3;
-        let mantissa = magnitude & 7;
-        let value = if exponent == 0 {
-            mantissa as f32 * 0.001953125
+        let exponent = (magnitude >> 3) as u32;
+        let mantissa = (magnitude & 7) as u32;
+        if exponent == 0 {
+            // Subnormals are mantissa * 2^-9 (= 1/512); ORing `sign` preserves
+            // -0.0 (bits == 0x80) and every negative subnormal bit-exact with 0 local stack.
+            let mag_bits = ((mantissa as f32) * (1.0_f32 / 512.0_f32)).to_bits();
+            f32::from_bits(sign | mag_bits)
         } else {
-            (1.0 + mantissa as f32 / 8.0)
-                * f32::from_bits(((exponent as i32 - 7 + 127) as u32) << 23)
-        };
-        if negative { -value } else { value }
+            f32::from_bits(sign | ((exponent + 120) << 23) | (mantissa << 20))
+        }
     }
 
+    #[inline(always)]
     fn quantize_e4m3fn_bits(value: f32) -> u8 {
-        let sign = if value.to_bits() >> 31 != 0 { 0x80 } else { 0 };
-        let value = if value.abs() > 448.0 {
-            448.0
-        } else {
-            value.abs()
-        };
-        let mut best_bits = 0_u8;
-        let mut best_distance = f32::INFINITY;
-        let mut bits = 0_u8;
-        while bits <= 126 {
-            let candidate = decode_e4m3fn(bits);
-            let distance = (value - candidate).abs();
-            if distance < best_distance
-                || (distance == best_distance && bits & 1 == 0 && best_bits & 1 != 0)
-            {
-                best_bits = bits;
-                best_distance = distance;
-            }
-            bits += 1;
+        let raw = value.to_bits();
+        let sign = ((raw >> 24) & 0x80) as u8;
+        let abs_bits = raw & 0x7fff_ffff;
+        if abs_bits > 0x7f80_0000 {
+            return sign;
         }
-        best_bits | sign
+        if abs_bits >= 0x43e0_0000 {
+            return sign | 0x7e;
+        }
+        let mag_bits = if abs_bits < 0x3c80_0000 {
+            let mag = f32::from_bits(abs_bits);
+            let scaled = cuda_device::float::mul_rn_f32(mag, 512.0);
+            let rounded = cuda_device::float::add_rn_f32(scaled, 8_388_608.0);
+            (rounded.to_bits().wrapping_sub(0x4b00_0000)) as u8
+        } else {
+            let shifted = abs_bits.wrapping_sub(120 << 23);
+            let round_bias = 0x0007_ffff + ((shifted >> 20) & 1);
+            ((shifted.wrapping_add(round_bias)) >> 20) as u8
+        };
+        sign | mag_bits
     }
 
     fn quantize_e4m3fn(value: f32) -> f32 {
@@ -532,7 +536,9 @@ mod kernels {
         mut scales: DisjointSlice<u8>,
     ) {
         const BLOCK: usize = 128;
-        let group = thread::index_1d().get() as usize;
+        let tid = thread::index_1d().get() as usize;
+        let group = tid / 32;
+        let lane = warp::lane_id() as usize;
         if input.is_empty()
             || input.len() % BLOCK != 0
             || output.len() != input.len()
@@ -543,16 +549,28 @@ mod kernels {
         }
         let start = group * BLOCK;
         let mut amax = 0.0_f32;
-        for offset in 0..BLOCK {
+        let mut offset = lane;
+        while offset < BLOCK {
             amax = amax.max(bf16_to_f32(input[start + offset]).abs());
+            offset += 32;
         }
+        amax = amax.max(warp::shuffle_xor_f32(amax, 16));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 8));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 4));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 2));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 1));
         let scale = pow2_ceil(amax.max(1e-4) / 448.0);
-        // SAFETY: one thread owns a complete 128-value activation group.
+        // SAFETY: one complete warp owns a complete 128-value activation group;
+        // lane 0 writes the group scale and each lane owns disjoint offsets.
         unsafe {
-            *scales.as_mut_ptr().add(group) = encode_e8m0_power_of_two(scale);
-            for offset in 0..BLOCK {
+            if lane == 0 {
+                *scales.as_mut_ptr().add(group) = encode_e8m0_power_of_two(scale);
+            }
+            let mut offset = lane;
+            while offset < BLOCK {
                 *output.as_mut_ptr().add(start + offset) =
                     quantize_e4m3fn_bits(bf16_to_f32(input[start + offset]) / scale);
+                offset += 32;
             }
         }
     }
@@ -570,7 +588,9 @@ mod kernels {
         let row_width = row_width as usize;
         let quantized_width = quantized_width as usize;
         let block_size = block_size as usize;
-        let group = thread::index_1d().get() as usize;
+        let tid = thread::index_1d().get() as usize;
+        let group = tid / 32;
+        let lane = warp::lane_id() as usize;
         if row_width == 0
             || quantized_width == 0
             || block_size == 0
@@ -594,14 +614,24 @@ mod kernels {
         let input_start = row * row_width + group_in_row * block_size;
         let output_start = group * block_size;
         let mut amax = 0.0_f32;
-        for column in 0..block_size {
+        let mut column = lane;
+        while column < block_size {
             amax = amax.max(bf16_to_f32(input[input_start + column]).abs());
+            column += 32;
         }
+        amax = amax.max(warp::shuffle_xor_f32(amax, 16));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 8));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 4));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 2));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 1));
         let scale = pow2_ceil(amax.max(1e-4) / 448.0);
-        // SAFETY: one thread owns one complete disjoint quantization group.
+        // SAFETY: one complete warp owns one complete disjoint quantization group.
         unsafe {
-            *scales.as_mut_ptr().add(group) = encode_e8m0_power_of_two(scale);
-            for column in 0..block_size {
+            if lane == 0 {
+                *scales.as_mut_ptr().add(group) = encode_e8m0_power_of_two(scale);
+            }
+            let mut column = lane;
+            while column < block_size {
                 let bits = quantize_e4m3fn_bits(bf16_to_f32(input[input_start + column]) / scale);
                 if !output.is_empty() {
                     *output.as_mut_ptr().add(output_start + column) = bits;
@@ -610,6 +640,7 @@ mod kernels {
                     *dequantized.as_mut_ptr().add(input_start + column) =
                         f32_to_bf16_rne(decode_e4m3fn(bits) * scale);
                 }
+                column += 32;
             }
         }
     }
@@ -794,8 +825,9 @@ mod kernels {
 
     /// Official V4 FP8 GEMM arithmetic for row-major A and transposed row-major B.
     ///
-    /// One warp computes a 16x8 tensor-core tile with all 16 logical A rows
-    /// duplicated from one input row; lanes 0..3 own that row's eight outputs.
+    /// One warp computes a 16x8 tensor-core tile (up to 16 rows at once), sharing
+    /// the B weight load across all rows in the tile while preserving exact per-row
+    /// blockwise scaling and FMA accumulation order.
     #[kernel]
     pub fn matvec_v4_fp8_mma(
         input: &[u8],
@@ -808,6 +840,7 @@ mod kernels {
         out_features: u32,
     ) {
         const FP8_BLOCK: usize = 128;
+        const MMA_M: usize = 16;
         const MMA_K: usize = 32;
         const MMA_N: usize = 8;
         let thread_index = thread::index_1d().get() as usize;
@@ -825,11 +858,13 @@ mod kernels {
             return;
         }
         let rows = input.len() / in_features;
+        let row_tiles = rows.div_ceil(MMA_M);
         let output_tiles = out_features / MMA_N;
-        if input.len() != rows * in_features
+        if rows == 0
+            || input.len() != rows * in_features
             || output_f32.len() != rows * out_features
             || output_bf16.len() != rows * out_features
-            || warp_index >= rows * output_tiles
+            || warp_index >= row_tiles * output_tiles
         {
             return;
         }
@@ -840,7 +875,19 @@ mod kernels {
         {
             return;
         }
-        let row = warp_index / output_tiles;
+        let row_base = (warp_index / output_tiles) * MMA_M;
+        let row_lo_unclamped = row_base + group;
+        let row_hi_unclamped = row_base + group + 8;
+        let row_lo = if row_lo_unclamped < rows {
+            row_lo_unclamped
+        } else {
+            row_base
+        };
+        let row_hi = if row_hi_unclamped < rows {
+            row_hi_unclamped
+        } else {
+            row_base
+        };
         let output_start = (warp_index % output_tiles) * MMA_N;
         let weight_row = output_start + group;
         let mut total = [0.0_f32; 4];
@@ -848,50 +895,63 @@ mod kernels {
             let mut fragment = [0.0_f32; 4];
             for mma_k in 0..(FP8_BLOCK / MMA_K) {
                 let k_start = block * FP8_BLOCK + mma_k * MMA_K;
-                let a0_start = row * in_features + k_start + thread_in_group * 4;
-                let a1_start = a0_start + 16;
-                let a0 = (input[a0_start] as u32)
-                    | ((input[a0_start + 1] as u32) << 8)
-                    | ((input[a0_start + 2] as u32) << 16)
-                    | ((input[a0_start + 3] as u32) << 24);
-                let a1 = (input[a1_start] as u32)
-                    | ((input[a1_start + 1] as u32) << 8)
-                    | ((input[a1_start + 2] as u32) << 16)
-                    | ((input[a1_start + 3] as u32) << 24);
-                let b0_start = weight_row * in_features + k_start + thread_in_group * 4;
-                let b1_start = b0_start + 16;
-                let b0 = (weight[b0_start] as u32)
-                    | ((weight[b0_start + 1] as u32) << 8)
-                    | ((weight[b0_start + 2] as u32) << 16)
-                    | ((weight[b0_start + 3] as u32) << 24);
-                let b1 = (weight[b1_start] as u32)
-                    | ((weight[b1_start + 1] as u32) << 8)
-                    | ((weight[b1_start + 2] as u32) << 16)
-                    | ((weight[b1_start + 3] as u32) << 24);
+                let a0_lo_start = row_lo * in_features + k_start + thread_in_group * 4;
+                let a1_lo_start = a0_lo_start + 16;
+                let a0_hi_start = row_hi * in_features + k_start + thread_in_group * 4;
+                let a1_hi_start = a0_hi_start + 16;
+                // SAFETY: in_features is a multiple of 128 and CUDA allocations are 256B aligned.
+                let (a0, a1, a2, a3, b0, b1) = unsafe {
+                    let a0 = *(input.as_ptr().add(a0_lo_start) as *const u32);
+                    let a2 = *(input.as_ptr().add(a1_lo_start) as *const u32);
+                    let (a1, a3) = if row_hi == row_lo {
+                        (a0, a2)
+                    } else {
+                        (
+                            *(input.as_ptr().add(a0_hi_start) as *const u32),
+                            *(input.as_ptr().add(a1_hi_start) as *const u32),
+                        )
+                    };
+                    let b0_start = weight_row * in_features + k_start + thread_in_group * 4;
+                    let b0 = *(weight.as_ptr().add(b0_start) as *const u32);
+                    let b1 = *(weight.as_ptr().add(b0_start + 16) as *const u32);
+                    (a0, a1, a2, a3, b0, b1)
+                };
                 // SAFETY: every active lane in this full warp executes the same
                 // register-only m16n8k32 instruction with PTX-documented fragments.
                 fragment = unsafe {
                     cuda_device::wmma::mma_m16n8k32_fp8_f32_e4m3_e4m3(
                         fragment,
-                        [a0, a0, a1, a1],
+                        [a0, a1, a2, a3],
                         [b0, b1],
                     )
                 };
             }
-            let scale = decode_e8m0fnu(input_scales[row * blocks + block])
-                * decode_e8m0fnu(weight_scales[(output_start / FP8_BLOCK) * blocks + block]);
-            for index in 0..4 {
-                total[index] = cuda_device::float::fma_rn_f32(fragment[index], scale, total[index]);
-            }
+            let w_scale = decode_e8m0fnu(weight_scales[(output_start / FP8_BLOCK) * blocks + block]);
+            let scale_lo = decode_e8m0fnu(input_scales[row_lo * blocks + block]) * w_scale;
+            let scale_hi = decode_e8m0fnu(input_scales[row_hi * blocks + block]) * w_scale;
+            total[0] = cuda_device::float::fma_rn_f32(fragment[0], scale_lo, total[0]);
+            total[1] = cuda_device::float::fma_rn_f32(fragment[1], scale_lo, total[1]);
+            total[2] = cuda_device::float::fma_rn_f32(fragment[2], scale_hi, total[2]);
+            total[3] = cuda_device::float::fma_rn_f32(fragment[3], scale_hi, total[3]);
         }
-        if group == 0 {
-            let output_index = row * out_features + output_start + thread_in_group * 2;
-            // SAFETY: lanes 0..3 uniquely own two outputs in this warp's 8-wide tile.
+        if row_lo_unclamped < rows {
+            let output_index = row_lo_unclamped * out_features + output_start + thread_in_group * 2;
+            // SAFETY: each lane uniquely owns two outputs in this warp's 16x8 tile.
             unsafe {
                 *output_f32.as_mut_ptr().add(output_index) = total[0];
                 *output_f32.as_mut_ptr().add(output_index + 1) = total[1];
                 *output_bf16.as_mut_ptr().add(output_index) = f32_to_bf16_rne(total[0]);
                 *output_bf16.as_mut_ptr().add(output_index + 1) = f32_to_bf16_rne(total[1]);
+            }
+        }
+        if row_hi_unclamped < rows {
+            let output_index = row_hi_unclamped * out_features + output_start + thread_in_group * 2;
+            // SAFETY: each lane uniquely owns two outputs in this warp's 16x8 tile.
+            unsafe {
+                *output_f32.as_mut_ptr().add(output_index) = total[2];
+                *output_f32.as_mut_ptr().add(output_index + 1) = total[3];
+                *output_bf16.as_mut_ptr().add(output_index) = f32_to_bf16_rne(total[2]);
+                *output_bf16.as_mut_ptr().add(output_index + 1) = f32_to_bf16_rne(total[3]);
             }
         }
     }
@@ -1157,14 +1217,9 @@ mod kernels {
     /// The exact host CSA indexer uses a 128-wide Walsh-Hadamard transform,
     /// BF16 rounding, then blockwise E2M1 simulation.  A single thread owns a
     /// complete vector so this preserves that observable operation order.
-    #[kernel]
-    pub fn indexer_fp4_sim_v4_bf16(input: &[u16], mut output: DisjointSlice<u16>) {
+    #[inline(always)]
+    fn indexer_fp4_sim_128_core(input: &[u16], vector: usize) -> [f32; 128] {
         const WIDTH: usize = 128;
-        let vector = thread::index_1d().get() as usize;
-        if input.len() % WIDTH != 0 || output.len() != input.len() || vector >= input.len() / WIDTH
-        {
-            return;
-        }
         let mut values = [0.0_f32; WIDTH];
         for column in 0..WIDTH {
             values[column] = bf16_to_f32(input[vector * WIDTH + column]);
@@ -1183,9 +1238,10 @@ mod kernels {
             }
             stride *= 2;
         }
-        let scale = 1.0_f32 / sqrt_newton(WIDTH as f32);
+        // Exact IEEE-754 `1.0_f32 / (128.0_f32).sqrt()` bit pattern (`0x3db5_04f3`).
+        let scale = f32::from_bits(0x3db5_04f3);
         for value in &mut values {
-            *value = bf16_to_f32(f32_to_bf16_rne(*value * scale));
+            *value = bf16_to_f32(f32_to_bf16_rne(cuda_device::float::mul_rn_f32(*value, scale)));
         }
         for block in (0..WIDTH).step_by(32) {
             let mut amax = 0.0_f32;
@@ -1198,9 +1254,41 @@ mod kernels {
                     quantize_e2m1(values[block + offset] / quant_scale) * quant_scale;
             }
         }
-        for column in 0..WIDTH {
+        values
+    }
+
+    #[kernel]
+    pub fn indexer_fp4_sim_v4_bf16(input: &[u16], mut output: DisjointSlice<u16>) {
+        const WIDTH: usize = 128;
+        let vector = thread::index_1d().get() as usize;
+        if !input.len().is_multiple_of(WIDTH)
+            || output.len() != input.len()
+            || vector >= input.len() / WIDTH
+        {
+            return;
+        }
+        let values = indexer_fp4_sim_128_core(input, vector);
+        for (column, &val) in values.iter().enumerate() {
             unsafe {
-                *output.as_mut_ptr().add(vector * WIDTH + column) = f32_to_bf16_rne(values[column]);
+                *output.as_mut_ptr().add(vector * WIDTH + column) = f32_to_bf16_rne(val);
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn indexer_fp4_sim_v4_f32(input: &[u16], mut output: DisjointSlice<f32>) {
+        const WIDTH: usize = 128;
+        let vector = thread::index_1d().get() as usize;
+        if !input.len().is_multiple_of(WIDTH)
+            || output.len() != input.len()
+            || vector >= input.len() / WIDTH
+        {
+            return;
+        }
+        let values = indexer_fp4_sim_128_core(input, vector);
+        for (column, &val) in values.iter().enumerate() {
+            unsafe {
+                *output.as_mut_ptr().add(vector * WIDTH + column) = val;
             }
         }
     }
@@ -1269,6 +1357,53 @@ mod kernels {
         }
     }
 
+    /// CSA indexer scoring reading BF16 indexer KV directly from device memory.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn indexer_scores_v4_bf16_kv(
+        q: &[f32],
+        kv_bf16: &[u16],
+        weights: &[f32],
+        mut scores: DisjointSlice<f32>,
+        rows: u32,
+        heads: u32,
+        head_dim: u32,
+        keys: u32,
+    ) {
+        let index = thread::index_1d();
+        let output = index.get() as usize;
+        let rows = rows as usize;
+        let heads = heads as usize;
+        let head_dim = head_dim as usize;
+        let keys = keys as usize;
+        if rows == 0
+            || heads == 0
+            || head_dim == 0
+            || keys == 0
+            || q.len() != rows * heads * head_dim
+            || kv_bf16.len() < keys * head_dim
+            || weights.len() != rows * heads
+            || scores.len() < rows * keys
+            || output >= rows * keys
+        {
+            return;
+        }
+        let row = output / keys;
+        let key = output % keys;
+        let mut score = 0.0_f32;
+        for head in 0..heads {
+            let mut dot = 0.0_f32;
+            for dimension in 0..head_dim {
+                dot += q[(row * heads + head) * head_dim + dimension]
+                    * bf16_to_f32(kv_bf16[key * head_dim + dimension]);
+            }
+            score += dot.max(0.0) * weights[row * heads + head];
+        }
+        if let Some(destination) = scores.get_mut(index) {
+            *destination = score;
+        }
+    }
+
     #[kernel]
     pub fn linear_v4_bf16_f32(
         input: &[u16],
@@ -1302,8 +1437,17 @@ mod kernels {
         }
     }
 
+    #[inline(always)]
+    fn indexer_topk_better(score_a: f32, key_a: u32, score_b: f32, key_b: u32) -> bool {
+        (score_a > score_b) || (score_a == score_b && key_a < key_b)
+    }
+
     /// Deterministic CSA selection ordered by score descending, then key ascending.
-    /// This correctness-first kernel intentionally uses one independent scan per rank.
+    ///
+    /// Bit-exact parallel replacement for the legacy O(topk^2 * valid) per-rank scan:
+    /// launches 1 block of 256 threads per row, using shared-memory bitonic sort for
+    /// `valid <= 1024` and threshold-filtered streaming + Batcher bitonic top-1024 merge
+    /// for arbitrary `valid > 1024` with zero extra global memory allocations.
     #[kernel]
     pub fn indexer_topk_v4_f32(
         scores: &[f32],
@@ -1314,56 +1458,326 @@ mod kernels {
         topk: u32,
         offset: u32,
     ) {
+        const THREADS: usize = 256;
+        const K_CAP: usize = 1_024;
+        static mut TOP_SCORES: SharedArray<f32, K_CAP> = SharedArray::UNINIT;
+        static mut TOP_KEYS: SharedArray<u32, K_CAP> = SharedArray::UNINIT;
+        static mut CAND_SCORES: SharedArray<f32, K_CAP> = SharedArray::UNINIT;
+        static mut CAND_KEYS: SharedArray<u32, K_CAP> = SharedArray::UNINIT;
+        static mut SCAN: SharedArray<u32, THREADS> = SharedArray::UNINIT;
+        static mut NONFINITE: SharedArray<u32, 1> = SharedArray::UNINIT;
+
+        macro_rules! bitonic_sort_shared {
+            ($scores_arr:ident, $keys_arr:ident, $n:expr, $ascending:expr, $tid:expr) => {{
+                let n_len: usize = $n;
+                let asc: bool = $ascending;
+                let half = n_len >> 1;
+                let mut k = 2_usize;
+                while k <= n_len {
+                    let mut j = k >> 1;
+                    while j > 0 {
+                        let mut p = $tid;
+                        while p < half {
+                            let lo = ((p & !(j - 1)) << 1) | (p & (j - 1));
+                            let hi = lo | j;
+                            let s_lo = unsafe { $scores_arr[lo] };
+                            let k_lo = unsafe { $keys_arr[lo] };
+                            let s_hi = unsafe { $scores_arr[hi] };
+                            let k_hi = unsafe { $keys_arr[hi] };
+                            let dir_asc = ((lo & k) != 0) ^ asc;
+                            // Descending (`!dir_asc`) wants better at `lo`;
+                            // ascending (`dir_asc`) wants better at `hi`.
+                            let swap = if dir_asc {
+                                indexer_topk_better(s_lo, k_lo, s_hi, k_hi)
+                            } else {
+                                indexer_topk_better(s_hi, k_hi, s_lo, k_lo)
+                            };
+                            if swap {
+                                unsafe {
+                                    $scores_arr[lo] = s_hi;
+                                    $keys_arr[lo] = k_hi;
+                                    $scores_arr[hi] = s_lo;
+                                    $keys_arr[hi] = k_lo;
+                                }
+                            }
+                            p += THREADS;
+                        }
+                        thread::sync_threads();
+                        j >>= 1;
+                    }
+                    k <<= 1;
+                }
+            }};
+        }
+
+        macro_rules! bitonic_merge_desc_shared {
+            ($scores_arr:ident, $keys_arr:ident, $n:expr, $tid:expr) => {{
+                let n_len: usize = $n;
+                let half = n_len >> 1;
+                let mut j = half;
+                while j > 0 {
+                    let mut p = $tid;
+                    while p < half {
+                        let lo = ((p & !(j - 1)) << 1) | (p & (j - 1));
+                        let hi = lo | j;
+                        let s_lo = unsafe { $scores_arr[lo] };
+                        let k_lo = unsafe { $keys_arr[lo] };
+                        let s_hi = unsafe { $scores_arr[hi] };
+                        let k_hi = unsafe { $keys_arr[hi] };
+                        if indexer_topk_better(s_hi, k_hi, s_lo, k_lo) {
+                            unsafe {
+                                $scores_arr[lo] = s_hi;
+                                $keys_arr[lo] = k_hi;
+                                $scores_arr[hi] = s_lo;
+                                $keys_arr[hi] = k_lo;
+                            }
+                        }
+                        p += THREADS;
+                    }
+                    thread::sync_threads();
+                    j >>= 1;
+                }
+            }};
+        }
+
         let rows = rows as usize;
         let keys = keys as usize;
         let topk = topk as usize;
-        let index = thread::index_1d().get() as usize;
+        let row = thread::blockIdx_x() as usize;
+        let tid = thread::threadIdx_x() as usize;
         if rows == 0
             || keys == 0
             || topk == 0
-            || topk > 1_024
+            || topk > K_CAP
             || topk > keys
             || scores.len() < rows * keys
             || valid_keys.len() < rows
             || output.len() < rows * topk
-            || index >= rows * topk
+            || row >= rows
+            || tid >= THREADS
         {
             return;
         }
-        let row = index / topk;
-        let rank = index % topk;
+
         let valid = valid_keys[row] as usize;
-        if valid > keys || rank >= valid {
-            unsafe { *output.as_mut_ptr().add(index) = -1 }
+        let out_base = row * topk;
+        if valid == 0 || valid > keys {
+            let mut r = tid;
+            while r < topk {
+                unsafe { *output.as_mut_ptr().add(out_base + r) = -1 };
+                r += THREADS;
+            }
             return;
         }
-        let mut previous_score = f32::INFINITY;
-        let mut previous_key = 0_usize;
-        let mut final_selected_key = 0_usize;
-        for selection in 0..=rank {
-            let mut selected_score = f32::NEG_INFINITY;
-            let mut selected_key = 0_usize;
-            for key in 0..valid {
-                let score = scores[row * keys + key];
-                if !score.is_finite() {
-                    unsafe { *output.as_mut_ptr().add(index) = -1 }
-                    return;
+
+        if tid == 0 {
+            unsafe { NONFINITE[0] = 0 };
+        }
+        thread::sync_threads();
+
+        let score_base = row * keys;
+        if valid <= K_CAP {
+            let mut n = 1_usize;
+            while n < valid {
+                n <<= 1;
+            }
+            let mut i = tid;
+            while i < n {
+                if i < valid {
+                    let s = scores[score_base + i];
+                    if !s.is_finite() {
+                        unsafe { NONFINITE[0] = 1 };
+                    }
+                    unsafe {
+                        TOP_SCORES[i] = s;
+                        TOP_KEYS[i] = i as u32;
+                    }
+                } else {
+                    unsafe {
+                        TOP_SCORES[i] = f32::NEG_INFINITY;
+                        TOP_KEYS[i] = u32::MAX;
+                    }
                 }
-                let follows_previous = selection == 0
-                    || score < previous_score
-                    || (score == previous_score && key > previous_key);
-                if follows_previous
-                    && (score > selected_score || (score == selected_score && key < selected_key))
-                {
-                    selected_score = score;
-                    selected_key = key;
+                i += THREADS;
+            }
+            thread::sync_threads();
+            if unsafe { NONFINITE[0] } != 0 {
+                let mut r = tid;
+                while r < topk {
+                    unsafe { *output.as_mut_ptr().add(out_base + r) = -1 };
+                    r += THREADS;
+                }
+                return;
+            }
+            if n > 1 {
+                bitonic_sort_shared!(TOP_SCORES, TOP_KEYS, n, false, tid);
+            }
+            let mut r = tid;
+            while r < topk {
+                let value = if r < valid {
+                    (offset as usize + unsafe { TOP_KEYS[r] } as usize) as i32
+                } else {
+                    -1
+                };
+                unsafe { *output.as_mut_ptr().add(out_base + r) = value };
+                r += THREADS;
+            }
+            return;
+        }
+
+        // Streaming path (`valid > 1024`): seed `TOP[0..1024]`, then threshold-filter
+        // subsequent 1024-key tiles into `CAND[0..1024]` and Batcher-merge on overflow.
+        let mut i = tid;
+        while i < K_CAP {
+            let s = scores[score_base + i];
+            if !s.is_finite() {
+                unsafe { NONFINITE[0] = 1 };
+            }
+            unsafe {
+                TOP_SCORES[i] = s;
+                TOP_KEYS[i] = i as u32;
+            }
+            i += THREADS;
+        }
+        thread::sync_threads();
+        if unsafe { NONFINITE[0] } != 0 {
+            let mut r = tid;
+            while r < topk {
+                unsafe { *output.as_mut_ptr().add(out_base + r) = -1 };
+                r += THREADS;
+            }
+            return;
+        }
+        bitonic_sort_shared!(TOP_SCORES, TOP_KEYS, K_CAP, false, tid);
+
+        let mut cand_used = 0_usize;
+        let mut base = K_CAP;
+        while base < valid {
+            let thresh_score = unsafe { TOP_SCORES[topk - 1] };
+            let thresh_key = unsafe { TOP_KEYS[topk - 1] };
+            let mut loc_s = [0.0_f32; 4];
+            let mut loc_k = [0_u32; 4];
+            let mut loc_cnt = 0_usize;
+            for c in 0..4_usize {
+                let key = base + tid + c * THREADS;
+                if key < valid {
+                    let s = scores[score_base + key];
+                    if !s.is_finite() {
+                        unsafe { NONFINITE[0] = 1 };
+                    } else if indexer_topk_better(s, key as u32, thresh_score, thresh_key) {
+                        loc_s[loc_cnt] = s;
+                        loc_k[loc_cnt] = key as u32;
+                        loc_cnt += 1;
+                    }
                 }
             }
-            previous_score = selected_score;
-            previous_key = selected_key;
-            final_selected_key = selected_key;
+            let mut val = loc_cnt as u32;
+            unsafe { SCAN[tid] = val };
+            thread::sync_threads();
+            let mut step = 1_usize;
+            while step < THREADS {
+                let add = if tid >= step {
+                    unsafe { SCAN[tid - step] }
+                } else {
+                    0
+                };
+                thread::sync_threads();
+                val += add;
+                unsafe { SCAN[tid] = val };
+                thread::sync_threads();
+                step <<= 1;
+            }
+            let tile_cnt = unsafe { SCAN[THREADS - 1] } as usize;
+            let nonfin = unsafe { NONFINITE[0] };
+            thread::sync_threads();
+            if nonfin != 0 {
+                let mut r = tid;
+                while r < topk {
+                    unsafe { *output.as_mut_ptr().add(out_base + r) = -1 };
+                    r += THREADS;
+                }
+                return;
+            }
+            if tile_cnt > 0 {
+                if cand_used + tile_cnt > K_CAP {
+                    let mut fill = cand_used + tid;
+                    while fill < K_CAP {
+                        unsafe {
+                            CAND_SCORES[fill] = f32::NEG_INFINITY;
+                            CAND_KEYS[fill] = u32::MAX;
+                        }
+                        fill += THREADS;
+                    }
+                    thread::sync_threads();
+                    bitonic_sort_shared!(CAND_SCORES, CAND_KEYS, K_CAP, true, tid);
+                    let mut m = tid;
+                    while m < K_CAP {
+                        let cs = unsafe { CAND_SCORES[m] };
+                        let ck = unsafe { CAND_KEYS[m] };
+                        let ts = unsafe { TOP_SCORES[m] };
+                        let tk = unsafe { TOP_KEYS[m] };
+                        if indexer_topk_better(cs, ck, ts, tk) {
+                            unsafe {
+                                TOP_SCORES[m] = cs;
+                                TOP_KEYS[m] = ck;
+                            }
+                        }
+                        m += THREADS;
+                    }
+                    thread::sync_threads();
+                    bitonic_merge_desc_shared!(TOP_SCORES, TOP_KEYS, K_CAP, tid);
+                    cand_used = 0;
+                }
+                let excl_off = (val - loc_cnt as u32) as usize;
+                for m in 0..loc_cnt {
+                    unsafe {
+                        CAND_SCORES[cand_used + excl_off + m] = loc_s[m];
+                        CAND_KEYS[cand_used + excl_off + m] = loc_k[m];
+                    }
+                }
+                cand_used += tile_cnt;
+                thread::sync_threads();
+            }
+            base += K_CAP;
         }
-        unsafe { *output.as_mut_ptr().add(index) = (offset as usize + final_selected_key) as i32 }
+
+        if cand_used > 0 {
+            let mut fill = cand_used + tid;
+            while fill < K_CAP {
+                unsafe {
+                    CAND_SCORES[fill] = f32::NEG_INFINITY;
+                    CAND_KEYS[fill] = u32::MAX;
+                }
+                fill += THREADS;
+            }
+            thread::sync_threads();
+            bitonic_sort_shared!(CAND_SCORES, CAND_KEYS, K_CAP, true, tid);
+            let mut m = tid;
+            while m < K_CAP {
+                let cs = unsafe { CAND_SCORES[m] };
+                let ck = unsafe { CAND_KEYS[m] };
+                let ts = unsafe { TOP_SCORES[m] };
+                let tk = unsafe { TOP_KEYS[m] };
+                if indexer_topk_better(cs, ck, ts, tk) {
+                    unsafe {
+                        TOP_SCORES[m] = cs;
+                        TOP_KEYS[m] = ck;
+                    }
+                }
+                m += THREADS;
+            }
+            thread::sync_threads();
+            bitonic_merge_desc_shared!(TOP_SCORES, TOP_KEYS, K_CAP, tid);
+        }
+
+        let mut r = tid;
+        while r < topk {
+            unsafe {
+                *output.as_mut_ptr().add(out_base + r) =
+                    (offset as usize + TOP_KEYS[r] as usize) as i32;
+            }
+            r += THREADS;
+        }
     }
 
     /// Decode-mode FP4 matvec: one warp owns one output row. Its lanes walk
@@ -1422,8 +1836,43 @@ mod kernels {
         }
     }
 
-    /// Exact-diagnostic Flash arm: each lane owns one K value in a 32-wide
-    /// block, reduces unscaled FP8×FP4 first, then lane 0 applies both scales.
+    #[inline(always)]
+    fn reduce_fp4_block32_x4(in4: u32, w0: f32, w1: f32, w2: f32, w3: f32) -> (f32, f32, f32, f32) {
+        let mut p0 = decode_e4m3fn((in4 & 0xff) as u8) * w0;
+        let mut p1 = decode_e4m3fn(((in4 >> 8) & 0xff) as u8) * w1;
+        let mut p2 = decode_e4m3fn(((in4 >> 16) & 0xff) as u8) * w2;
+        let mut p3 = decode_e4m3fn((in4 >> 24) as u8) * w3;
+
+        // Exact butterfly tree matching 32-lane xor 16/8/4/2/1 over each 32-K block:
+        // 8 lanes own 4 contiguous elements each, so xor 4/2/1 in sub-lane matches
+        // xor 16/8/4 in element index, then register adds finish xor 2 and xor 1.
+        p0 += warp::shuffle_xor_f32(p0, 4);
+        p1 += warp::shuffle_xor_f32(p1, 4);
+        p2 += warp::shuffle_xor_f32(p2, 4);
+        p3 += warp::shuffle_xor_f32(p3, 4);
+
+        p0 += warp::shuffle_xor_f32(p0, 2);
+        p1 += warp::shuffle_xor_f32(p1, 2);
+        p2 += warp::shuffle_xor_f32(p2, 2);
+        p3 += warp::shuffle_xor_f32(p3, 2);
+
+        p0 += warp::shuffle_xor_f32(p0, 1);
+        p1 += warp::shuffle_xor_f32(p1, 1);
+        p2 += warp::shuffle_xor_f32(p2, 1);
+        p3 += warp::shuffle_xor_f32(p3, 1);
+
+        let partial = (p0 + p2) + (p1 + p3);
+        let b0 = warp::shuffle_f32(partial, 0);
+        let b1 = warp::shuffle_f32(partial, 8);
+        let b2 = warp::shuffle_f32(partial, 16);
+        let b3 = warp::shuffle_f32(partial, 24);
+        (b0, b1, b2, b3)
+    }
+
+    /// Vectorized bit-exact Flash FP4 block32 GEMV/GEMM: 8 lanes per 32-K block
+    /// (4 blocks = 128 K per warp iteration), coalesced u32 input + u16 packed
+    /// weight loads, and 4-row tiling when `rows > 1` so weights are loaded and
+    /// decoded once per 4 rows.
     #[kernel]
     pub fn matvec_v4_fp4_block32(
         input: &[u8],
@@ -1436,48 +1885,155 @@ mod kernels {
     ) {
         const WEIGHT_BLOCK: usize = 32;
         const ACTIVATION_BLOCK: usize = 128;
+        const ROW_TILE: usize = 4;
         let thread_index = thread::index_1d().get() as usize;
-        let output_index = thread_index / 32;
+        let warp_index = thread_index / 32;
         let lane = warp::lane_id() as usize;
         let in_features = in_features as usize;
         let out_features = out_features as usize;
-        if output_index >= output.len()
-            || in_features == 0
-            || in_features % ACTIVATION_BLOCK != 0
-            || output_index >= input.len() / in_features * out_features
-            || input_scales.len() != input.len() / ACTIVATION_BLOCK
-            || packed.len() != out_features * in_features / 2
-            || scales.len() != out_features * in_features / WEIGHT_BLOCK
+        if in_features == 0
+            || !in_features.is_multiple_of(ACTIVATION_BLOCK)
+            || out_features == 0
+            || !input.len().is_multiple_of(in_features)
         {
             return;
         }
-        let row = output_index / out_features;
-        let output_row = output_index % out_features;
-        let input_row = row * in_features;
+        let rows = input.len() / in_features;
+        let row_tiles = rows.div_ceil(ROW_TILE);
+        if rows == 0
+            || output.len() != rows * out_features
+            || input_scales.len() != input.len() / ACTIVATION_BLOCK
+            || packed.len() != out_features * in_features / 2
+            || scales.len() != out_features * in_features / WEIGHT_BLOCK
+            || warp_index >= row_tiles * out_features
+        {
+            return;
+        }
+        let row_base = (warp_index / out_features) * ROW_TILE;
+        let output_row = warp_index % out_features;
+        let act_blocks = in_features / ACTIVATION_BLOCK;
         let packed_row = output_row * (in_features / 2);
         let scale_row = output_row * (in_features / WEIGHT_BLOCK);
-        let mut acc = 0.0_f32;
-        for block in 0..in_features / WEIGHT_BLOCK {
-            let input_index = input_row + block * WEIGHT_BLOCK + lane;
-            let packed_byte = packed[packed_row + block * (WEIGHT_BLOCK / 2) + lane / 2];
-            let mut partial = decode_e4m3fn(input[input_index]) * decode_fp4(packed_byte, lane % 2);
-            partial += warp::shuffle_xor_f32(partial, 16);
-            partial += warp::shuffle_xor_f32(partial, 8);
-            partial += warp::shuffle_xor_f32(partial, 4);
-            partial += warp::shuffle_xor_f32(partial, 2);
-            partial += warp::shuffle_xor_f32(partial, 1);
+        let tile_rows = (rows - row_base).min(ROW_TILE);
+
+        if tile_rows == 1 {
+            let input_row = row_base * in_features;
+            let scale_in_row = row_base * act_blocks;
+            let mut acc = 0.0_f32;
+            for act_block in 0..act_blocks {
+                // SAFETY: in_features is a multiple of 128 and CUDA buffers are 256B aligned.
+                let (in4, pk2) = unsafe {
+                    let in4 = *(input.as_ptr().add(input_row + act_block * 128 + lane * 4)
+                        as *const u32);
+                    let pk2 = *(packed.as_ptr().add(packed_row + act_block * 64 + lane * 2)
+                        as *const u16);
+                    (in4, pk2)
+                };
+                let w0 = decode_fp4_nibble((pk2 & 0x0f) as u8);
+                let w1 = decode_fp4_nibble(((pk2 >> 4) & 0x0f) as u8);
+                let w2 = decode_fp4_nibble(((pk2 >> 8) & 0x0f) as u8);
+                let w3 = decode_fp4_nibble(((pk2 >> 12) & 0x0f) as u8);
+                let (b0, b1, b2, b3) = reduce_fp4_block32_x4(in4, w0, w1, w2, w3);
+                if lane == 0 {
+                    let act_scale = decode_e8m0fnu(input_scales[scale_in_row + act_block]);
+                    let ws = unsafe {
+                        *(scales.as_ptr().add(scale_row + act_block * 4) as *const u32)
+                    };
+                    acc += b0 * act_scale * decode_e8m0fnu((ws & 0xff) as u8);
+                    acc += b1 * act_scale * decode_e8m0fnu(((ws >> 8) & 0xff) as u8);
+                    acc += b2 * act_scale * decode_e8m0fnu(((ws >> 16) & 0xff) as u8);
+                    acc += b3 * act_scale * decode_e8m0fnu((ws >> 24) as u8);
+                }
+            }
             if lane == 0 {
-                let activation_scale = decode_e8m0fnu(
-                    input_scales[row * (in_features / ACTIVATION_BLOCK) + block / 4],
-                );
-                let weight_scale = decode_e8m0fnu(scales[scale_row + block]);
-                acc += partial * activation_scale * weight_scale;
+                unsafe {
+                    *output.as_mut_ptr().add(row_base * out_features + output_row) =
+                        f32_to_bf16_rne(acc);
+                }
+            }
+            return;
+        }
+
+        let r0 = row_base;
+        let r1 = if tile_rows > 1 { row_base + 1 } else { r0 };
+        let r2 = if tile_rows > 2 { row_base + 2 } else { r0 };
+        let r3 = if tile_rows > 3 { row_base + 3 } else { r0 };
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+        for act_block in 0..act_blocks {
+            let pk2 = unsafe {
+                *(packed.as_ptr().add(packed_row + act_block * 64 + lane * 2) as *const u16)
+            };
+            let w0 = decode_fp4_nibble((pk2 & 0x0f) as u8);
+            let w1 = decode_fp4_nibble(((pk2 >> 4) & 0x0f) as u8);
+            let w2 = decode_fp4_nibble(((pk2 >> 8) & 0x0f) as u8);
+            let w3 = decode_fp4_nibble(((pk2 >> 12) & 0x0f) as u8);
+            let col_off = act_block * 128 + lane * 4;
+            let in0 = unsafe { *(input.as_ptr().add(r0 * in_features + col_off) as *const u32) };
+            let in1 = unsafe { *(input.as_ptr().add(r1 * in_features + col_off) as *const u32) };
+            let in2 = unsafe { *(input.as_ptr().add(r2 * in_features + col_off) as *const u32) };
+            let in3 = unsafe { *(input.as_ptr().add(r3 * in_features + col_off) as *const u32) };
+
+            let (b0_0, b1_0, b2_0, b3_0) = reduce_fp4_block32_x4(in0, w0, w1, w2, w3);
+            let (b0_1, b1_1, b2_1, b3_1) = reduce_fp4_block32_x4(in1, w0, w1, w2, w3);
+            let (b0_2, b1_2, b2_2, b3_2) = reduce_fp4_block32_x4(in2, w0, w1, w2, w3);
+            let (b0_3, b1_3, b2_3, b3_3) = reduce_fp4_block32_x4(in3, w0, w1, w2, w3);
+
+            if lane == 0 {
+                let ws =
+                    unsafe { *(scales.as_ptr().add(scale_row + act_block * 4) as *const u32) };
+                let ws0 = decode_e8m0fnu((ws & 0xff) as u8);
+                let ws1 = decode_e8m0fnu(((ws >> 8) & 0xff) as u8);
+                let ws2 = decode_e8m0fnu(((ws >> 16) & 0xff) as u8);
+                let ws3 = decode_e8m0fnu((ws >> 24) as u8);
+
+                let s0 = decode_e8m0fnu(input_scales[r0 * act_blocks + act_block]);
+                acc0 += b0_0 * s0 * ws0;
+                acc0 += b1_0 * s0 * ws1;
+                acc0 += b2_0 * s0 * ws2;
+                acc0 += b3_0 * s0 * ws3;
+
+                if tile_rows > 1 {
+                    let s1 = decode_e8m0fnu(input_scales[r1 * act_blocks + act_block]);
+                    acc1 += b0_1 * s1 * ws0;
+                    acc1 += b1_1 * s1 * ws1;
+                    acc1 += b2_1 * s1 * ws2;
+                    acc1 += b3_1 * s1 * ws3;
+                }
+                if tile_rows > 2 {
+                    let s2 = decode_e8m0fnu(input_scales[r2 * act_blocks + act_block]);
+                    acc2 += b0_2 * s2 * ws0;
+                    acc2 += b1_2 * s2 * ws1;
+                    acc2 += b2_2 * s2 * ws2;
+                    acc2 += b3_2 * s2 * ws3;
+                }
+                if tile_rows > 3 {
+                    let s3 = decode_e8m0fnu(input_scales[r3 * act_blocks + act_block]);
+                    acc3 += b0_3 * s3 * ws0;
+                    acc3 += b1_3 * s3 * ws1;
+                    acc3 += b2_3 * s3 * ws2;
+                    acc3 += b3_3 * s3 * ws3;
+                }
             }
         }
         if lane == 0 {
-            // ponytail: scalar warp arm is exact diagnosis only; assess MMA
-            // performance only after this L0 boundary passes parity.
-            unsafe { *output.as_mut_ptr().add(output_index) = f32_to_bf16_rne(acc) };
+            unsafe {
+                *output.as_mut_ptr().add(r0 * out_features + output_row) = f32_to_bf16_rne(acc0);
+                if tile_rows > 1 {
+                    *output.as_mut_ptr().add(r1 * out_features + output_row) =
+                        f32_to_bf16_rne(acc1);
+                }
+                if tile_rows > 2 {
+                    *output.as_mut_ptr().add(r2 * out_features + output_row) =
+                        f32_to_bf16_rne(acc2);
+                }
+                if tile_rows > 3 {
+                    *output.as_mut_ptr().add(r3 * out_features + output_row) =
+                        f32_to_bf16_rne(acc3);
+                }
+            }
         }
     }
 
@@ -1497,8 +2053,459 @@ mod kernels {
             return;
         }
         let gate = bf16_to_f32(gate[index_raw]).min(10.0);
+        // Match `swiglu_route_bf16` PTX `max.f32`/`min.f32` semantics without
+        // introducing `core::f32::clamp`'s panic check in device codegen.
+        #[allow(clippy::manual_clamp)]
         let up = bf16_to_f32(up[index_raw]).max(-10.0).min(10.0);
         *value = f32_to_bf16_rne(gate / (1.0 + libm::expf(-gate)) * up * route_weight);
+    }
+
+    /// Capacity-aware raw FP8 activation quantizer for variable-row batched experts.
+    #[kernel]
+    pub fn quantize_v4_activation_raw_n(
+        input: &[u16],
+        mut output: DisjointSlice<u8>,
+        mut scales: DisjointSlice<u8>,
+        groups: u32,
+    ) {
+        const BLOCK: usize = 128;
+        let tid = thread::index_1d().get() as usize;
+        let group = tid / 32;
+        let lane = warp::lane_id() as usize;
+        let groups = groups as usize;
+        if group >= groups
+            || groups * BLOCK > input.len()
+            || groups * BLOCK > output.len()
+            || groups > scales.len()
+        {
+            return;
+        }
+        let start = group * BLOCK;
+        let mut amax = 0.0_f32;
+        let mut offset = lane;
+        while offset < BLOCK {
+            amax = amax.max(bf16_to_f32(input[start + offset]).abs());
+            offset += 32;
+        }
+        amax = amax.max(warp::shuffle_xor_f32(amax, 16));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 8));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 4));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 2));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 1));
+        let scale = pow2_ceil(amax.max(1e-4) / 448.0);
+        unsafe {
+            if lane == 0 {
+                *scales.as_mut_ptr().add(group) = encode_e8m0_power_of_two(scale);
+            }
+            let mut offset = lane;
+            while offset < BLOCK {
+                *output.as_mut_ptr().add(start + offset) =
+                    quantize_e4m3fn_bits(bf16_to_f32(input[start + offset]) / scale);
+                offset += 32;
+            }
+        }
+    }
+
+    /// Capacity-aware vectorized bit-exact FP4 block32 GEMM for variable-row batched experts.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn matvec_v4_fp4_block32_rows(
+        input: &[u8],
+        input_scales: &[u8],
+        packed: &[u8],
+        scales: &[u8],
+        mut output: DisjointSlice<u16>,
+        rows: u32,
+        in_features: u32,
+        out_features: u32,
+    ) {
+        const WEIGHT_BLOCK: usize = 32;
+        const ACTIVATION_BLOCK: usize = 128;
+        const ROW_TILE: usize = 4;
+        let thread_index = thread::index_1d().get() as usize;
+        let warp_index = thread_index / 32;
+        let lane = warp::lane_id() as usize;
+        let rows = rows as usize;
+        let in_features = in_features as usize;
+        let out_features = out_features as usize;
+        if rows == 0
+            || in_features == 0
+            || !in_features.is_multiple_of(ACTIVATION_BLOCK)
+            || out_features == 0
+        {
+            return;
+        }
+        let act_blocks = in_features / ACTIVATION_BLOCK;
+        let row_tiles = rows.div_ceil(ROW_TILE);
+        if rows * in_features > input.len()
+            || rows * act_blocks > input_scales.len()
+            || rows * out_features > output.len()
+            || packed.len() != out_features * in_features / 2
+            || scales.len() != out_features * in_features / WEIGHT_BLOCK
+            || warp_index >= row_tiles * out_features
+        {
+            return;
+        }
+        let row_base = (warp_index / out_features) * ROW_TILE;
+        let output_row = warp_index % out_features;
+        let packed_row = output_row * (in_features / 2);
+        let scale_row = output_row * (in_features / WEIGHT_BLOCK);
+        let tile_rows = (rows - row_base).min(ROW_TILE);
+
+        if tile_rows == 1 {
+            let input_row = row_base * in_features;
+            let scale_in_row = row_base * act_blocks;
+            let mut acc = 0.0_f32;
+            for act_block in 0..act_blocks {
+                let (in4, pk2) = unsafe {
+                    let in4 = *(input.as_ptr().add(input_row + act_block * 128 + lane * 4)
+                        as *const u32);
+                    let pk2 = *(packed.as_ptr().add(packed_row + act_block * 64 + lane * 2)
+                        as *const u16);
+                    (in4, pk2)
+                };
+                let w0 = decode_fp4_nibble((pk2 & 0x0f) as u8);
+                let w1 = decode_fp4_nibble(((pk2 >> 4) & 0x0f) as u8);
+                let w2 = decode_fp4_nibble(((pk2 >> 8) & 0x0f) as u8);
+                let w3 = decode_fp4_nibble(((pk2 >> 12) & 0x0f) as u8);
+                let (b0, b1, b2, b3) = reduce_fp4_block32_x4(in4, w0, w1, w2, w3);
+                if lane == 0 {
+                    let act_scale = decode_e8m0fnu(input_scales[scale_in_row + act_block]);
+                    let ws = unsafe {
+                        *(scales.as_ptr().add(scale_row + act_block * 4) as *const u32)
+                    };
+                    acc += b0 * act_scale * decode_e8m0fnu((ws & 0xff) as u8);
+                    acc += b1 * act_scale * decode_e8m0fnu(((ws >> 8) & 0xff) as u8);
+                    acc += b2 * act_scale * decode_e8m0fnu(((ws >> 16) & 0xff) as u8);
+                    acc += b3 * act_scale * decode_e8m0fnu((ws >> 24) as u8);
+                }
+            }
+            if lane == 0 {
+                unsafe {
+                    *output.as_mut_ptr().add(row_base * out_features + output_row) =
+                        f32_to_bf16_rne(acc);
+                }
+            }
+            return;
+        }
+
+        let r0 = row_base;
+        let r1 = if tile_rows > 1 { row_base + 1 } else { r0 };
+        let r2 = if tile_rows > 2 { row_base + 2 } else { r0 };
+        let r3 = if tile_rows > 3 { row_base + 3 } else { r0 };
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+        for act_block in 0..act_blocks {
+            let pk2 = unsafe {
+                *(packed.as_ptr().add(packed_row + act_block * 64 + lane * 2) as *const u16)
+            };
+            let w0 = decode_fp4_nibble((pk2 & 0x0f) as u8);
+            let w1 = decode_fp4_nibble(((pk2 >> 4) & 0x0f) as u8);
+            let w2 = decode_fp4_nibble(((pk2 >> 8) & 0x0f) as u8);
+            let w3 = decode_fp4_nibble(((pk2 >> 12) & 0x0f) as u8);
+            let col_off = act_block * 128 + lane * 4;
+            let in0 = unsafe { *(input.as_ptr().add(r0 * in_features + col_off) as *const u32) };
+            let in1 = unsafe { *(input.as_ptr().add(r1 * in_features + col_off) as *const u32) };
+            let in2 = unsafe { *(input.as_ptr().add(r2 * in_features + col_off) as *const u32) };
+            let in3 = unsafe { *(input.as_ptr().add(r3 * in_features + col_off) as *const u32) };
+
+            let (b0_0, b1_0, b2_0, b3_0) = reduce_fp4_block32_x4(in0, w0, w1, w2, w3);
+            let (b0_1, b1_1, b2_1, b3_1) = reduce_fp4_block32_x4(in1, w0, w1, w2, w3);
+            let (b0_2, b1_2, b2_2, b3_2) = reduce_fp4_block32_x4(in2, w0, w1, w2, w3);
+            let (b0_3, b1_3, b2_3, b3_3) = reduce_fp4_block32_x4(in3, w0, w1, w2, w3);
+
+            if lane == 0 {
+                let ws =
+                    unsafe { *(scales.as_ptr().add(scale_row + act_block * 4) as *const u32) };
+                let ws0 = decode_e8m0fnu((ws & 0xff) as u8);
+                let ws1 = decode_e8m0fnu(((ws >> 8) & 0xff) as u8);
+                let ws2 = decode_e8m0fnu(((ws >> 16) & 0xff) as u8);
+                let ws3 = decode_e8m0fnu((ws >> 24) as u8);
+
+                let s0 = decode_e8m0fnu(input_scales[r0 * act_blocks + act_block]);
+                acc0 += b0_0 * s0 * ws0;
+                acc0 += b1_0 * s0 * ws1;
+                acc0 += b2_0 * s0 * ws2;
+                acc0 += b3_0 * s0 * ws3;
+
+                if tile_rows > 1 {
+                    let s1 = decode_e8m0fnu(input_scales[r1 * act_blocks + act_block]);
+                    acc1 += b0_1 * s1 * ws0;
+                    acc1 += b1_1 * s1 * ws1;
+                    acc1 += b2_1 * s1 * ws2;
+                    acc1 += b3_1 * s1 * ws3;
+                }
+                if tile_rows > 2 {
+                    let s2 = decode_e8m0fnu(input_scales[r2 * act_blocks + act_block]);
+                    acc2 += b0_2 * s2 * ws0;
+                    acc2 += b1_2 * s2 * ws1;
+                    acc2 += b2_2 * s2 * ws2;
+                    acc2 += b3_2 * s2 * ws3;
+                }
+                if tile_rows > 3 {
+                    let s3 = decode_e8m0fnu(input_scales[r3 * act_blocks + act_block]);
+                    acc3 += b0_3 * s3 * ws0;
+                    acc3 += b1_3 * s3 * ws1;
+                    acc3 += b2_3 * s3 * ws2;
+                    acc3 += b3_3 * s3 * ws3;
+                }
+            }
+        }
+        if lane == 0 {
+            unsafe {
+                *output.as_mut_ptr().add(r0 * out_features + output_row) = f32_to_bf16_rne(acc0);
+                if tile_rows > 1 {
+                    *output.as_mut_ptr().add(r1 * out_features + output_row) =
+                        f32_to_bf16_rne(acc1);
+                }
+                if tile_rows > 2 {
+                    *output.as_mut_ptr().add(r2 * out_features + output_row) =
+                        f32_to_bf16_rne(acc2);
+                }
+                if tile_rows > 3 {
+                    *output.as_mut_ptr().add(r3 * out_features + output_row) =
+                        f32_to_bf16_rne(acc3);
+                }
+            }
+        }
+    }
+
+    #[kernel]
+    pub fn swiglu_route_bf16_batched_n(
+        gate: &[u16],
+        up: &[u16],
+        route_weights: &[f32],
+        mut output: DisjointSlice<u16>,
+        rows: u32,
+        row_width: u32,
+    ) {
+        let index = thread::index_1d();
+        let index_raw = index.get();
+        let rows = rows as usize;
+        let row_width = row_width as usize;
+        let total = rows * row_width;
+        let Some(value) = output.get_mut(index) else {
+            return;
+        };
+        if row_width == 0
+            || index_raw >= total
+            || index_raw >= gate.len()
+            || index_raw >= up.len()
+        {
+            return;
+        }
+        let row = index_raw / row_width;
+        if row >= route_weights.len() {
+            return;
+        }
+        let gate = bf16_to_f32(gate[index_raw]).min(10.0);
+        // Match `swiglu_route_bf16` PTX `max.f32`/`min.f32` semantics without
+        // introducing `core::f32::clamp`'s panic check in device codegen.
+        #[allow(clippy::manual_clamp)]
+        let up = bf16_to_f32(up[index_raw]).max(-10.0).min(10.0);
+        *value = f32_to_bf16_rne(gate / (1.0 + libm::expf(-gate)) * up * route_weights[row]);
+    }
+
+    #[kernel]
+    pub fn bf16_to_f32_rows_n(input: &[u16], mut output: DisjointSlice<f32>, count: u32) {
+        let index = thread::index_1d();
+        let index_raw = index.get();
+        let count = count as usize;
+        let Some(value) = output.get_mut(index) else {
+            return;
+        };
+        if index_raw < count && index_raw < input.len() {
+            *value = bf16_to_f32(input[index_raw]);
+        }
+    }
+
+    /// Canonical GPU MoE reduction: sums six routed FP32 outputs (pre-sorted in
+    /// ascending expert_id order by caller) then adds the shared BF16 output
+    /// promoted to FP32, matching `reduce_moe_canonical_for` bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    #[kernel]
+    pub fn reduce_moe_canonical_v4_bf16(
+        r0: &[f32],
+        r1: &[f32],
+        r2: &[f32],
+        r3: &[f32],
+        r4: &[f32],
+        r5: &[f32],
+        shared_bf16: &[u16],
+        mut output: DisjointSlice<u16>,
+    ) {
+        let index = thread::index_1d().get() as usize;
+        if index >= output.len()
+            || index >= r0.len()
+            || index >= r1.len()
+            || index >= r2.len()
+            || index >= r3.len()
+            || index >= r4.len()
+            || index >= r5.len()
+            || index >= shared_bf16.len()
+        {
+            return;
+        }
+        let mut sum = 0.0_f32;
+        sum = cuda_device::float::add_rn_f32(sum, r0[index]);
+        sum = cuda_device::float::add_rn_f32(sum, r1[index]);
+        sum = cuda_device::float::add_rn_f32(sum, r2[index]);
+        sum = cuda_device::float::add_rn_f32(sum, r3[index]);
+        sum = cuda_device::float::add_rn_f32(sum, r4[index]);
+        sum = cuda_device::float::add_rn_f32(sum, r5[index]);
+        sum = cuda_device::float::add_rn_f32(sum, bf16_to_f32(shared_bf16[index]));
+        unsafe {
+            *output.as_mut_ptr().add(index) = f32_to_bf16_rne(sum);
+        }
+    }
+
+    /// Batched canonical MoE reduction across `rows` prefill tokens on GPU.
+    /// `contrib_f32` is `[rows, experts_per_token, hidden]`, `sorted_slots` is
+    /// `[rows, experts_per_token]` giving route slots ordered by ascending
+    /// `expert_id` for each row, and `shared_bf16` is `[rows, hidden]`.
+    #[kernel]
+    pub fn reduce_moe_canonical_chunk_v4_bf16(
+        contrib_f32: &[f32],
+        sorted_slots: &[i32],
+        shared_bf16: &[u16],
+        mut output: DisjointSlice<u16>,
+        rows: u32,
+        hidden: u32,
+        experts_per_token: u32,
+    ) {
+        let index = thread::index_1d().get() as usize;
+        let rows = rows as usize;
+        let hidden = hidden as usize;
+        let ept = experts_per_token as usize;
+        let total = rows * hidden;
+        if rows == 0
+            || hidden == 0
+            || ept == 0
+            || index >= total
+            || contrib_f32.len() < rows * ept * hidden
+            || sorted_slots.len() < rows * ept
+            || shared_bf16.len() < total
+            || output.len() < total
+        {
+            return;
+        }
+        let row = index / hidden;
+        let col = index % hidden;
+        let slot_base = row * ept;
+        let contrib_base = row * ept * hidden;
+        let mut sum = 0.0_f32;
+        for k in 0..ept {
+            let slot = sorted_slots[slot_base + k] as usize;
+            if slot < ept {
+                sum = cuda_device::float::add_rn_f32(
+                    sum,
+                    contrib_f32[contrib_base + slot * hidden + col],
+                );
+            }
+        }
+        sum = cuda_device::float::add_rn_f32(sum, bf16_to_f32(shared_bf16[index]));
+        unsafe {
+            *output.as_mut_ptr().add(index) = f32_to_bf16_rne(sum);
+        }
+    }
+
+    /// Resident BF16 Final Head GEMV: coalesced shared-memory tile load (128 rows x 64 cols)
+    /// with bank-conflict-free stride-66 layout and exact 0..in_features IEEE-754 left-fold
+    /// matching `canonical_final_head_row_dot` bit-for-bit.
+    #[kernel]
+    pub fn matvec_bf16_canonical_v4(
+        input: &[u16],
+        weight: &[u16],
+        mut output: DisjointSlice<f32>,
+        in_features: u32,
+        out_features: u32,
+    ) {
+        const TILE_ROWS: usize = 128;
+        const TILE_K: usize = 64;
+        const TILE_STRIDE: usize = 66;
+        static mut WEIGHT_TILE: SharedArray<u16, { TILE_ROWS * TILE_STRIDE }> = SharedArray::UNINIT;
+        static mut INPUT_TILE: SharedArray<u16, TILE_K> = SharedArray::UNINIT;
+
+        let in_features = in_features as usize;
+        let out_features = out_features as usize;
+        if in_features == 0
+            || out_features == 0
+            || input.len() != in_features
+            || weight.len() != out_features * in_features
+            || output.len() != out_features
+        {
+            return;
+        }
+        let row_base = (thread::blockIdx_x() as usize) * TILE_ROWS;
+        let tid = thread::threadIdx_x() as usize;
+        let warp_id = tid / 32;
+        let lane = tid % 32;
+        let my_row = row_base + tid;
+        let even_in = in_features.is_multiple_of(2);
+        let mut sum = 0.0_f32;
+        let mut k_base = 0_usize;
+        while k_base < in_features {
+            let k_len = (in_features - k_base).min(TILE_K);
+            if tid < k_len {
+                unsafe {
+                    INPUT_TILE[tid] = input[k_base + tid];
+                }
+            }
+            let mut r = warp_id;
+            while r < TILE_ROWS {
+                let global_row = row_base + r;
+                if global_row < out_features {
+                    let col_pair = lane * 2;
+                    if even_in && col_pair + 1 < k_len {
+                        let word = unsafe {
+                            *(weight
+                                .as_ptr()
+                                .add(global_row * in_features + k_base + col_pair)
+                                as *const u32)
+                        };
+                        unsafe {
+                            WEIGHT_TILE[r * TILE_STRIDE + col_pair] = (word & 0xffff) as u16;
+                            WEIGHT_TILE[r * TILE_STRIDE + col_pair + 1] = (word >> 16) as u16;
+                        }
+                    } else {
+                        if col_pair < k_len {
+                            unsafe {
+                                WEIGHT_TILE[r * TILE_STRIDE + col_pair] =
+                                    weight[global_row * in_features + k_base + col_pair];
+                            }
+                        }
+                        if col_pair + 1 < k_len {
+                            unsafe {
+                                WEIGHT_TILE[r * TILE_STRIDE + col_pair + 1] =
+                                    weight[global_row * in_features + k_base + col_pair + 1];
+                            }
+                        }
+                    }
+                }
+                r += 4;
+            }
+            thread::sync_threads();
+            if my_row < out_features {
+                let tile_row = tid * TILE_STRIDE;
+                let mut k = 0_usize;
+                while k < k_len {
+                    let a = bf16_to_f32(unsafe { INPUT_TILE[k] });
+                    let b = bf16_to_f32(unsafe { WEIGHT_TILE[tile_row + k] });
+                    let prod = cuda_device::float::mul_rn_f32(a, b);
+                    sum = cuda_device::float::add_rn_f32(sum, prod);
+                    k += 1;
+                }
+            }
+            thread::sync_threads();
+            k_base += TILE_K;
+        }
+        if my_row < out_features {
+            unsafe {
+                *output.as_mut_ptr().add(my_row) = sum;
+            }
+        }
     }
 
     #[kernel]
@@ -2849,5 +3856,424 @@ mod kernels {
             unsafe { *selected_scores.as_mut_ptr().add(output_start + slot) = score }
         }
         unsafe { *denoms.as_mut_ptr().add(row) = denom }
+    }
+
+    /// GPU verification kernel for register-only `decode_fp4_nibble` (16 entries)
+    /// and `decode_e4m3fn` (256 entries) bit-exactness checks in unit tests.
+    #[kernel]
+    pub fn test_decode_fp4_e4m3_luts(
+        mut fp4_out: DisjointSlice<u32>,
+        mut e4m3_out: DisjointSlice<u32>,
+    ) {
+        let tid = thread::index_1d().get() as usize;
+        if tid < 16 && tid < fp4_out.len() {
+            unsafe {
+                *fp4_out.as_mut_ptr().add(tid) = decode_fp4_nibble(tid as u8).to_bits();
+            }
+        }
+        if tid < 256 && tid < e4m3_out.len() {
+            unsafe {
+                *e4m3_out.as_mut_ptr().add(tid) = decode_e4m3fn(tid as u8).to_bits();
+            }
+        }
+    }
+
+    /// Block-parallel bit-exact variant of `mhc_sinkhorn_v4_bf16`:
+    /// Launch with `grid_dim = (rows, 1, 1)` and `block_dim = (256, 1, 1)`.
+    /// Thread 0 executes the exact same 4x4 pre/post/20-step Sinkhorn loop,
+    /// then all 256 threads collapse the `h` hidden columns in parallel with
+    /// identical per-column `mul_rn_f32`/`add_rn_f32`/`f32_to_bf16_rne` ops.
+    #[kernel]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mhc_sinkhorn_block_v4_bf16(
+        input: &[u16],
+        mixes: &[f32],
+        hc_scale: &[f32],
+        hc_base: &[f32],
+        mut pre: DisjointSlice<f32>,
+        mut post: DisjointSlice<f32>,
+        mut comb: DisjointSlice<f32>,
+        mut collapsed: DisjointSlice<u16>,
+        mut trace: DisjointSlice<f32>,
+    ) {
+        const HC: usize = 4;
+        const MIX: usize = 24;
+        const EPS: f32 = 1e-6;
+        static mut SHARED_PRE: SharedArray<f32, 4> = SharedArray::UNINIT;
+
+        let row = thread::blockIdx_x() as usize;
+        let tid = thread::threadIdx_x() as usize;
+        if !mixes.len().is_multiple_of(MIX) {
+            return;
+        }
+        let rows = mixes.len() / MIX;
+        if rows == 0 || !input.len().is_multiple_of(rows * HC) {
+            return;
+        }
+        let h = input.len() / (rows * HC);
+        let write_trace = trace.len() == rows * 41 * HC * HC;
+        if row >= rows
+            || tid >= 256
+            || hc_scale.len() != 3
+            || hc_base.len() != MIX
+            || pre.len() != input.len() / h
+            || post.len() != input.len() / h
+            || comb.len() != rows * HC * HC
+            || collapsed.len() != input.len() / HC
+            || !(trace.is_empty() || write_trace)
+        {
+            return;
+        }
+        let start = row * HC * h;
+        if tid == 0 {
+            let mix = row * MIX;
+            let base = row * HC * HC;
+            let trace_base = row * 41 * HC * HC;
+            let mut local_pre = [0.0_f32; HC];
+            for i in 0..HC {
+                local_pre[i] =
+                    1.0 / (1.0 + libm::expf(-(mixes[mix + i] * hc_scale[0] + hc_base[i]))) + EPS;
+                unsafe {
+                    SHARED_PRE[i] = local_pre[i];
+                    *pre.as_mut_ptr().add(row * HC + i) = local_pre[i];
+                    *post.as_mut_ptr().add(row * HC + i) = 2.0
+                        / (1.0
+                            + libm::expf(-(mixes[mix + HC + i] * hc_scale[1] + hc_base[HC + i])));
+                }
+            }
+            for i in 0..HC {
+                let mut max = f32::NEG_INFINITY;
+                for j in 0..HC {
+                    let value = mixes[mix + 2 * HC + i * HC + j] * hc_scale[2]
+                        + hc_base[2 * HC + i * HC + j];
+                    unsafe { *comb.as_mut_ptr().add(base + i * HC + j) = value }
+                    max = max.max(value);
+                }
+                if write_trace {
+                    for j in 0..HC {
+                        unsafe {
+                            *trace.as_mut_ptr().add(trace_base + i * HC + j) =
+                                *comb.as_mut_ptr().add(base + i * HC + j)
+                        }
+                    }
+                }
+                let mut values = [0.0_f32; HC];
+                for (j, slot) in values.iter_mut().enumerate() {
+                    let value =
+                        libm::expf(unsafe { *comb.as_mut_ptr().add(base + i * HC + j) } - max);
+                    unsafe { *comb.as_mut_ptr().add(base + i * HC + j) = value }
+                    *slot = value;
+                }
+                let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
+                for j in 0..HC {
+                    unsafe {
+                        let value = comb.as_mut_ptr().add(base + i * HC + j);
+                        *value = *value / sum + EPS;
+                        if write_trace {
+                            *trace.as_mut_ptr().add(trace_base + HC * HC + i * HC + j) = *value;
+                        }
+                    }
+                }
+            }
+            for step in 0..20 {
+                for j in 0..HC {
+                    let mut values = [0.0_f32; HC];
+                    for (i, slot) in values.iter_mut().enumerate() {
+                        *slot = unsafe { *comb.as_mut_ptr().add(base + i * HC + j) };
+                    }
+                    let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
+                    for i in 0..HC {
+                        unsafe {
+                            let value = comb.as_mut_ptr().add(base + i * HC + j);
+                            *value /= sum + EPS;
+                        }
+                    }
+                }
+                if write_trace {
+                    for i in 0..HC {
+                        for j in 0..HC {
+                            unsafe {
+                                *trace
+                                    .as_mut_ptr()
+                                    .add(trace_base + (2 + step * 2) * HC * HC + i * HC + j) =
+                                    *comb.as_mut_ptr().add(base + i * HC + j)
+                            }
+                        }
+                    }
+                }
+                if step != 19 {
+                    for i in 0..HC {
+                        let mut values = [0.0_f32; HC];
+                        for (j, slot) in values.iter_mut().enumerate() {
+                            *slot = unsafe { *comb.as_mut_ptr().add(base + i * HC + j) };
+                        }
+                        let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
+                        for j in 0..HC {
+                            unsafe {
+                                let value = comb.as_mut_ptr().add(base + i * HC + j);
+                                *value /= sum + EPS;
+                            }
+                        }
+                    }
+                    if write_trace {
+                        for i in 0..HC {
+                            for j in 0..HC {
+                                unsafe {
+                                    *trace
+                                        .as_mut_ptr()
+                                        .add(trace_base + (3 + step * 2) * HC * HC + i * HC + j) =
+                                        *comb.as_mut_ptr().add(base + i * HC + j)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        thread::sync_threads();
+        let pre0 = unsafe { SHARED_PRE[0] };
+        let pre1 = unsafe { SHARED_PRE[1] };
+        let pre2 = unsafe { SHARED_PRE[2] };
+        let pre3 = unsafe { SHARED_PRE[3] };
+        let mut col = tid;
+        while col < h {
+            let p0 = cuda_device::float::mul_rn_f32(pre0, bf16_to_f32(input[start + col]));
+            let p1 = cuda_device::float::mul_rn_f32(pre1, bf16_to_f32(input[start + h + col]));
+            let p2 = cuda_device::float::mul_rn_f32(pre2, bf16_to_f32(input[start + 2 * h + col]));
+            let p3 = cuda_device::float::mul_rn_f32(pre3, bf16_to_f32(input[start + 3 * h + col]));
+            let p01 = cuda_device::float::add_rn_f32(p0, p1);
+            let p012 = cuda_device::float::add_rn_f32(p01, p2);
+            let value = cuda_device::float::add_rn_f32(p012, p3);
+            unsafe { *collapsed.as_mut_ptr().add(row * h + col) = f32_to_bf16_rne(value) };
+            col += 256;
+        }
+    }
+
+    /// Module C lightweight cross-layer lookahead stage 1:
+    /// Single 512-thread block computes ONLY `pre[0..4]` (skipping 20-step Sinkhorn),
+    /// collapses `[4, 4096]` BF16 -> `[4096]`, and applies `ffn_norm` into `ffn_out` (F32).
+    /// Purely speculative prefetch hint; never mutates model state.
+    #[kernel]
+    pub fn predict_v4_mhc_pre_collapse_rmsnorm_4096(
+        input: &[u16],
+        hc_fn: &[f32],
+        hc_scale: &[f32],
+        hc_base: &[f32],
+        ffn_norm: &[u16],
+        mut ffn_out: DisjointSlice<f32>,
+    ) {
+        const HIDDEN: usize = 4_096;
+        const FULL_IN: usize = 16_384;
+        const EPS: f32 = 1e-6;
+        static mut WARP_RED: SharedArray<f32, 80> = SharedArray::UNINIT;
+
+        let tid = thread::threadIdx_x() as usize;
+        let lane = warp::lane_id() as usize;
+        let warp_id = tid >> 5;
+        if tid >= 512
+            || input.len() != FULL_IN
+            || hc_fn.len() < 4 * FULL_IN
+            || hc_scale.is_empty()
+            || hc_base.len() < 4
+            || ffn_norm.len() != HIDDEN
+            || ffn_out.len() != HIDDEN
+        {
+            return;
+        }
+
+        // 1. Fused input RMS square-sum + 4-row dot product for pre[0..4].
+        let mut sq = 0.0_f32;
+        let mut d0 = 0.0_f32;
+        let mut d1 = 0.0_f32;
+        let mut d2 = 0.0_f32;
+        let mut d3 = 0.0_f32;
+        let mut idx = tid;
+        while idx < FULL_IN {
+            let x = bf16_to_f32(input[idx]);
+            sq = cuda_device::float::fma_rn_f32(x, x, sq);
+            d0 = cuda_device::float::fma_rn_f32(x, hc_fn[idx], d0);
+            d1 = cuda_device::float::fma_rn_f32(x, hc_fn[FULL_IN + idx], d1);
+            d2 = cuda_device::float::fma_rn_f32(x, hc_fn[2 * FULL_IN + idx], d2);
+            d3 = cuda_device::float::fma_rn_f32(x, hc_fn[3 * FULL_IN + idx], d3);
+            idx += 512;
+        }
+        for offset in [16_u32, 8, 4, 2, 1] {
+            sq += warp::shuffle_down_f32(sq, offset);
+            d0 += warp::shuffle_down_f32(d0, offset);
+            d1 += warp::shuffle_down_f32(d1, offset);
+            d2 += warp::shuffle_down_f32(d2, offset);
+            d3 += warp::shuffle_down_f32(d3, offset);
+        }
+        if lane == 0 {
+            unsafe {
+                WARP_RED[warp_id] = sq;
+                WARP_RED[16 + warp_id] = d0;
+                WARP_RED[32 + warp_id] = d1;
+                WARP_RED[48 + warp_id] = d2;
+                WARP_RED[64 + warp_id] = d3;
+            }
+        }
+        thread::sync_threads();
+        if warp_id == 0 {
+            let mut s_sq = if lane < 16 { unsafe { WARP_RED[lane] } } else { 0.0_f32 };
+            let mut s_d0 = if lane < 16 { unsafe { WARP_RED[16 + lane] } } else { 0.0_f32 };
+            let mut s_d1 = if lane < 16 { unsafe { WARP_RED[32 + lane] } } else { 0.0_f32 };
+            let mut s_d2 = if lane < 16 { unsafe { WARP_RED[48 + lane] } } else { 0.0_f32 };
+            let mut s_d3 = if lane < 16 { unsafe { WARP_RED[64 + lane] } } else { 0.0_f32 };
+            for offset in [16_u32, 8, 4, 2, 1] {
+                s_sq += warp::shuffle_down_f32(s_sq, offset);
+                s_d0 += warp::shuffle_down_f32(s_d0, offset);
+                s_d1 += warp::shuffle_down_f32(s_d1, offset);
+                s_d2 += warp::shuffle_down_f32(s_d2, offset);
+                s_d3 += warp::shuffle_down_f32(s_d3, offset);
+            }
+            if lane == 0 {
+                let inv = mhc_committed_rsqrt(s_sq * (1.0_f32 / FULL_IN as f32) + EPS);
+                let scale = hc_scale[0];
+                let p0 = 1.0_f32 / (1.0_f32 + unsafe { __nv_expf(-(s_d0 * inv * scale + hc_base[0])) }) + EPS;
+                let p1 = 1.0_f32 / (1.0_f32 + unsafe { __nv_expf(-(s_d1 * inv * scale + hc_base[1])) }) + EPS;
+                let p2 = 1.0_f32 / (1.0_f32 + unsafe { __nv_expf(-(s_d2 * inv * scale + hc_base[2])) }) + EPS;
+                let p3 = 1.0_f32 / (1.0_f32 + unsafe { __nv_expf(-(s_d3 * inv * scale + hc_base[3])) }) + EPS;
+                unsafe {
+                    WARP_RED[0] = p0;
+                    WARP_RED[1] = p1;
+                    WARP_RED[2] = p2;
+                    WARP_RED[3] = p3;
+                }
+            }
+        }
+        thread::sync_threads();
+
+        // 2. Parallel 4-lane collapse + RMSNorm square sum.
+        let pre0 = unsafe { WARP_RED[0] };
+        let pre1 = unsafe { WARP_RED[1] };
+        let pre2 = unsafe { WARP_RED[2] };
+        let pre3 = unsafe { WARP_RED[3] };
+        let mut norm_sq = 0.0_f32;
+        let mut col = tid;
+        while col < HIDDEN {
+            let p0 = pre0 * bf16_to_f32(input[col]);
+            let p1 = pre1 * bf16_to_f32(input[HIDDEN + col]);
+            let p2 = pre2 * bf16_to_f32(input[2 * HIDDEN + col]);
+            let p3 = pre3 * bf16_to_f32(input[3 * HIDDEN + col]);
+            let collapsed = bf16_to_f32(f32_to_bf16_rne(((p0 + p1) + p2) + p3));
+            unsafe { *ffn_out.as_mut_ptr().add(col) = collapsed };
+            norm_sq = cuda_device::float::fma_rn_f32(collapsed, collapsed, norm_sq);
+            col += 512;
+        }
+        for offset in [16_u32, 8, 4, 2, 1] {
+            norm_sq += warp::shuffle_down_f32(norm_sq, offset);
+        }
+        if lane == 0 {
+            unsafe { WARP_RED[warp_id] = norm_sq };
+        }
+        thread::sync_threads();
+        if warp_id == 0 {
+            let mut s = if lane < 16 { unsafe { WARP_RED[lane] } } else { 0.0_f32 };
+            for offset in [16_u32, 8, 4, 2, 1] {
+                s += warp::shuffle_down_f32(s, offset);
+            }
+            if lane == 0 {
+                let inv_rms = mhc_committed_rsqrt(s * (1.0_f32 / HIDDEN as f32) + EPS);
+                unsafe { WARP_RED[0] = inv_rms };
+            }
+        }
+        thread::sync_threads();
+
+        // 3. Apply ffn_norm and round to BF16-precision F32.
+        let inv_rms = unsafe { WARP_RED[0] };
+        let mut col = tid;
+        while col < HIDDEN {
+            let v = unsafe { *ffn_out.as_mut_ptr().add(col) } * inv_rms * bf16_to_f32(ffn_norm[col]);
+            unsafe { *ffn_out.as_mut_ptr().add(col) = bf16_to_f32(f32_to_bf16_rne(v)) };
+            col += 512;
+        }
+    }
+
+    /// Module C lightweight cross-layer lookahead stage 2:
+    /// One warp per expert computes `dot(ffn_in, gate[expert])` over 4096 BF16 weights
+    /// with coalesced u32 (2x BF16) loads, then `sqrtsoftplus + router_bias`.
+    #[kernel]
+    pub fn predict_v4_router_scores_bf16_4096(
+        ffn_in: &[f32],
+        gate: &[u16],
+        bias: &[f32],
+        mut scores: DisjointSlice<f32>,
+        experts: u32,
+        score_arm: u32,
+    ) {
+        const HIDDEN: usize = 4_096;
+        let experts = experts as usize;
+        let tid = thread::index_1d().get() as usize;
+        let expert = tid >> 5;
+        let lane = warp::lane_id() as usize;
+        if expert >= experts
+            || ffn_in.len() != HIDDEN
+            || gate.len() != experts * HIDDEN
+            || bias.len() != experts
+            || scores.len() != experts
+        {
+            return;
+        }
+        let row_base = expert * HIDDEN;
+        let mut acc = 0.0_f32;
+        let mut k = lane * 2;
+        while k < HIDDEN {
+            // SAFETY: HIDDEN=4096 is even, k is even, and CUDA allocations are 256B aligned.
+            let pair = unsafe { *(gate.as_ptr().add(row_base + k) as *const u32) };
+            let w0 = f32::from_bits((pair & 0xffff) << 16);
+            let w1 = f32::from_bits(pair & 0xffff_0000);
+            acc = cuda_device::float::fma_rn_f32(ffn_in[k], w0, acc);
+            acc = cuda_device::float::fma_rn_f32(ffn_in[k + 1], w1, acc);
+            k += 64;
+        }
+        acc += warp::shuffle_xor_f32(acc, 16);
+        acc += warp::shuffle_xor_f32(acc, 8);
+        acc += warp::shuffle_xor_f32(acc, 4);
+        acc += warp::shuffle_xor_f32(acc, 2);
+        acc += warp::shuffle_xor_f32(acc, 1);
+        if lane == 0 {
+            let score = router_sqrtsoftplus(acc, score_arm) + bias[expert];
+            unsafe { *scores.as_mut_ptr().add(expert) = score };
+        }
+    }
+
+    /// Module C lightweight cross-layer lookahead stage 3:
+    /// Single-thread exact Top-6 selection over `scores[0..experts]` into 6 `u16` IDs.
+    #[kernel]
+    pub fn predict_v4_select_top6_u16(
+        scores: &[f32],
+        mut out_ids: DisjointSlice<u16>,
+        experts: u32,
+    ) {
+        const TOPK: usize = 6;
+        if thread::index_1d().get() != 0 {
+            return;
+        }
+        let experts = experts as usize;
+        if experts < TOPK || scores.len() < experts || out_ids.len() < TOPK {
+            return;
+        }
+        let mut best_scores = [f32::NEG_INFINITY; TOPK];
+        let mut best_ids = [0_u16; TOPK];
+        for (expert, &candidate) in scores.iter().enumerate().take(experts) {
+            let mut slot = 0;
+            while slot < TOPK && candidate <= best_scores[slot] {
+                slot += 1;
+            }
+            if slot < TOPK {
+                let mut tail = TOPK - 1;
+                while tail > slot {
+                    best_scores[tail] = best_scores[tail - 1];
+                    best_ids[tail] = best_ids[tail - 1];
+                    tail -= 1;
+                }
+                best_scores[slot] = candidate;
+                best_ids[slot] = expert as u16;
+            }
+        }
+        for (slot, &best_id) in best_ids.iter().enumerate() {
+            unsafe { *out_ids.as_mut_ptr().add(slot) = best_id };
+        }
     }
 }

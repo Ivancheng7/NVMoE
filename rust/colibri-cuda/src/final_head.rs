@@ -265,6 +265,7 @@ pub(crate) fn validate_flash_final_head_candidate_config(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum FlashFinalHeadArm {
     Cpu,
+    GpuBf16,
     GpuExact,
 }
 
@@ -279,10 +280,13 @@ pub(crate) fn flash_final_head_arm_for(
         return Ok(FlashFinalHeadArm::Cpu);
     }
     match value {
-        None => Ok(FlashFinalHeadArm::Cpu),
+        None => Ok(FlashFinalHeadArm::GpuBf16),
         Some(value) if value == "cpu" => Ok(FlashFinalHeadArm::Cpu),
+        Some(value) if value == "gpu_bf16" => Ok(FlashFinalHeadArm::GpuBf16),
         Some(value) if value == "gpu_exact" => Ok(FlashFinalHeadArm::GpuExact),
-        Some(_) => Err("COLIBRI_V4_FLASH_FINAL_HEAD_ARM must be cpu or gpu_exact".into()),
+        Some(_) => {
+            Err("COLIBRI_V4_FLASH_FINAL_HEAD_ARM must be cpu, gpu_bf16, or gpu_exact".into())
+        }
     }
 }
 
@@ -721,6 +725,145 @@ pub(crate) fn step_flash_final_head_gpu_exact(
     })
 }
 
+/// Resident BF16 Final Head sharing the primary `CudaContext` (~1.01 GiB VRAM,
+/// half the footprint of the 2.12 GiB FP32 expansion) and executing the
+/// bit-exact `matvec_bf16_canonical_v4` kernel matching `canonical_final_head_row_dot`.
+pub(crate) struct FlashBf16ResidentFinalHead<'a> {
+    stream: std::sync::Arc<CudaStream>,
+    module: &'a kernels::LoadedModule,
+    head_bf16: DeviceBuffer<u16>,
+    input_bf16: DeviceBuffer<u16>,
+    logits_device: DeviceBuffer<f32>,
+    logits_host: PinnedHostBuffer<f32>,
+    vocab: usize,
+    hidden: usize,
+    pub(crate) head_source_bytes: usize,
+}
+
+impl<'a> FlashBf16ResidentFinalHead<'a> {
+    /// Loads `head.weight` directly in BF16 into VRAM if free memory satisfies
+    /// the payload + headroom budget; returns `Ok(None)` to allow CPU fallback
+    /// on memory-constrained devices.
+    pub(crate) fn try_new(
+        context: &std::sync::Arc<CudaContext>,
+        module: &'a kernels::LoadedModule,
+        stream: &std::sync::Arc<CudaStream>,
+        weights: &v4_state::FinalHeadWeights,
+    ) -> Result<Option<Self>, Box<dyn Error>> {
+        let vocab = weights.spec.vocab;
+        let hidden = weights.spec.hidden;
+        let head_elements = vocab
+            .checked_mul(hidden)
+            .ok_or("Flash BF16 resident final-head element count overflow")?;
+        let head_source_bytes = head_elements
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or("Flash BF16 resident final-head byte count overflow")?;
+        let logits_bytes = vocab * std::mem::size_of::<f32>();
+        let required_device = head_source_bytes
+            .checked_add(logits_bytes)
+            .and_then(|b| b.checked_add(hidden * std::mem::size_of::<u16>()))
+            .and_then(|b| b.checked_add(FLASH_FINAL_HEAD_CANDIDATE_HEADROOM_BYTES))
+            .ok_or("Flash BF16 resident final-head capacity overflow")?;
+        let free_device = device_available_bytes()?;
+        if free_device < required_device {
+            eprintln!(
+                "FINAL_HEAD_GPU_BF16_FALLBACK required_bytes={required_device} free_bytes={free_device}; falling back to CPU streamed final head"
+            );
+            return Ok(None);
+        }
+        let mut head_host = vec![0_u16; head_elements];
+        // SAFETY: `head_host` has exact byte extent `head_source_bytes` on little-endian host.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(head_host.as_mut_ptr().cast::<u8>(), head_source_bytes)
+        };
+        weights.read_head_weight_bytes(0, vocab, bytes)?;
+        let head_bf16 = DeviceBuffer::from_host(stream, &head_host)?;
+        drop(head_host);
+        let input_bf16 = DeviceBuffer::<u16>::zeroed(stream, hidden)?;
+        let logits_device = DeviceBuffer::<f32>::zeroed(stream, vocab)?;
+        let logits_host = PinnedHostBuffer::<f32>::zeroed(context, vocab)?;
+        Ok(Some(Self {
+            stream: stream.clone(),
+            module,
+            head_bf16,
+            input_bf16,
+            logits_device,
+            logits_host,
+            vocab,
+            hidden,
+            head_source_bytes,
+        }))
+    }
+
+    pub(crate) fn step_timed(
+        &mut self,
+        weights: &v4_state::FinalHeadWeights,
+        hc_hidden_bf16: &[u16],
+    ) -> Result<v4_state::FinalHeadCpuRun, Box<dyn Error>> {
+        let wall_started = std::time::Instant::now();
+        let pre = v4_state::final_hc_gate_cpu(
+            hc_hidden_bf16,
+            1,
+            v4_state::HC,
+            self.hidden,
+            &weights.hc_fn_f32,
+            weights.hc_scale_f32,
+            &weights.hc_base_f32,
+        )?;
+        let mut base = v4_state::final_hc_head_cpu(
+            hc_hidden_bf16,
+            1,
+            v4_state::HC,
+            self.hidden,
+            &pre,
+            &weights
+                .norm_bf16
+                .iter()
+                .map(|&bits| v4_router::bf16_to_f32(bits))
+                .collect::<Vec<_>>(),
+            &vec![0.0; self.hidden],
+            1,
+        )?;
+        self.input_bf16
+            .copy_from_host(&self.stream, &base.normalized_bf16)?;
+        let grid_x = u32::try_from(self.vocab.div_ceil(128))?;
+        // SAFETY: exact resident BF16 weight/input/output lengths validated at creation.
+        unsafe {
+            self.module.matvec_bf16_canonical_v4(
+                &self.stream,
+                LaunchConfig {
+                    grid_dim: (grid_x, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &self.input_bf16,
+                &self.head_bf16,
+                &mut self.logits_device,
+                u32::try_from(self.hidden)?,
+                u32::try_from(self.vocab)?,
+            )?;
+            self.logits_device
+                .copy_to_pinned_host_async(&self.stream, &mut self.logits_host)?;
+        }
+        self.stream.synchronize()?;
+        let logits = self.logits_host.as_slice().to_vec();
+        let mut best = 0_usize;
+        for token in 1..self.vocab {
+            if logits[token] > logits[best] {
+                best = token;
+            }
+        }
+        base.logits_f32 = logits;
+        base.argmax = vec![best];
+        Ok(v4_state::FinalHeadCpuRun {
+            output: base,
+            read_ns: 0,
+            streamed_source_bytes: 0,
+            wall_ns: u64::try_from(wall_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        })
+    }
+}
+
 // DSpark validates up to six base targets in one round.  The exact output
 // head is immutable, so keep its BF16-to-FP32 promotion and cuBLAS workspace
 // for that round's lifetime instead of rebuilding a multi-GiB context per
@@ -743,6 +886,16 @@ pub(crate) struct FlashDsparkFinalHeadGpuWorkspace {
 
 impl FlashDsparkFinalHeadGpuWorkspace {
     pub(crate) fn new(weights: &v4_state::FinalHeadWeights) -> Result<Self, Box<dyn Error>> {
+        let context = CudaContext::new(0)?;
+        let stream = context.default_stream();
+        Self::new_on_context(&context, &stream, weights)
+    }
+
+    pub(crate) fn new_on_context(
+        context: &std::sync::Arc<CudaContext>,
+        stream: &std::sync::Arc<CudaStream>,
+        weights: &v4_state::FinalHeadWeights,
+    ) -> Result<Self, Box<dyn Error>> {
         let head_elements = v4_spec::FLASH_0731
             .vocab
             .checked_mul(v4_spec::FLASH_0731.hidden)
@@ -753,9 +906,7 @@ impl FlashDsparkFinalHeadGpuWorkspace {
         let head_f32_bytes = head_elements
             .checked_mul(std::mem::size_of::<f32>())
             .ok_or("Flash DSpark final-head FP32 byte count overflow")?;
-        let context = CudaContext::new(0)?;
-        let stream = context.default_stream();
-        let module = kernels::load(&context)?;
+        let module = kernels::load(context)?;
         let gate_bytes = weights
             .hc_fn_f32
             .len()
@@ -775,20 +926,20 @@ impl FlashDsparkFinalHeadGpuWorkspace {
             std::slice::from_raw_parts_mut(head_bf16.as_mut_ptr().cast::<u8>(), head_source_bytes)
         };
         weights.read_head_weight_bytes(0, v4_spec::FLASH_0731.vocab, bytes)?;
-        let head_bf16_device = DeviceBuffer::from_host(&stream, &head_bf16)?;
+        let head_bf16_device = DeviceBuffer::from_host(stream, &head_bf16)?;
         drop(head_bf16);
-        let mut head = DeviceBuffer::<f32>::zeroed(&stream, head_elements)?;
-        let hc_fn = DeviceBuffer::from_host(&stream, &weights.hc_fn_f32)?;
-        let hc_scale = DeviceBuffer::from_host(&stream, &[weights.hc_scale_f32])?;
-        let hc_base = DeviceBuffer::from_host(&stream, &weights.hc_base_f32)?;
-        let norm = DeviceBuffer::from_host(&stream, &weights.norm_bf16)?;
+        let mut head = DeviceBuffer::<f32>::zeroed(stream, head_elements)?;
+        let hc_fn = DeviceBuffer::from_host(stream, &weights.hc_fn_f32)?;
+        let hc_scale = DeviceBuffer::from_host(stream, &[weights.hc_scale_f32])?;
+        let hc_base = DeviceBuffer::from_host(stream, &weights.hc_base_f32)?;
+        let norm = DeviceBuffer::from_host(stream, &weights.norm_bf16)?;
         let cublas = cublas_exact::CublasExact::load()?;
-        let cublas_workspace = DeviceBuffer::<u8>::zeroed(&stream, cublas_exact::WORKSPACE_BYTES)?;
-        launch_v4_bf16_to_f32(&module, &stream, &head_bf16_device, &mut head)?;
+        let cublas_workspace = DeviceBuffer::<u8>::zeroed(stream, cublas_exact::WORKSPACE_BYTES)?;
+        launch_v4_bf16_to_f32(&module, stream, &head_bf16_device, &mut head)?;
         stream.synchronize()?;
         drop(head_bf16_device);
         Ok(Self {
-            stream,
+            stream: stream.clone(),
             module,
             hc_fn,
             hc_scale,
@@ -800,7 +951,7 @@ impl FlashDsparkFinalHeadGpuWorkspace {
             head_source_bytes,
             head_f32_bytes,
             device_free_after_load: device_available_bytes()?,
-            _context: context,
+            _context: context.clone(),
         })
     }
 

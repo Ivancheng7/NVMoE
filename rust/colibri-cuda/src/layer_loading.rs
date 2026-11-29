@@ -46,7 +46,9 @@ pub(crate) fn upload_layer_runtime_for(
     host: &DecodedLayerHost,
     stream: &CudaStream,
 ) -> Result<LoadedLayerRuntime, Box<dyn Error>> {
-    let expert_shard = safetensors::ShardFile::open(model_dir.join(spec.shard_name(layer + 2)?))?;
+    let expert_shard = std::sync::Arc::new(safetensors::ShardFile::open(
+        model_dir.join(spec.shard_name(layer + 2)?),
+    )?);
     let weights =
         LayerDeviceWeights::new_layer(stream, &host.state, &host.projections, &host.tail)?;
     Ok(LoadedLayerRuntime {

@@ -1008,7 +1008,7 @@ pub struct FinalHeadOutput {
 }
 
 pub struct FinalHeadWeights {
-    spec: &'static V4Spec,
+    pub spec: &'static V4Spec,
     shard: ShardFile,
     pub hc_fn_f32: Vec<f32>,
     pub hc_base_f32: Vec<f32>,
@@ -1761,6 +1761,31 @@ impl V4LayerPersistentState {
                 _ => false,
             }
     }
+
+    /// Exact heap allocation footprint (in bytes) of this layer's persistent
+    /// host buffers (`kv_bf16`, `compressed_kv_bf16`, `indexer_kv_bf16`, and
+    /// rolling compressor / indexer state vectors).
+    pub fn heap_bytes(&self) -> usize {
+        self.kv_bf16
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u16>())
+            .saturating_add(
+                self.compressed_kv_bf16
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(
+                self.indexer_kv_bf16
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u16>()),
+            )
+            .saturating_add(self.compressor.heap_bytes())
+            .saturating_add(
+                self.indexer
+                    .as_ref()
+                    .map_or(0, V4CompressorState::heap_bytes),
+            )
+    }
 }
 
 fn append_compressed_row(
@@ -1831,6 +1856,44 @@ impl V4SerialPersistentState {
         self.max_context
     }
 
+    /// Expands an existing prefix-cached state so a follow-up turn with a longer
+    /// `forward_tokens` window can continue appending without hitting the old
+    /// `max_context` / `raw_kv_rows` / compressed-capacity limits.
+    pub fn expand_for_context(&mut self, required_context: usize) -> Result<(), Box<dyn Error>> {
+        if required_context <= self.max_context {
+            return Ok(());
+        }
+        let new_plan = LayerStationaryRequestPlan::new(required_context, 1)?;
+        for layer_slot in &mut self.layers {
+            let Some(layer_state) = layer_slot.as_mut() else {
+                continue;
+            };
+            let ratio = compression_ratio_for_spec_layer(self.spec, layer_state.layer)?;
+            let new_raw_rows = new_plan.raw_kv_rows;
+            if new_raw_rows != layer_state.raw_kv_rows {
+                let mut new_kv = vec![0_u16; new_raw_rows * Q_HEAD_DIM];
+                let rows = layer_state.committed_kv_rows;
+                let kept = rows.min(layer_state.raw_kv_rows);
+                for absolute in rows.saturating_sub(kept)..rows {
+                    let src = (absolute % layer_state.raw_kv_rows) * Q_HEAD_DIM;
+                    let dst = (absolute % new_raw_rows) * Q_HEAD_DIM;
+                    new_kv[dst..dst + Q_HEAD_DIM]
+                        .copy_from_slice(&layer_state.kv_bf16[src..src + Q_HEAD_DIM]);
+                }
+                layer_state.kv_bf16 = new_kv;
+                layer_state.raw_kv_rows = new_raw_rows;
+            }
+            let new_comp_cap = new_plan.compressed_rows(ratio);
+            layer_state.max_context = new_plan.context_rows;
+            layer_state.compressed_capacity_rows = new_comp_cap;
+            layer_state.indexer_capacity_rows =
+                usize::from(ratio == CompressionRatio::Csa4) * new_comp_cap;
+        }
+        self.max_context = new_plan.context_rows;
+        self.plan = new_plan;
+        Ok(())
+    }
+
     pub fn allocated_layers(&self) -> usize {
         self.layers.iter().filter(|state| state.is_some()).count()
     }
@@ -1859,15 +1922,38 @@ impl V4SerialPersistentState {
             })
     }
 
+    /// Total heap bytes allocated across the layer table, token staging scratch,
+    /// and every instantiated layer's KV / compressed / compressor vectors.
+    pub fn heap_bytes(&self) -> usize {
+        let scratch_bytes = self
+            .token_scratch
+            .kv_row
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u16>());
+        let table_bytes = self
+            .layers
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Option<V4LayerPersistentState>>());
+        self.layers
+            .iter()
+            .flatten()
+            .map(V4LayerPersistentState::heap_bytes)
+            .fold(
+                scratch_bytes.saturating_add(table_bytes),
+                usize::saturating_add,
+            )
+    }
+
     pub fn transaction(
         &mut self,
         layer: usize,
         apply: impl FnOnce(&mut V4LayerPersistentState) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
+        let layer_count = self.layers.len();
         let slot = self
             .layers
             .get(layer)
-            .ok_or_else(|| format!("V4 layer {layer} is outside 0..{V4_LAYER_COUNT}"))?;
+            .ok_or_else(|| format!("V4 layer {layer} is outside 0..{layer_count}"))?;
         // Clone/swap keeps the CPU oracle transaction atomic on failure.
         let mut scratch = match slot {
             Some(state) => state.clone(),
@@ -1876,6 +1962,29 @@ impl V4SerialPersistentState {
         apply(&mut scratch)?;
         self.layers[layer] = Some(scratch);
         Ok(())
+    }
+
+    /// In-place mutable access to `layer`'s persistent state (initializing it
+    /// lazily on first touch), avoiding per-token full-layer `Vec` clones on
+    /// long-context production paths. Callers must discard this request state
+    /// if `apply` returns `Err`.
+    pub fn with_layer_mut<R>(
+        &mut self,
+        layer: usize,
+        apply: impl FnOnce(&mut V4LayerPersistentState) -> Result<R, Box<dyn Error>>,
+    ) -> Result<R, Box<dyn Error>> {
+        let layer_count = self.layers.len();
+        let slot = self
+            .layers
+            .get_mut(layer)
+            .ok_or_else(|| format!("V4 layer {layer} is outside 0..{layer_count}"))?;
+        if slot.is_none() {
+            *slot = Some(V4LayerPersistentState::new_for(
+                self.spec, layer, self.plan,
+            )?);
+        }
+        let state = slot.as_mut().expect("initialized above");
+        apply(state)
     }
 }
 
@@ -2129,6 +2238,49 @@ pub struct FixtureStages {
     pub post: Vec<f32>,
     pub comb: Vec<f32>,
     pub sinkhorn_trace: Vec<f32>,
+}
+
+/// Reusable handle for `embed.weight` (shard 1), avoiding repeated model-dir
+/// preflights, shard opens, header parses, and unused L0 tensor reads per token.
+pub struct EmbedShardReader {
+    spec: &'static V4Spec,
+    embed: ShardFile,
+}
+
+impl EmbedShardReader {
+    pub fn open(spec: &'static V4Spec, model_dir: &Path) -> Result<Self, Box<dyn Error>> {
+        validate_model_dir_for(spec, model_dir)?;
+        let embed_name = spec.shard_name(1)?;
+        let embed = ShardFile::open(model_dir.join(embed_name))?;
+        checked(
+            &embed,
+            "embed.weight",
+            TensorDtype::Bf16,
+            &[spec.vocab, spec.hidden],
+        )?;
+        Ok(Self { spec, embed })
+    }
+
+    pub fn read_initial_hidden(&self, token_id: i64) -> Result<(Vec<u16>, usize), Box<dyn Error>> {
+        validate_ids_for(self.spec, &[token_id])?;
+        let offset = usize::try_from(token_id)?
+            .checked_mul(self.spec.hidden * 2)
+            .ok_or("embedding offset overflow")?;
+        let mut embedding = vec![0_u16; self.spec.hidden];
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(
+                embedding.as_mut_ptr().cast::<u8>(),
+                self.spec.hidden * 2,
+            )
+        };
+        self.embed
+            .read_at("embed.weight", u64::try_from(offset)?, bytes)?;
+        let mut hidden = Vec::with_capacity(HC * self.spec.hidden);
+        for _ in 0..HC {
+            hidden.extend_from_slice(&embedding);
+        }
+        Ok((hidden, self.spec.hidden * 2))
+    }
 }
 
 pub fn load(model_dir: &Path, ids: &[i64]) -> Result<L0State, Box<dyn Error>> {
@@ -3698,6 +3850,14 @@ impl V4CompressorState {
 
     pub fn score(&self) -> &[f32] {
         &self.score
+    }
+
+    /// Exact heap allocation footprint (in bytes) of the rolling compressor state.
+    pub fn heap_bytes(&self) -> usize {
+        self.kv
+            .capacity()
+            .saturating_add(self.score.capacity())
+            .saturating_mul(std::mem::size_of::<f32>())
     }
 
     pub fn bits_equal(&self, other: &Self) -> bool {

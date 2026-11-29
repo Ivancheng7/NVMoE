@@ -1,9 +1,7 @@
 use std::error::Error;
 use std::io::{BufRead, Write};
 
-pub const MAX_PAYLOAD_BYTES: usize = 1 << 20;
-pub const MAX_PROMPT_TOKENS: usize = 512;
-pub const MAX_NEW_TOKENS: usize = 64;
+pub const MAX_PAYLOAD_BYTES: usize = 16 << 20;
 
 #[derive(Debug, PartialEq)]
 pub struct Submit {
@@ -22,7 +20,11 @@ pub enum Command {
     Cancel(String),
 }
 
-pub fn validate_submit(submit: &Submit, prompt_tokens: usize) -> Result<(), String> {
+pub fn validate_submit_with_max_context(
+    submit: &Submit,
+    prompt_tokens: usize,
+    max_context: usize,
+) -> Result<(), String> {
     if submit.cache_slot != 0 {
         return Err("KV_SLOTS_1_REQUIRED".to_owned());
     }
@@ -35,15 +37,24 @@ pub fn validate_submit(submit: &Submit, prompt_tokens: usize) -> Result<(), Stri
     if submit.grammar_bytes != 0 {
         return Err("DSPARK_AND_GRAMMAR_DEFERRED".to_owned());
     }
-    if !(1..=MAX_NEW_TOKENS).contains(&submit.max_tokens) {
-        return Err(format!("MAX_TOKENS_EXCEEDS_{}", MAX_NEW_TOKENS));
+    if submit.max_tokens == 0 {
+        return Err("MAX_TOKENS_MUST_BE_POSITIVE".to_owned());
     }
-    if !(1..=MAX_PROMPT_TOKENS).contains(&prompt_tokens) {
-        return Err(format!(
-            "CONTEXT_EXCEEDED {prompt_tokens} {MAX_PROMPT_TOKENS}"
-        ));
+    if prompt_tokens == 0 {
+        return Err(format!("CONTEXT_EXCEEDED 0 {max_context}"));
+    }
+    let total_context = prompt_tokens
+        .checked_add(submit.max_tokens.saturating_sub(1))
+        .ok_or_else(|| format!("CONTEXT_EXCEEDED {prompt_tokens} {max_context}"))?;
+    if total_context > max_context {
+        return Err(format!("CONTEXT_EXCEEDED {total_context} {max_context}"));
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+pub fn validate_submit(submit: &Submit, prompt_tokens: usize) -> Result<(), String> {
+    validate_submit_with_max_context(submit, prompt_tokens, crate::env_flags::v4_max_context())
 }
 
 pub fn read_command(reader: &mut impl BufRead) -> Result<Option<Command>, Box<dyn Error>> {
@@ -68,7 +79,7 @@ pub fn read_command(reader: &mut impl BufRead) -> Result<Option<Command>, Box<dy
                 .checked_add(grammar_bytes)
                 .ok_or("Flash serve frame size overflow")?;
             if frame_bytes > MAX_PAYLOAD_BYTES {
-                return Err("Flash serve frame exceeds 1 MiB".into());
+                return Err("Flash serve frame exceeds 16 MiB".into());
             }
             let mut frame = vec![0_u8; frame_bytes];
             reader.read_exact(&mut frame)?;
@@ -196,16 +207,34 @@ mod tests {
             top_p: 1.0,
             grammar_bytes: 0,
         };
-        let temperature_error = validate_submit(&submit, 8).unwrap_err();
+        let temperature_error = validate_submit_with_max_context(&submit, 8, 8_192).unwrap_err();
         assert_eq!(temperature_error, "TEMPERATURE_MUST_BE_0");
         let mut output = Vec::new();
         write_error(&mut output, &submit.request_id, &temperature_error).unwrap();
         assert_eq!(output, b"ERROR 1 TEMPERATURE_MUST_BE_0\n");
+
         submit.temperature = 0.0;
-        let context_error = validate_submit(&submit, MAX_PROMPT_TOKENS + 1).unwrap_err();
-        assert_eq!(context_error, "CONTEXT_EXCEEDED 513 512");
+        // Accepts long prompts and >64 max_tokens within configured context budget.
+        submit.max_tokens = 256;
+        assert!(validate_submit_with_max_context(&submit, 4_096, 8_192).is_ok());
+        // Exact boundary: prompt + max_tokens - 1 == max_context passes; +1 fails.
+        assert!(validate_submit_with_max_context(&submit, 7_937, 8_192).is_ok());
+        let context_error = validate_submit_with_max_context(&submit, 7_938, 8_192).unwrap_err();
+        assert_eq!(context_error, "CONTEXT_EXCEEDED 8193 8192");
         output.clear();
         write_error(&mut output, &submit.request_id, &context_error).unwrap();
-        assert_eq!(output, b"ERROR 1 CONTEXT_EXCEEDED 513 512\n");
+        assert_eq!(output, b"ERROR 1 CONTEXT_EXCEEDED 8193 8192\n");
+
+        // Rejects zero prompt or zero max_tokens.
+        assert_eq!(
+            validate_submit_with_max_context(&submit, 0, 8_192).unwrap_err(),
+            "CONTEXT_EXCEEDED 0 8192"
+        );
+        submit.max_tokens = 0;
+        assert_eq!(
+            validate_submit_with_max_context(&submit, 8, 8_192).unwrap_err(),
+            "MAX_TOKENS_MUST_BE_POSITIVE"
+        );
+        assert_eq!(MAX_PAYLOAD_BYTES, 16 << 20);
     }
 }

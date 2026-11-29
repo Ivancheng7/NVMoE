@@ -1,13 +1,14 @@
 {
   "derived_chain_A_to_D": 5.586027337817313,
   "derived_chain_A_to_E": 6.4965934897804685,
+  "derived_chain_A_to_stage3_1tok_pos1_7": 15.931930693069305,
   "fanout_cost": {
     "peak_after_bytes": 8242397184,
     "peak_before_bytes": 8175288320,
     "peak_delta_bytes": 67108864,
     "steady_saved_per_token": 0.41400000000000015
   },
-  "machine": "WSL2, RTX 5060 Ti 16 GB, sm_120, CUDA 12.8",
+  "machine": "WSL2, RTX 5060 Ti 16 GB (15.93 GiB VRAM, 15 GiB Host RAM), sm_120, CUDA 12.8",
   "matched_fanout_ab": {
     "batch_order": [
       "ab-fanout-fanoutflip/8step-fanout-on.jsonl",
@@ -166,7 +167,7 @@
     {
       "arm": "E",
       "commit": "9799a0c",
-      "label": "routed fanout on (default)",
+      "label": "routed fanout on",
       "matched_ab": true,
       "peak_device_bytes": 8242397184,
       "request_e2e_s": [
@@ -183,7 +184,102 @@
       ]
     }
   ],
-  "schema": "localmoe-sm120-readme-figures-v1",
+  "schema": "localmoe-sm120-readme-figures-v2",
+  "stage3_1tok_cold": {
+    "off_pos1_7_s": 0.981,
+    "off_tail_s": 0.812,
+    "on_pos1_7_s": 0.808,
+    "on_tail_max_s": 0.668,
+    "on_tail_min_s": 0.622,
+    "on_tail_tok_s_range": "1.50-1.61",
+    "routed_disk_delta_pct": -51.0
+  },
+  "stage3_binary_sha256": "963e7a32...c1ec6",
+  "stage3_cli": [
+    {
+      "id": "cli-32-zh",
+      "label": "32-tok + 8-step (ZH CLI)",
+      "note": "94.9% L1 hit, routed 130.9 ms",
+      "off_s": 0.671,
+      "on_s": 0.329,
+      "on_tok_s": 3.04,
+      "speedup": 2.04,
+      "vram_l1_hit_pct": 94.9
+    },
+    {
+      "id": "cli-zh167",
+      "label": "zh167 + 16-step (>128 CLI)",
+      "note": "94.6% L1 hit, routed 138.1 ms",
+      "off_s": null,
+      "on_s": 0.338,
+      "on_tok_s": 2.96,
+      "speedup": null,
+      "vram_l1_hit_pct": 94.6
+    },
+    {
+      "id": "cli-260",
+      "label": "260-tok + 8-step (2x128+4)",
+      "note": "98.5% L1 hit, 263/263x43L exact",
+      "off_s": 0.653,
+      "on_s": 0.29,
+      "on_tok_s": 3.45,
+      "speedup": 2.25,
+      "vram_l1_hit_pct": 98.5
+    },
+    {
+      "id": "cli-512",
+      "label": "512-tok + 8-step (4x128)",
+      "note": "98.8% L1 hit, attn 114.9 ms",
+      "off_s": 0.653,
+      "on_s": 0.289,
+      "on_tok_s": 3.46,
+      "speedup": 2.26,
+      "vram_l1_hit_pct": 98.8
+    }
+  ],
+  "stage3_serve": {
+    "exact_prefix_hit_tokens": "82/82",
+    "exact_prefix_hit_ttft_ms": 11.99,
+    "itl_off_ms": [
+      664,
+      681
+    ],
+    "itl_on_ms": [
+      360,
+      380
+    ],
+    "itl_on_tok_s": [
+      2.63,
+      2.78
+    ],
+    "itl_speedup_vs_off": [
+      1.79,
+      1.85
+    ],
+    "itl_stage12_baseline_ms": [
+      905,
+      974
+    ],
+    "routed_read_delta_pct": -78.8,
+    "routed_read_off_gb": 388.14,
+    "routed_read_on_gb": 82.36,
+    "total_wall_off_s": 180.76,
+    "total_wall_on_s": 84.68,
+    "total_wall_speedup": 2.13,
+    "turn2_prefix_skipped": "105/179",
+    "turn2_ttft_delta_pct": -61.2,
+    "turn2_ttft_off_s": 43.59,
+    "turn2_ttft_on_s": 16.92,
+    "turn3_prefix_skipped": "202/287",
+    "turn3_ttft_delta_pct": -72.2,
+    "turn3_ttft_off_s": 67.7,
+    "turn3_ttft_on_s": 18.84,
+    "vram_l1_hit_pct": [
+      77.3,
+      77.5
+    ],
+    "workload": "3-turn Chinese HTTP SSE chat (run_flash_serve.sh -> c/openai_server.py), crossing >128 & >256 ctx"
+  },
   "steady_s_per_token": {
     "A": 12.873,
     "C": 3.1835,
@@ -191,5 +287,25 @@
     "E": 1.9815,
     "E-off": 2.3955
   },
-  "workload": "8-token greedy request, token ID 0, drop_caches before each run; steady = generated tokens 1-7"
+  "vram_budget": {
+    "bf16_final_head_gib": 1.01,
+    "fixed_weights_gib": 6.4,
+    "gpu_total_gib": 15.93,
+    "kv_32k_mib": 220,
+    "kv_8k_mib": 59,
+    "peak_measured_gib": [
+      14.8,
+      15.1
+    ],
+    "prefetch_host_pinned_mib": 76.5,
+    "vram_l1_cache_gib": [
+      5.5,
+      5.9
+    ],
+    "vram_l1_cache_slots": [
+      440,
+      476
+    ]
+  },
+  "workload": "Historical rows A-E: 8-token greedy, token ID 0; Stage 3: same-binary (SHA-256 963e7a32...c1ec6) CLI & Live HTTP SSE"
 }

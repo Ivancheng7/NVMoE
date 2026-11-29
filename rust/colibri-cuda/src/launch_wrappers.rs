@@ -1,5 +1,18 @@
 use super::*;
 
+/// Launch geometry for the parallel block-per-row `indexer_topk_v4_f32` kernel
+/// (256 threads per row block).
+pub(crate) fn indexer_topk_launch_config(rows: usize) -> Result<LaunchConfig, Box<dyn Error>> {
+    if rows == 0 {
+        return Err("indexer top-k requires at least one row".into());
+    }
+    Ok(LaunchConfig {
+        grid_dim: (u32::try_from(rows)?, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
 pub(crate) fn launch_v4_activation_quantize(
     module: &kernels::LoadedModule,
     stream: &CudaStream,
@@ -34,11 +47,15 @@ pub(crate) fn launch_v4_activation_quantize_raw(
     {
         return Err("Flash FP4 raw activation buffers require complete 128-value groups".into());
     }
-    // SAFETY: one thread owns one complete 128-value raw-FP8 group.
+    // SAFETY: one complete warp owns one complete 128-value raw-FP8 group.
     unsafe {
+        let threads = scales
+            .len()
+            .checked_mul(32)
+            .ok_or("Flash FP4 raw activation launch overflow")?;
         module.quantize_v4_activation_raw(
             stream,
-            LaunchConfig::for_num_elems(u32::try_from(scales.len())?),
+            LaunchConfig::for_num_elems(u32::try_from(threads)?),
             input,
             output,
             scales,
@@ -62,12 +79,16 @@ pub(crate) fn flash_parity_capture_activation_fp8(
     let mut fp8 = DeviceBuffer::<u8>::zeroed(stream, input.len())?;
     let mut scales = DeviceBuffer::<u8>::zeroed(stream, input.len() / BLOCK)?;
     let mut no_dequantized = DeviceBuffer::<u16>::zeroed(stream, 0)?;
-    // SAFETY: one launch thread owns each complete 128-value group; this only
+    // SAFETY: one complete warp owns each complete 128-value group; this only
     // snapshots the live source buffer and never feeds a model kernel.
     unsafe {
+        let threads = scales
+            .len()
+            .checked_mul(32)
+            .ok_or("Flash parity FP8 launch overflow")?;
         module.quantize_v4_fp8_bf16(
             stream,
-            LaunchConfig::for_num_elems(u32::try_from(scales.len())?),
+            LaunchConfig::for_num_elems(u32::try_from(threads)?),
             input,
             &mut fp8,
             &mut scales,
@@ -136,10 +157,39 @@ pub(crate) fn launch_v4_fp4_matvec_block32(
     out_features: usize,
     in_features: usize,
 ) -> Result<(), Box<dyn Error>> {
+    if rows == 0 || rows > v4_expert::V4_MAX_EXPERT_ROWS {
+        return Err("Flash FP4 block32 buffers disagree with the expert layout".into());
+    }
+    launch_v4_fp4_matvec_block32_batched(
+        module,
+        stream,
+        input,
+        input_scales,
+        packed,
+        scales,
+        output,
+        rows,
+        out_features,
+        in_features,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_v4_fp4_matvec_block32_batched(
+    module: &kernels::LoadedModule,
+    stream: &CudaStream,
+    input: &DeviceBuffer<u8>,
+    input_scales: &DeviceBuffer<u8>,
+    packed: &DeviceBuffer<u8>,
+    scales: &DeviceBuffer<u8>,
+    output: &mut DeviceBuffer<u16>,
+    rows: usize,
+    out_features: usize,
+    in_features: usize,
+) -> Result<(), Box<dyn Error>> {
     const WEIGHT_BLOCK: usize = 32;
     const ACTIVATION_BLOCK: usize = v4_state::FP8_BLOCK;
     if rows == 0
-        || rows > v4_expert::V4_MAX_EXPERT_ROWS
         || in_features % ACTIVATION_BLOCK != 0
         || input.len() != rows * in_features
         || input_scales.len() != rows * in_features / ACTIVATION_BLOCK
@@ -149,14 +199,15 @@ pub(crate) fn launch_v4_fp4_matvec_block32(
     {
         return Err("Flash FP4 block32 buffers disagree with the expert layout".into());
     }
+    let row_tiles = rows.div_ceil(4);
     let threads = u32::try_from(
-        output
-            .len()
-            .checked_mul(32)
+        row_tiles
+            .checked_mul(out_features)
+            .and_then(|warps| warps.checked_mul(32))
             .ok_or("Flash FP4 block32 launch overflow")?,
     )?;
-    // SAFETY: one complete warp owns each output; each 32-K block is reduced
-    // before lane 0 applies the corresponding activation and weight scales.
+    // SAFETY: one complete warp owns each (4-row tile, output); each 32-K block is
+    // reduced with the exact butterfly tree before lane 0 applies activation and weight scales.
     unsafe {
         module.matvec_v4_fp4_block32(
             stream,

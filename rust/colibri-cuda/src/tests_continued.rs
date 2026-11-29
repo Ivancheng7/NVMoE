@@ -87,7 +87,7 @@ fn csa_indexer_scores_match_cpu_oracle_and_select_causal_topk() {
         module
             .indexer_topk_v4_f32(
                 &stream,
-                LaunchConfig::for_num_elems(u32::try_from(rows * 2).unwrap()),
+                indexer_topk_launch_config(rows).unwrap(),
                 &scores,
                 &valid,
                 &mut gpu_topk,

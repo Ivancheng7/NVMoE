@@ -441,6 +441,43 @@ impl ShardFile {
         read_direct_aligned(&self.path, absolute, out)
     }
 
+    /// Reads an already-validated contiguous backing-file span in a single syscall
+    /// (used to coalesce adjacent expert tensors into 2 `pread`s instead of 6).
+    pub fn read_file_range_mode(
+        &self,
+        range: FileRange,
+        out: &mut [u8],
+        mode: RangeReadMode,
+    ) -> Result<RangeReadTelemetry, SafetensorsError> {
+        let len = u64::try_from(out.len()).map_err(|_| {
+            SafetensorsError::InvalidOffsets("coalesced range buffer overflow".into())
+        })?;
+        if len != range.len {
+            return Err(SafetensorsError::InvalidOffsets(format!(
+                "coalesced range length mismatch: buffer={len}, range={}",
+                range.len
+            )));
+        }
+        match mode {
+            RangeReadMode::Buffered => {
+                read_exact_at(&self.file, &self.path, range.offset, out)?;
+                Ok(RangeReadTelemetry {
+                    logical_bytes: out.len(),
+                    physical_bytes: out.len(),
+                })
+            }
+            RangeReadMode::Fadvise => {
+                read_exact_at(&self.file, &self.path, range.offset, out)?;
+                advise_dontneed(&self.file, "coalesced_range", range.offset, len)?;
+                Ok(RangeReadTelemetry {
+                    logical_bytes: out.len(),
+                    physical_bytes: out.len(),
+                })
+            }
+            RangeReadMode::Direct => read_direct_aligned(&self.path, range.offset, out),
+        }
+    }
+
     pub fn tensor(&self, name: &str) -> Result<&TensorInfo, SafetensorsError> {
         self.tensors
             .get(name)

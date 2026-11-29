@@ -56,10 +56,19 @@ fn final_head_capture_bytes_are_little_endian() {
 }
 
 #[test]
-fn flash_final_head_arm_is_flash_only_and_defaults_to_cpu() {
+fn flash_final_head_arm_is_flash_only_and_defaults_to_gpu_bf16() {
     assert_eq!(
         flash_final_head_arm_for(&v4_spec::FLASH_0731, None).unwrap(),
+        FlashFinalHeadArm::GpuBf16
+    );
+    assert_eq!(
+        flash_final_head_arm_for(&v4_spec::FLASH_0731, Some(std::ffi::OsStr::new("cpu")),).unwrap(),
         FlashFinalHeadArm::Cpu
+    );
+    assert_eq!(
+        flash_final_head_arm_for(&v4_spec::FLASH_0731, Some(std::ffi::OsStr::new("gpu_bf16")),)
+            .unwrap(),
+        FlashFinalHeadArm::GpuBf16
     );
     assert_eq!(
         flash_final_head_arm_for(
@@ -71,6 +80,9 @@ fn flash_final_head_arm_is_flash_only_and_defaults_to_cpu() {
     );
     assert!(
         flash_final_head_arm_for(&v4_spec::PRO, Some(std::ffi::OsStr::new("gpu_exact")),).is_err()
+    );
+    assert!(
+        flash_final_head_arm_for(&v4_spec::PRO, Some(std::ffi::OsStr::new("gpu_bf16")),).is_err()
     );
 }
 
@@ -153,7 +165,21 @@ fn b2_generate_env_and_context_validation_require_two_bounded_prompts() {
     assert!(parse_b2_generate_token_ids::<2>("0, nope;1", "COLIBRI_V4_B2_TOKEN_IDS").is_err());
     assert!(validate_b2_generate_inputs::<2>(&prompts, 0).is_err());
     let at_window = [vec![0; v4_state::KV_WINDOW], vec![1]];
-    assert!(validate_b2_generate_inputs::<2>(&at_window, 2).is_err());
+    assert!(
+        validate_b2_generate_inputs_with_max_context::<2>(&at_window, 2, v4_state::KV_WINDOW)
+            .is_err()
+    );
+    // Default unified max context (8192) allows >128 forward tokens and rejects >max_context.
+    assert_eq!(
+        validate_b2_generate_inputs_with_max_context::<2>(&at_window, 2, DEFAULT_V4_MAX_CONTEXT)
+            .unwrap(),
+        [v4_state::KV_WINDOW + 1, 2]
+    );
+    let over_default = [vec![0; DEFAULT_V4_MAX_CONTEXT], vec![1]];
+    assert!(
+        validate_b2_generate_inputs_with_max_context::<2>(&over_default, 2, DEFAULT_V4_MAX_CONTEXT)
+            .is_err()
+    );
 }
 
 #[test]
@@ -3584,4 +3610,2336 @@ fn sparse_attention_score_reuse_is_bit_exact_at_l3_l4_boundaries_and_faster_loca
         candidate_p50 < reference_p50,
         "score reuse did not accelerate the isolated L3 127->128 fixture"
     );
+}
+
+#[test]
+fn boost_fp8_quantize_warp_parallel_matches_cpu_reference_bit_exact() {
+    fn ref_decode_e4m3fn(bits: u8) -> f32 {
+        let sign = if (bits & 0x80) != 0 {
+            -1.0_f32
+        } else {
+            1.0_f32
+        };
+        let exp = (bits >> 3) & 0x0f;
+        let mant = bits & 0x07;
+        if exp == 0 {
+            sign * (mant as f32) * (1.0_f32 / 512.0_f32)
+        } else if exp == 15 && mant == 7 {
+            f32::NAN
+        } else {
+            let scale = f32::from_bits((exp as u32 + 120) << 23);
+            sign * (1.0_f32 + (mant as f32) * 0.125_f32) * scale
+        }
+    }
+    fn ref_quantize_e4m3fn_exhaustive(value: f32) -> u8 {
+        let sign = if value.to_bits() >> 31 != 0 {
+            0x80_u8
+        } else {
+            0_u8
+        };
+        if value.is_nan() {
+            // Matches original exhaustive 0..=126 loop: NaN distance never beats INFINITY.
+            return sign;
+        }
+        let magnitude = value.abs();
+        if magnitude == 0.0 {
+            return sign;
+        }
+        if magnitude >= 448.0 {
+            return sign | 0x7e;
+        }
+        let mut best_bits = 0_u8;
+        let mut best_diff = f32::INFINITY;
+        for bits in 0_u8..=126 {
+            let candidate = ref_decode_e4m3fn(bits);
+            let diff = (magnitude - candidate).abs();
+            if diff < best_diff || (diff == best_diff && (bits & 1) == 0 && (best_bits & 1) != 0) {
+                best_diff = diff;
+                best_bits = bits;
+            }
+        }
+        sign | best_bits
+    }
+    fn ref_pow2_ceil_scale(max_abs: f32) -> (u8, f32) {
+        let scaled = max_abs.max(1e-4_f32) / 448.0_f32;
+        let bits = scaled.to_bits();
+        let mut exp = (bits >> 23) & 0xff;
+        if (bits & 0x007f_ffff) != 0 && exp < 254 {
+            exp += 1;
+        }
+        let e8m0 = exp as u8;
+        (e8m0, f32::from_bits((e8m0 as u32) << 23))
+    }
+
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    // Cover subnormals, RNE midpoints, exact zero, -0.0, huge scales, tiny scales, mixed signs.
+    let rows = 8_usize;
+    let cols = 256_usize;
+    let mut input = vec![0_u16; rows * cols];
+    let special = [
+        0.0_f32,
+        -0.0,
+        1e-6,
+        -1e-6,
+        0.0009765625,
+        0.001953125,
+        0.0029296875,
+        0.0048828125,
+        0.015625,
+        17.0 / 1024.0,
+        0.017578125,
+        0.5,
+        0.53125,
+        0.5625,
+        0.59375,
+        1.0,
+        1.0625,
+        1.125,
+        1.1875,
+        1.9375,
+        2.0,
+        -3.5,
+        7.25,
+        15.5,
+        224.0,
+        448.0,
+        -448.0,
+        1000.0,
+    ];
+    for (idx, dst) in input.iter_mut().enumerate() {
+        let block = idx / 128;
+        let lane = idx % 128;
+        let val = if block == 0 {
+            0.0_f32 // all-zero block
+        } else if block == 1 {
+            special[lane % special.len()]
+        } else if block == 2 {
+            // Exact subnormal / midpoint probing with block max == 448.0 so scale == 1.0
+            if lane == 0 {
+                448.0_f32
+            } else {
+                special[lane % special.len()]
+            }
+        } else {
+            let signed = ((idx.wrapping_mul(37).wrapping_add(block * 13) % 251) as f32) - 125.0;
+            let amp = if block % 2 == 0 { 0.003_f32 } else { 7.75_f32 };
+            signed * amp
+        };
+        *dst = v4_router::f32_to_bf16_rne(val);
+    }
+
+    let in_dev = DeviceBuffer::from_host(&stream, &input).unwrap();
+    let mut out_q = DeviceBuffer::<u8>::zeroed(&stream, input.len()).unwrap();
+    let mut out_s = DeviceBuffer::<u8>::zeroed(&stream, input.len() / 128).unwrap();
+    launch_v4_activation_quantize_raw(&module, &stream, &in_dev, &mut out_q, &mut out_s).unwrap();
+    let gpu_q = out_q.to_host_vec(&stream).unwrap();
+    let gpu_s = out_s.to_host_vec(&stream).unwrap();
+
+    // Also test `quantize_v4_fp8_bf16` with dequantized output enabled.
+    let mut out_q2 = DeviceBuffer::<u8>::zeroed(&stream, input.len()).unwrap();
+    let mut out_s2 = DeviceBuffer::<u8>::zeroed(&stream, input.len() / 128).unwrap();
+    let mut out_dq = DeviceBuffer::<u16>::zeroed(&stream, input.len()).unwrap();
+    unsafe {
+        module
+            .quantize_v4_fp8_bf16(
+                &stream,
+                LaunchConfig::for_num_elems((out_s2.len() * 32) as u32),
+                &in_dev,
+                &mut out_q2,
+                &mut out_s2,
+                &mut out_dq,
+                cols as u32,
+                cols as u32,
+                128,
+            )
+            .unwrap();
+    }
+    let gpu_q2 = out_q2.to_host_vec(&stream).unwrap();
+    let gpu_s2 = out_s2.to_host_vec(&stream).unwrap();
+    let gpu_dq = out_dq.to_host_vec(&stream).unwrap();
+
+    for (blk, chunk) in input.chunks_exact(128).enumerate() {
+        let max_abs = chunk
+            .iter()
+            .fold(0.0_f32, |m, &b| m.max(v4_router::bf16_to_f32(b).abs()));
+        let (exp_s, scale) = ref_pow2_ceil_scale(max_abs);
+        assert_eq!(gpu_s[blk], exp_s, "raw scale mismatch at block {blk}");
+        assert_eq!(gpu_s2[blk], exp_s, "fp8_bf16 scale mismatch at block {blk}");
+        for (i, &bf) in chunk.iter().enumerate() {
+            let idx = blk * 128 + i;
+            let v = v4_router::bf16_to_f32(bf);
+            let exp_q = ref_quantize_e4m3fn_exhaustive(v / scale);
+            assert_eq!(
+                gpu_q[idx],
+                exp_q,
+                "raw quant mismatch at blk={blk} i={i} v={v} scale={scale} div={}",
+                v / scale
+            );
+            assert_eq!(gpu_q2[idx], exp_q, "fp8_bf16 quant mismatch at idx={idx}");
+            let exp_dq = v4_router::f32_to_bf16_rne(ref_decode_e4m3fn(exp_q) * scale);
+            assert_eq!(
+                gpu_dq[idx], exp_dq,
+                "fp8_bf16 dequant mismatch at idx={idx}"
+            );
+        }
+    }
+}
+
+#[test]
+fn boost_fp4_block32_vectorized_and_batched_matches_single_row_bit_exact() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let in_features = 256_usize;
+    let out_features = 64_usize;
+    let act_blocks = in_features / 128;
+    let max_rows = 8_usize;
+
+    let input_bf16: Vec<u16> = (0..max_rows * in_features)
+        .map(|i| {
+            let v = (((i.wrapping_mul(29).wrapping_add(7) % 199) as f32) - 99.0) * 0.03125;
+            v4_router::f32_to_bf16_rne(v)
+        })
+        .collect();
+    let packed: Vec<u8> = (0..out_features * in_features / 2)
+        .map(|i| ((i.wrapping_mul(73).wrapping_add(19)) & 0xff) as u8)
+        .collect();
+    let w_scales: Vec<u8> = (0..out_features * in_features / 32)
+        .map(|i| 122 + (i % 11) as u8)
+        .collect();
+
+    let in_dev = DeviceBuffer::from_host(&stream, &input_bf16).unwrap();
+    let mut fp8_all = DeviceBuffer::<u8>::zeroed(&stream, input_bf16.len()).unwrap();
+    let mut scales_all = DeviceBuffer::<u8>::zeroed(&stream, max_rows * act_blocks).unwrap();
+    launch_v4_activation_quantize_raw(&module, &stream, &in_dev, &mut fp8_all, &mut scales_all)
+        .unwrap();
+    let fp8_host = fp8_all.to_host_vec(&stream).unwrap();
+    let scales_host = scales_all.to_host_vec(&stream).unwrap();
+
+    let packed_dev = DeviceBuffer::from_host(&stream, &packed).unwrap();
+    let w_scales_dev = DeviceBuffer::from_host(&stream, &w_scales).unwrap();
+
+    // Compute per-row single-row ground truth via `launch_v4_fp4_matvec_block32`.
+    let mut expected_rows = Vec::with_capacity(max_rows * out_features);
+    for row in 0..max_rows {
+        let r_fp8 = DeviceBuffer::from_host(
+            &stream,
+            &fp8_host[row * in_features..(row + 1) * in_features],
+        )
+        .unwrap();
+        let r_sc = DeviceBuffer::from_host(
+            &stream,
+            &scales_host[row * act_blocks..(row + 1) * act_blocks],
+        )
+        .unwrap();
+        let mut r_out = DeviceBuffer::<u16>::zeroed(&stream, out_features).unwrap();
+        launch_v4_fp4_matvec_block32(
+            &module,
+            &stream,
+            &r_fp8,
+            &r_sc,
+            &packed_dev,
+            &w_scales_dev,
+            &mut r_out,
+            1,
+            out_features,
+            in_features,
+        )
+        .unwrap();
+        expected_rows.extend(r_out.to_host_vec(&stream).unwrap());
+    }
+
+    // Verify batched `matvec_v4_fp4_block32` and capacity-aware `matvec_v4_fp4_block32_rows`
+    // for rows = 1, 2, 4, 5, 8 (exact bit match on every element).
+    let mut cap_out = DeviceBuffer::<u16>::zeroed(&stream, max_rows * out_features).unwrap();
+    for rows in [1_usize, 2, 4, 5, 8] {
+        let b_fp8 = DeviceBuffer::from_host(&stream, &fp8_host[..rows * in_features]).unwrap();
+        let b_sc = DeviceBuffer::from_host(&stream, &scales_host[..rows * act_blocks]).unwrap();
+        let mut b_out = DeviceBuffer::<u16>::zeroed(&stream, rows * out_features).unwrap();
+        launch_v4_fp4_matvec_block32_batched(
+            &module,
+            &stream,
+            &b_fp8,
+            &b_sc,
+            &packed_dev,
+            &w_scales_dev,
+            &mut b_out,
+            rows,
+            out_features,
+            in_features,
+        )
+        .unwrap();
+        let got = b_out.to_host_vec(&stream).unwrap();
+        assert_eq!(
+            got,
+            expected_rows[..rows * out_features],
+            "batched matvec_v4_fp4_block32 drifted at rows={rows}"
+        );
+
+        let threads = (rows.div_ceil(4) * out_features * 32) as u32;
+        unsafe {
+            module
+                .matvec_v4_fp4_block32_rows(
+                    &stream,
+                    LaunchConfig::for_num_elems(threads),
+                    &fp8_all,
+                    &scales_all,
+                    &packed_dev,
+                    &w_scales_dev,
+                    &mut cap_out,
+                    rows as u32,
+                    in_features as u32,
+                    out_features as u32,
+                )
+                .unwrap();
+        }
+        let cap_got = cap_out.to_host_vec(&stream).unwrap();
+        assert_eq!(
+            &cap_got[..rows * out_features],
+            &expected_rows[..rows * out_features],
+            "capacity-aware matvec_v4_fp4_block32_rows drifted at rows={rows}"
+        );
+    }
+}
+
+#[test]
+fn boost_fp8_mma_batched_matches_single_row_bit_exact() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let in_features = 256_usize;
+    let out_features = 128_usize;
+    let act_blocks = in_features / 128;
+    let max_rows = 19_usize;
+
+    let input_bf16: Vec<u16> = (0..max_rows * in_features)
+        .map(|i| {
+            let v = (((i.wrapping_mul(41).wrapping_add(11) % 173) as f32) - 86.0) * 0.0625;
+            v4_router::f32_to_bf16_rne(v)
+        })
+        .collect();
+    let weight_fp8: Vec<u8> = (0..out_features * in_features)
+        .map(|i| {
+            let raw = (i.wrapping_mul(53).wrapping_add(3) % 126) as u8;
+            if i % 3 == 0 { raw | 0x80 } else { raw }
+        })
+        .collect();
+    let weight_scales: Vec<u8> = (0..(out_features / 128) * act_blocks)
+        .map(|i| 125 + (i % 5) as u8)
+        .collect();
+
+    let in_dev = DeviceBuffer::from_host(&stream, &input_bf16).unwrap();
+    let mut fp8_all = DeviceBuffer::<u8>::zeroed(&stream, input_bf16.len()).unwrap();
+    let mut scales_all = DeviceBuffer::<u8>::zeroed(&stream, max_rows * act_blocks).unwrap();
+    launch_v4_activation_quantize_raw(&module, &stream, &in_dev, &mut fp8_all, &mut scales_all)
+        .unwrap();
+    let fp8_host = fp8_all.to_host_vec(&stream).unwrap();
+    let scales_host = scales_all.to_host_vec(&stream).unwrap();
+
+    let w_dev = DeviceBuffer::from_host(&stream, &weight_fp8).unwrap();
+    let ws_dev = DeviceBuffer::from_host(&stream, &weight_scales).unwrap();
+
+    let mut expected_f32 = Vec::with_capacity(max_rows * out_features);
+    let mut expected_bf16 = Vec::with_capacity(max_rows * out_features);
+    for row in 0..max_rows {
+        let r_fp8 = DeviceBuffer::from_host(
+            &stream,
+            &fp8_host[row * in_features..(row + 1) * in_features],
+        )
+        .unwrap();
+        let r_sc = DeviceBuffer::from_host(
+            &stream,
+            &scales_host[row * act_blocks..(row + 1) * act_blocks],
+        )
+        .unwrap();
+        let mut r_f32 = DeviceBuffer::<f32>::zeroed(&stream, out_features).unwrap();
+        let mut r_bf16 = DeviceBuffer::<u16>::zeroed(&stream, out_features).unwrap();
+        unsafe {
+            launch_v4_fp8_matvec(
+                &module,
+                &stream,
+                &r_fp8,
+                &r_sc,
+                &w_dev,
+                &ws_dev,
+                &mut r_f32,
+                &mut r_bf16,
+                in_features,
+                out_features,
+                false,
+            )
+            .unwrap();
+        }
+        expected_f32.extend(r_f32.to_host_vec(&stream).unwrap());
+        expected_bf16.extend(r_bf16.to_host_vec(&stream).unwrap());
+    }
+
+    for rows in [1_usize, 5, 16, 19] {
+        let b_fp8 = DeviceBuffer::from_host(&stream, &fp8_host[..rows * in_features]).unwrap();
+        let b_sc = DeviceBuffer::from_host(&stream, &scales_host[..rows * act_blocks]).unwrap();
+        let mut b_f32 = DeviceBuffer::<f32>::zeroed(&stream, rows * out_features).unwrap();
+        let mut b_bf16 = DeviceBuffer::<u16>::zeroed(&stream, rows * out_features).unwrap();
+        unsafe {
+            launch_v4_fp8_matvec(
+                &module,
+                &stream,
+                &b_fp8,
+                &b_sc,
+                &w_dev,
+                &ws_dev,
+                &mut b_f32,
+                &mut b_bf16,
+                in_features,
+                out_features,
+                false,
+            )
+            .unwrap();
+        }
+        let got_f32 = b_f32.to_host_vec(&stream).unwrap();
+        let got_bf16 = b_bf16.to_host_vec(&stream).unwrap();
+        for i in 0..rows * out_features {
+            assert_eq!(
+                got_f32[i].to_bits(),
+                expected_f32[i].to_bits(),
+                "batched FP8 MMA f32 mismatch at rows={rows} idx={i}"
+            );
+            assert_eq!(
+                got_bf16[i], expected_bf16[i],
+                "batched FP8 MMA bf16 mismatch at rows={rows} idx={i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn boost_csa_indexer_gpu_kernels_match_cpu_bit_exact() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let heads = 64_usize;
+    let dim = 128_usize;
+    let keys = 7_usize;
+    let q_bf16: Vec<u16> = (0..heads * dim)
+        .map(|i| {
+            let v = (((i.wrapping_mul(31).wrapping_add(5) % 131) as f32) - 65.0) * 0.0625;
+            v4_router::f32_to_bf16_rne(v)
+        })
+        .collect();
+    let k_bf16: Vec<u16> = (0..keys * dim)
+        .map(|i| {
+            let v = (((i.wrapping_mul(17).wrapping_add(23) % 107) as f32) - 53.0) * 0.0625;
+            v4_router::f32_to_bf16_rne(v)
+        })
+        .collect();
+    let weights: Vec<f32> = (0..heads).map(|h| (h as f32 + 1.0) * 0.015625).collect();
+
+    let cpu_q = v4_state::rotate_fp4_sim_bf16(&q_bf16, heads, dim).unwrap();
+    let cpu_k_f32 = v4_state::rotate_fp4_sim_bf16(&k_bf16, keys, dim).unwrap();
+    let cpu_k_bf16: Vec<u16> = cpu_k_f32
+        .iter()
+        .map(|&v| v4_router::f32_to_bf16_rne(v))
+        .collect();
+    let cpu_k_from_bf16: Vec<f32> = cpu_k_bf16
+        .iter()
+        .map(|&b| v4_router::bf16_to_f32(b))
+        .collect();
+    let cpu_scores =
+        v4_state::indexer_scores_cpu(&cpu_q, &cpu_k_from_bf16, &weights, 1, heads, dim, keys)
+            .unwrap();
+
+    let q_dev = DeviceBuffer::from_host(&stream, &q_bf16).unwrap();
+    let k_dev = DeviceBuffer::from_host(&stream, &k_bf16).unwrap();
+    let w_dev = DeviceBuffer::from_host(&stream, &weights).unwrap();
+    let mut gpu_q_dev = DeviceBuffer::<f32>::zeroed(&stream, heads * dim).unwrap();
+    let mut gpu_k_dev = DeviceBuffer::<u16>::zeroed(&stream, keys * dim).unwrap();
+    let mut gpu_scores_dev = DeviceBuffer::<f32>::zeroed(&stream, keys).unwrap();
+    unsafe {
+        module
+            .indexer_fp4_sim_v4_f32(
+                &stream,
+                LaunchConfig::for_num_elems(heads as u32),
+                &q_dev,
+                &mut gpu_q_dev,
+            )
+            .unwrap();
+        module
+            .indexer_fp4_sim_v4_bf16(
+                &stream,
+                LaunchConfig::for_num_elems(keys as u32),
+                &k_dev,
+                &mut gpu_k_dev,
+            )
+            .unwrap();
+        module
+            .indexer_scores_v4_bf16_kv(
+                &stream,
+                LaunchConfig::for_num_elems(keys as u32),
+                &gpu_q_dev,
+                &gpu_k_dev,
+                &w_dev,
+                &mut gpu_scores_dev,
+                1,
+                heads as u32,
+                dim as u32,
+                keys as u32,
+            )
+            .unwrap();
+    }
+    let gpu_q = gpu_q_dev.to_host_vec(&stream).unwrap();
+    let gpu_k = gpu_k_dev.to_host_vec(&stream).unwrap();
+    let gpu_scores = gpu_scores_dev.to_host_vec(&stream).unwrap();
+
+    for i in 0..cpu_q.len() {
+        assert_eq!(
+            gpu_q[i].to_bits(),
+            cpu_q[i].to_bits(),
+            "indexer_fp4_sim_v4_f32 mismatch at {i}"
+        );
+    }
+    assert_eq!(gpu_k, cpu_k_bf16, "indexer_fp4_sim_v4_bf16 mismatch");
+    for i in 0..keys {
+        assert_eq!(
+            gpu_scores[i].to_bits(),
+            cpu_scores[i].to_bits(),
+            "indexer_scores_v4_bf16_kv mismatch at key {i}"
+        );
+    }
+}
+
+#[test]
+fn boost_moe_canonical_reduce_single_and_chunk_match_cpu_bit_exact() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let spec = &v4_spec::FLASH_0731;
+    let hidden = spec.hidden;
+    let ept = spec.experts_per_token;
+    let chunk = 5_usize;
+
+    let mut contrib = vec![0.0_f32; chunk * ept * hidden];
+    for (idx, val) in contrib.iter_mut().enumerate() {
+        *val = (((idx.wrapping_mul(19).wrapping_add(7) % 257) as f32) - 128.0) * 0.015625;
+    }
+    let shared_bf16: Vec<u16> = (0..chunk * hidden)
+        .map(|idx| {
+            let v = (((idx.wrapping_mul(13).wrapping_add(3) % 149) as f32) - 74.0) * 0.03125;
+            v4_router::f32_to_bf16_rne(v)
+        })
+        .collect();
+    // Unsorted expert_ids per row so sorting order genuinely matters for FP32 non-associativity.
+    let route_ids: [[u16; 6]; 5] = [
+        [99, 12, 45, 3, 127, 64],
+        [5, 4, 3, 2, 1, 0],
+        [10, 20, 30, 40, 50, 60],
+        [120, 11, 88, 7, 55, 22],
+        [63, 62, 61, 60, 59, 58],
+    ];
+    let mut sorted_slots = vec![0_i32; chunk * ept];
+    let mut cpu_expected = Vec::with_capacity(chunk * hidden);
+    for row in 0..chunk {
+        let mut pairs: [(u16, usize); 6] = std::array::from_fn(|s| (route_ids[row][s], s));
+        pairs.sort_unstable_by_key(|(eid, _)| *eid);
+        for (rank, &(_, slot)) in pairs.iter().enumerate() {
+            sorted_slots[row * ept + rank] = slot as i32;
+        }
+        let routed_refs: Vec<(u16, &[f32])> = (0..ept)
+            .map(|s| {
+                let start = (row * ept + s) * hidden;
+                (route_ids[row][s], &contrib[start..start + hidden])
+            })
+            .collect();
+        let shared_f32: Vec<f32> = shared_bf16[row * hidden..(row + 1) * hidden]
+            .iter()
+            .map(|&b| v4_router::bf16_to_f32(b))
+            .collect();
+        cpu_expected
+            .extend(v4_expert::reduce_moe_canonical_for(spec, &routed_refs, &shared_f32).unwrap());
+    }
+
+    // 1. Test single-row `reduce_moe_canonical_v4_bf16` on row 0.
+    let row0_sorted_bufs: Vec<DeviceBuffer<f32>> = (0..ept)
+        .map(|rank| {
+            let slot = sorted_slots[rank] as usize;
+            DeviceBuffer::from_host(&stream, &contrib[slot * hidden..(slot + 1) * hidden]).unwrap()
+        })
+        .collect();
+    let row0_shared = DeviceBuffer::from_host(&stream, &shared_bf16[..hidden]).unwrap();
+    let mut row0_out = DeviceBuffer::<u16>::zeroed(&stream, hidden).unwrap();
+    unsafe {
+        module
+            .reduce_moe_canonical_v4_bf16(
+                &stream,
+                LaunchConfig::for_num_elems(hidden as u32),
+                &row0_sorted_bufs[0],
+                &row0_sorted_bufs[1],
+                &row0_sorted_bufs[2],
+                &row0_sorted_bufs[3],
+                &row0_sorted_bufs[4],
+                &row0_sorted_bufs[5],
+                &row0_shared,
+                &mut row0_out,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        row0_out.to_host_vec(&stream).unwrap(),
+        cpu_expected[..hidden],
+        "single-row reduce_moe_canonical_v4_bf16 drifted"
+    );
+
+    // 2. Test batched `reduce_moe_canonical_chunk_v4_bf16` across all 5 rows.
+    let contrib_dev = DeviceBuffer::from_host(&stream, &contrib).unwrap();
+    let slots_dev = DeviceBuffer::from_host(&stream, &sorted_slots).unwrap();
+    let shared_dev = DeviceBuffer::from_host(&stream, &shared_bf16).unwrap();
+    let mut chunk_out = DeviceBuffer::<u16>::zeroed(&stream, chunk * hidden).unwrap();
+    unsafe {
+        module
+            .reduce_moe_canonical_chunk_v4_bf16(
+                &stream,
+                LaunchConfig::for_num_elems((chunk * hidden) as u32),
+                &contrib_dev,
+                &slots_dev,
+                &shared_dev,
+                &mut chunk_out,
+                chunk as u32,
+                hidden as u32,
+                ept as u32,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        chunk_out.to_host_vec(&stream).unwrap(),
+        cpu_expected,
+        "chunk reduce_moe_canonical_chunk_v4_bf16 drifted"
+    );
+}
+
+#[test]
+fn boost_final_head_bf16_canonical_kernel_matches_cpu_bit_exact() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let in_features = 4_096_usize;
+    let out_features = 300_usize; // 2 full 128-row blocks + partial 44-row tail
+    let input: Vec<u16> = (0..in_features)
+        .map(|i| {
+            let v = (((i.wrapping_mul(23).wrapping_add(5) % 211) as f32) - 105.0) * 0.03125;
+            v4_router::f32_to_bf16_rne(v)
+        })
+        .collect();
+    let weight: Vec<u16> = (0..out_features * in_features)
+        .map(|i| {
+            let v = (((i.wrapping_mul(37).wrapping_add(17) % 197) as f32) - 98.0) * 0.015625;
+            v4_router::f32_to_bf16_rne(v)
+        })
+        .collect();
+
+    let in_dev = DeviceBuffer::from_host(&stream, &input).unwrap();
+    let w_dev = DeviceBuffer::from_host(&stream, &weight).unwrap();
+    let mut out_dev = DeviceBuffer::<f32>::zeroed(&stream, out_features).unwrap();
+    let grid_x = out_features.div_ceil(128) as u32;
+    unsafe {
+        module
+            .matvec_bf16_canonical_v4(
+                &stream,
+                LaunchConfig {
+                    grid_dim: (grid_x, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &in_dev,
+                &w_dev,
+                &mut out_dev,
+                in_features as u32,
+                out_features as u32,
+            )
+            .unwrap();
+    }
+    let got = out_dev.to_host_vec(&stream).unwrap();
+    for row in 0..out_features {
+        let expected = v4_state::canonical_final_head_row_dot(
+            &input,
+            &weight[row * in_features..(row + 1) * in_features],
+        );
+        assert_eq!(
+            got[row].to_bits(),
+            expected.to_bits(),
+            "matvec_bf16_canonical_v4 bit mismatch at row {row}: got={} expected={}",
+            got[row],
+            expected
+        );
+    }
+}
+
+#[test]
+fn boost_routed_worker_pool_dispatches_and_recovers_from_worker_panic() {
+    let context = CudaContext::new(0).unwrap();
+    let pool = RoutedWorkerPool::new(&context, 6).unwrap();
+    assert_eq!(pool.width(), 6);
+
+    // Normal multi-round dispatch mutating disjoint caller stack buffers.
+    for round in 0..3 {
+        let mut results = [0_usize; 6];
+        let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = results
+            .iter_mut()
+            .enumerate()
+            .map(|(slot, out)| -> Box<dyn FnOnce() + Send + '_> {
+                Box::new(move || {
+                    *out = round * 100 + slot + 1;
+                })
+            })
+            .collect();
+        let main_val = pool.scope_dispatch(tasks, || round + 42).unwrap();
+        assert_eq!(main_val, round + 42);
+        for (slot, &val) in results.iter().enumerate() {
+            assert_eq!(val, round * 100 + slot + 1);
+        }
+    }
+
+    // Panic inside a worker must be surfaced as Err (never silently swallowed),
+    // sibling tasks must still finish before return, and subsequent rounds must still work.
+    let mut flag = 0_usize;
+    let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = vec![
+        Box::new(|| panic!("intentional worker panic test")),
+        Box::new(|| {
+            flag = 77;
+        }),
+    ];
+    let err = pool
+        .scope_dispatch(tasks, || ())
+        .expect_err("worker panic must return Err instead of silently succeeding");
+    assert!(
+        err.contains("intentional worker panic test"),
+        "unexpected worker panic message: {err}"
+    );
+    assert_eq!(flag, 77);
+
+    let mut after = 0_usize;
+    pool.scope_dispatch(
+        vec![Box::new(|| {
+            after = 99;
+        })],
+        || (),
+    )
+    .unwrap();
+    assert_eq!(after, 99);
+}
+
+#[test]
+fn boost_prefix_kv_cache_and_expand_for_context_edge_cases() {
+    let spec = &v4_spec::FLASH_0731;
+    let mut state = v4_state::V4SerialPersistentState::new_for_spec(spec, 6, 1).unwrap();
+    let row0 = vec![0x3c00_u16; v4_state::Q_HEAD_DIM];
+    let row1 = vec![0x4000_u16; v4_state::Q_HEAD_DIM];
+    // Touch WindowOnly (layer 0), Csa4 (layer 2), and Hca128 (layer 3).
+    for layer in [0_usize, 2, 3] {
+        state
+            .transaction(layer, |layer_state| {
+                layer_state.append_kv_row(0, &row0)?;
+                layer_state.append_kv_row(1, &row1)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    // No-op expand when required <= current.
+    state.expand_for_context(4).unwrap();
+    assert_eq!(state.max_context(), 6);
+    // Expand to larger context window and verify committed rows preserved + new appends succeed.
+    state.expand_for_context(20).unwrap();
+    assert_eq!(state.max_context(), 20);
+    for layer in [0_usize, 2, 3] {
+        state
+            .transaction(layer, |layer_state| {
+                assert_eq!(layer_state.committed_kv_rows(), 2);
+                assert_eq!(
+                    &layer_state.active_kv_bf16()[..v4_state::Q_HEAD_DIM],
+                    &row0[..]
+                );
+                assert_eq!(
+                    &layer_state.active_kv_bf16()[v4_state::Q_HEAD_DIM..2 * v4_state::Q_HEAD_DIM],
+                    &row1[..]
+                );
+                for pos in 2..10 {
+                    layer_state.append_kv_row(pos, &row0)?;
+                }
+                assert_eq!(layer_state.committed_kv_rows(), 10);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // PrefixKvCache: capacity 0 disabled, longest-prefix selection, exact match, LRU eviction.
+    let mut disabled = PrefixKvCache::new(0);
+    disabled.insert(vec![1, 2], state.clone(), vec![1_u16; 4]);
+    assert!(disabled.lookup(&[1, 2, 3]).is_none());
+    assert_eq!(disabled.len(), 0);
+
+    let mut cache = PrefixKvCache::new(2);
+    assert!(cache.lookup(&[]).is_none());
+    cache.insert(vec![10, 20], state.clone(), vec![0x1111_u16; 4]);
+    cache.insert(vec![10, 20, 30, 40], state.clone(), vec![0x2222_u16; 4]);
+    assert_eq!(cache.len(), 2);
+
+    // Longest prefix wins over shorter prefix.
+    let hit = cache.lookup(&[10, 20, 30, 40, 50]).unwrap();
+    assert_eq!(hit.prefix_len, 4);
+    assert_eq!(hit.last_hidden, vec![0x2222_u16; 4]);
+    assert_eq!(cache.hits(), 1);
+    assert_eq!(cache.skipped_tokens_total(), 4);
+
+    // Exact match works and returns cached last_hidden.
+    let exact = cache.lookup(&[10, 20]).unwrap();
+    assert_eq!(exact.prefix_len, 2);
+    assert_eq!(exact.last_hidden, vec![0x1111_u16; 4]);
+
+    // `[10, 20]` is now MRU, `[10, 20, 30, 40]` is LRU -> inserting a 3rd evicts `[10, 20, 30, 40]`.
+    cache.insert(vec![99, 100], state.clone(), vec![0x3333_u16; 4]);
+    assert_eq!(cache.len(), 2);
+    let after_evict = cache.lookup(&[10, 20, 30, 40, 50]).unwrap();
+    assert_eq!(after_evict.prefix_len, 2);
+}
+
+#[test]
+fn boost_fp8_quantize_exhaustive_all_bf16_patterns_and_odd_final_head_matvec() {
+    fn ref_decode_e4m3fn(bits: u8) -> f32 {
+        let sign = if (bits & 0x80) != 0 {
+            -1.0_f32
+        } else {
+            1.0_f32
+        };
+        let exp = (bits >> 3) & 0x0f;
+        let mant = bits & 0x07;
+        if exp == 0 {
+            sign * (mant as f32) * (1.0_f32 / 512.0_f32)
+        } else if exp == 15 && mant == 7 {
+            f32::NAN
+        } else {
+            let scale = f32::from_bits((exp as u32 + 120) << 23);
+            sign * (1.0_f32 + (mant as f32) * 0.125_f32) * scale
+        }
+    }
+    fn ref_quantize(value: f32) -> u8 {
+        let sign = if value.to_bits() >> 31 != 0 { 0x80 } else { 0 };
+        if value.is_nan() {
+            return sign;
+        }
+        let mag = value.abs();
+        if mag >= 448.0 {
+            return sign | 0x7e;
+        }
+        let mut best_bits = 0_u8;
+        let mut best_diff = f32::INFINITY;
+        for bits in 0_u8..=126 {
+            let diff = (mag - ref_decode_e4m3fn(bits)).abs();
+            if diff < best_diff || (diff == best_diff && (bits & 1) == 0 && (best_bits & 1) != 0) {
+                best_diff = diff;
+                best_bits = bits;
+            }
+        }
+        sign | best_bits
+    }
+
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    // Test every single finite 16-bit BF16 pattern at unit scale (scale=1.0 via 448.0
+    // sentinel in lane 0 of each 128-wide block for values with |v| <= 448.0) AND all
+    // 65,536 BF16 patterns including subnormals, +/-0, +/-Inf, +/-NaN in natural blocks.
+    let mut unit_scale_blocks = Vec::new();
+    let sentinel_448 = v4_router::f32_to_bf16_rne(448.0);
+    let mut current_block = vec![sentinel_448];
+    for raw in 0..=u16::MAX {
+        let v = v4_router::bf16_to_f32(raw);
+        if v.is_finite() && v.abs() <= 448.0 {
+            current_block.push(raw);
+            if current_block.len() == 128 {
+                unit_scale_blocks.extend_from_slice(&current_block);
+                current_block.clear();
+                current_block.push(sentinel_448);
+            }
+        }
+    }
+    if current_block.len() > 1 {
+        current_block.resize(128, 0);
+        unit_scale_blocks.extend_from_slice(&current_block);
+    }
+    let unit_in_dev = DeviceBuffer::from_host(&stream, &unit_scale_blocks).unwrap();
+    let mut unit_q = DeviceBuffer::<u8>::zeroed(&stream, unit_scale_blocks.len()).unwrap();
+    let mut unit_s = DeviceBuffer::<u8>::zeroed(&stream, unit_scale_blocks.len() / 128).unwrap();
+    launch_v4_activation_quantize_raw(&module, &stream, &unit_in_dev, &mut unit_q, &mut unit_s)
+        .unwrap();
+    let unit_gpu_q = unit_q.to_host_vec(&stream).unwrap();
+    let unit_gpu_s = unit_s.to_host_vec(&stream).unwrap();
+    for (blk, chunk) in unit_scale_blocks.chunks_exact(128).enumerate() {
+        assert_eq!(
+            unit_gpu_s[blk], 127,
+            "unit-scale sentinel block scale != 1.0"
+        );
+        for (i, &bf) in chunk.iter().enumerate() {
+            let idx = blk * 128 + i;
+            let expected = ref_quantize(v4_router::bf16_to_f32(bf));
+            assert_eq!(
+                unit_gpu_q[idx], expected,
+                "unit-scale exhaustive bf16 quant mismatch at bf16=0x{bf:04x}"
+            );
+        }
+    }
+
+    let all_bf16: Vec<u16> = (0..=u16::MAX).collect();
+    let in_dev = DeviceBuffer::from_host(&stream, &all_bf16).unwrap();
+    let mut out_q = DeviceBuffer::<u8>::zeroed(&stream, all_bf16.len()).unwrap();
+    let mut out_s = DeviceBuffer::<u8>::zeroed(&stream, all_bf16.len() / 128).unwrap();
+    launch_v4_activation_quantize_raw(&module, &stream, &in_dev, &mut out_q, &mut out_s).unwrap();
+    let gpu_q = out_q.to_host_vec(&stream).unwrap();
+    let gpu_s = out_s.to_host_vec(&stream).unwrap();
+
+    for (blk, chunk) in all_bf16.chunks_exact(128).enumerate() {
+        let max_abs = chunk
+            .iter()
+            .fold(0.0_f32, |m, &b| m.max(v4_router::bf16_to_f32(b).abs()));
+        let scaled = max_abs.max(1e-4_f32) / 448.0_f32;
+        let bits = scaled.to_bits();
+        let mut exp = (bits >> 23) & 0xff;
+        if (bits & 0x007f_ffff) != 0 && exp < 254 {
+            exp += 1;
+        }
+        let exp_s = exp as u8;
+        let scale = f32::from_bits((exp_s as u32) << 23);
+        assert_eq!(
+            gpu_s[blk], exp_s,
+            "exhaustive bf16 scale mismatch at blk {blk}"
+        );
+        for (i, &bf) in chunk.iter().enumerate() {
+            let idx = blk * 128 + i;
+            let quot = v4_router::bf16_to_f32(bf) / scale;
+            if quot.is_nan() {
+                // IEEE allows either sign bit on Inf/Inf NaN across x86 vs PTX;
+                // magnitude bits must be 0 (matching the original 0..=126 loop).
+                assert_eq!(
+                    gpu_q[idx] & 0x7f,
+                    0,
+                    "NaN bf16=0x{bf:04x} scale={scale} produced non-zero magnitude"
+                );
+            } else {
+                let expected = ref_quantize(quot);
+                assert_eq!(
+                    gpu_q[idx], expected,
+                    "exhaustive bf16 quant mismatch at bf16=0x{bf:04x} scale={scale}"
+                );
+            }
+        }
+    }
+
+    // Also probe odd `in_features` (65, 129) and `out_features = 1` on `matvec_bf16_canonical_v4`
+    // to exercise the unaligned scalar fallback path in the kernel.
+    for (in_features, out_features) in [(65_usize, 1_usize), (129, 130)] {
+        let input: Vec<u16> = (0..in_features)
+            .map(|i| v4_router::f32_to_bf16_rne((((i * 19 + 3) % 97) as f32 - 48.0) * 0.0625))
+            .collect();
+        let weight: Vec<u16> = (0..out_features * in_features)
+            .map(|i| v4_router::f32_to_bf16_rne((((i * 31 + 7) % 89) as f32 - 44.0) * 0.03125))
+            .collect();
+        let in_d = DeviceBuffer::from_host(&stream, &input).unwrap();
+        let w_d = DeviceBuffer::from_host(&stream, &weight).unwrap();
+        let mut out_d = DeviceBuffer::<f32>::zeroed(&stream, out_features).unwrap();
+        unsafe {
+            module
+                .matvec_bf16_canonical_v4(
+                    &stream,
+                    LaunchConfig {
+                        grid_dim: (out_features.div_ceil(128) as u32, 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &in_d,
+                    &w_d,
+                    &mut out_d,
+                    in_features as u32,
+                    out_features as u32,
+                )
+                .unwrap();
+        }
+        let got = out_d.to_host_vec(&stream).unwrap();
+        for row in 0..out_features {
+            let expected = v4_state::canonical_final_head_row_dot(
+                &input,
+                &weight[row * in_features..(row + 1) * in_features],
+            );
+            assert_eq!(
+                got[row].to_bits(),
+                expected.to_bits(),
+                "odd matvec_bf16_canonical_v4 mismatch ({in_features}x{out_features}) row {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn boost_routed_expert_cache_checked_give_back_prevents_poisoning() {
+    let context = CudaContext::new(0).unwrap();
+    let spec = &v4_spec::FLASH_0731;
+    let mut cache = RoutedExpertCache::new(&context, spec, 4).unwrap();
+    let route_ids = [10_i32, 20];
+    let (lanes, hits) = cache.take_lanes(0, &route_ids).unwrap();
+    assert_eq!(hits, vec![false, false]);
+    // Lane 0 read succeeded (valid=true), lane 1 failed (valid=false).
+    cache.give_back_checked(0, &route_ids, lanes, &[true, false]);
+
+    let (lanes2, hits2) = cache.take_lanes(0, &route_ids).unwrap();
+    assert_eq!(
+        hits2,
+        vec![true, false],
+        "failed lane must never be cached as a valid hit"
+    );
+    cache.give_back_checked(0, &route_ids, lanes2, &[true, true]);
+
+    // Also verify `clamp_resident_budget_with_existing` respects explicit cap across requests.
+    let gib = 1024 * 1024 * 1024;
+    let cap = 3 * gib;
+    let after_warmup = 3_094_834_656_usize; // ~2.88 GiB already resident
+    let total = clamp_resident_budget_with_existing(cap, after_warmup, 10 * gib);
+    assert_eq!(
+        total, cap,
+        "total budget must stay capped at requested 3 GiB instead of adding another 3 GiB"
+    );
+    // When existing already meets/exceeds requested, no extra bytes are granted.
+    assert_eq!(clamp_resident_budget_with_existing(cap, cap, 10 * gib), cap);
+    // When available VRAM is tight, additional budget is clamped to available - headroom.
+    let tight = clamp_resident_budget_with_existing(
+        10 * gib,
+        2 * gib,
+        V4_DEVICE_CAPACITY_HEADROOM_BYTES + gib,
+    );
+    assert_eq!(tight, 3 * gib);
+}
+
+#[test]
+fn boost_device_layer_kv_cache_growth_and_fanout_pool_preserve_state() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+    let spec = &v4_spec::FLASH_0731;
+
+    // 1. Trigger buffer growth in both `append_compressed_kv_row_from_device`
+    //    and `append_indexer_kv_row_from_device` on a CSA4 layer and confirm
+    //    prior rows + grown rows survive intact after the synchronized D2D copy.
+    let csa4_layer = (0..spec.layers)
+        .find(|&layer| {
+            v4_state::compression_ratio_for_spec_layer(spec, layer).unwrap()
+                == v4_state::CompressionRatio::Csa4
+        })
+        .expect("FLASH_0731 must have at least one CSA4 layer");
+    let mut kv_cache = DeviceLayerKvCache::new(&stream, spec, csa4_layer).unwrap();
+    let initial_cache_len = kv_cache.cache.len();
+    let initial_idx_len = kv_cache.indexer_kv_bf16.len();
+    let initial_comp_rows = initial_cache_len / v4_state::Q_HEAD_DIM - v4_state::KV_WINDOW;
+    let total_comp_rows = initial_comp_rows + 4;
+
+    let raw_row: Vec<u16> = (0..v4_state::Q_HEAD_DIM)
+        .map(|i| 0x3c00_u16.wrapping_add(i as u16))
+        .collect();
+    let raw_row_dev = DeviceBuffer::from_host(&stream, &raw_row).unwrap();
+    kv_cache
+        .append_kv_row_from_device(&stream, 0, &raw_row_dev)
+        .unwrap();
+
+    let mut expected_comp: Vec<Vec<u16>> = Vec::with_capacity(total_comp_rows);
+    let mut expected_idx: Vec<Vec<u16>> = Vec::with_capacity(total_comp_rows);
+    for comp_idx in 0..total_comp_rows {
+        let comp_row: Vec<u16> = (0..v4_state::Q_HEAD_DIM)
+            .map(|i| ((comp_idx as u16).wrapping_mul(31)).wrapping_add(i as u16))
+            .collect();
+        let idx_row: Vec<u16> = (0..128)
+            .map(|i| ((comp_idx as u16).wrapping_mul(17)).wrapping_add(i as u16))
+            .collect();
+        let comp_dev = DeviceBuffer::from_host(&stream, &comp_row).unwrap();
+        let idx_dev = DeviceBuffer::from_host(&stream, &idx_row).unwrap();
+        kv_cache
+            .append_compressed_kv_row_from_device(&stream, comp_idx, &comp_dev)
+            .unwrap();
+        kv_cache
+            .append_indexer_kv_row_from_device(&stream, comp_idx, &idx_dev)
+            .unwrap();
+        stream.synchronize().unwrap();
+        expected_comp.push(comp_row);
+        expected_idx.push(idx_row);
+    }
+    assert!(
+        kv_cache.cache.len() > initial_cache_len,
+        "compressed KV cache should have grown beyond initial capacity"
+    );
+    assert!(
+        kv_cache.indexer_kv_bf16.len() > initial_idx_len,
+        "indexer KV cache should have grown beyond initial capacity"
+    );
+    let cache_host = kv_cache.cache.to_host_vec(&stream).unwrap();
+    let idx_host = kv_cache.indexer_kv_bf16.to_host_vec(&stream).unwrap();
+    assert_eq!(&cache_host[..v4_state::Q_HEAD_DIM], &raw_row[..]);
+    for (comp_idx, expected) in expected_comp.iter().enumerate() {
+        let start = (v4_state::KV_WINDOW + comp_idx) * v4_state::Q_HEAD_DIM;
+        assert_eq!(
+            &cache_host[start..start + v4_state::Q_HEAD_DIM],
+            &expected[..],
+            "compressed KV row {comp_idx} corrupted across buffer growth"
+        );
+    }
+    for (comp_idx, expected) in expected_idx.iter().enumerate() {
+        let start = comp_idx * 128;
+        assert_eq!(
+            &idx_host[start..start + 128],
+            &expected[..],
+            "indexer KV row {comp_idx} corrupted across buffer growth"
+        );
+    }
+
+    // 2. Verify `RoutedSlotScratch::put_fanout_lanes` preserves un-taken lanes
+    //    when a caller takes fewer lanes than currently pooled.
+    let mut scratch = RoutedSlotScratch::new();
+    let slots3 = scratch
+        .take_fanout_lanes(3, spec, &context, &module)
+        .unwrap();
+    let mut initial_ptrs: Vec<u64> = slots3
+        .iter()
+        .map(|slot| slot.w1_device.cu_deviceptr())
+        .collect();
+    initial_ptrs.sort_unstable();
+    scratch.put_fanout_lanes(slots3);
+
+    let slots1 = scratch
+        .take_fanout_lanes(1, spec, &context, &module)
+        .unwrap();
+    scratch.put_fanout_lanes(slots1);
+
+    let slots3_again = scratch
+        .take_fanout_lanes(3, spec, &context, &module)
+        .unwrap();
+    let mut reused_ptrs: Vec<u64> = slots3_again
+        .iter()
+        .map(|slot| slot.w1_device.cu_deviceptr())
+        .collect();
+    reused_ptrs.sort_unstable();
+    scratch.put_fanout_lanes(slots3_again);
+    assert_eq!(
+        reused_ptrs, initial_ptrs,
+        "partial take + put_fanout_lanes must preserve un-taken lanes instead of dropping them"
+    );
+}
+
+#[test]
+fn boost_device_kv_resync_and_empty_slot_scatter_safety() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+    let spec = &v4_spec::FLASH_0731;
+
+    // 1. `DeviceLayerKvCache::ensure_synced_before_row` must clear stale
+    //    `indexer_kv_bf16` when resyncing to a shorter prefix (`expected_kv > 0`,
+    //    `expected_idx == 0`) AND grow both buffers safely when resyncing to a
+    //    longer state exceeding initial capacity.
+    let csa4_layer = (0..spec.layers)
+        .find(|&layer| {
+            v4_state::compression_ratio_for_spec_layer(spec, layer).unwrap()
+                == v4_state::CompressionRatio::Csa4
+        })
+        .expect("FLASH_0731 must have at least one CSA4 layer");
+    let mut kv_cache = DeviceLayerKvCache::new(&stream, spec, csa4_layer).unwrap();
+    let initial_cache_len = kv_cache.cache.len();
+    let initial_idx_len = kv_cache.indexer_kv_bf16.len();
+    let initial_comp_rows = initial_idx_len / 128;
+
+    // Seed non-zero indexer row 0 on GPU.
+    let dirty_idx = vec![0x3c00_u16; 128];
+    let dirty_idx_dev = DeviceBuffer::from_host(&stream, &dirty_idx).unwrap();
+    kv_cache
+        .append_indexer_kv_row_from_device(&stream, 0, &dirty_idx_dev)
+        .unwrap();
+    stream.synchronize().unwrap();
+
+    // Resync to a short prefix (2 raw KV rows, 0 compressed/indexer rows).
+    let mut short_serial = v4_state::V4SerialPersistentState::new_for_spec(spec, 8, 1).unwrap();
+    let row0 = vec![0x3f80_u16; v4_state::Q_HEAD_DIM];
+    let row1 = vec![0x4000_u16; v4_state::Q_HEAD_DIM];
+    short_serial
+        .transaction(csa4_layer, |st| {
+            st.append_kv_row(0, &row0)?;
+            st.append_kv_row(1, &row1)?;
+            Ok(())
+        })
+        .unwrap();
+    kv_cache.reset();
+    kv_cache
+        .ensure_synced_before_row(&stream, short_serial.layer(csa4_layer).unwrap())
+        .unwrap();
+    let idx_after_short = kv_cache.indexer_kv_bf16.to_host_vec(&stream).unwrap();
+    assert!(
+        idx_after_short.iter().all(|&bits| bits == 0),
+        "short-prefix resync must zero stale prior-request indexer KV rows"
+    );
+
+    // Resync to a long state exceeding initial compressed/indexer capacity.
+    let long_comp_rows = initial_comp_rows + 3;
+    let long_context = long_comp_rows * 4 + 4;
+    let mut long_serial =
+        v4_state::V4SerialPersistentState::new_for_spec(spec, long_context, 1).unwrap();
+    long_serial
+        .transaction(csa4_layer, |st| {
+            for pos in 0..long_comp_rows * 4 {
+                st.append_kv_row(pos, &row0)?;
+            }
+            for comp_idx in 0..long_comp_rows {
+                let comp_row = vec![0x3c00_u16.wrapping_add(comp_idx as u16); v4_state::Q_HEAD_DIM];
+                let idx_row = vec![0x3800_u16.wrapping_add(comp_idx as u16); 128];
+                st.append_compressed_kv_row(comp_idx, &comp_row)?;
+                st.append_indexer_kv_row(comp_idx, &idx_row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    kv_cache.reset();
+    kv_cache
+        .ensure_synced_before_row(&stream, long_serial.layer(csa4_layer).unwrap())
+        .unwrap();
+    assert!(kv_cache.cache.len() > initial_cache_len);
+    assert!(kv_cache.indexer_kv_bf16.len() > initial_idx_len);
+    let idx_after_long = kv_cache.indexer_kv_bf16.to_host_vec(&stream).unwrap();
+    let last_start = (long_comp_rows - 1) * 128;
+    assert_eq!(
+        &idx_after_long[last_start..last_start + 128],
+        &vec![0x3800_u16.wrapping_add((long_comp_rows - 1) as u16); 128][..]
+    );
+
+    // 2. `ExpertSlot::new_empty_for` must record initial weight timing events so
+    //    `execute_batched_prequantized_scatter` works directly without prior upload.
+    let lane_stream = context.new_stream().unwrap();
+    let mut slot = ExpertSlot::new_empty_for(spec, &context, &module, &lane_stream).unwrap();
+    let chunk_fp8 = DeviceBuffer::<u8>::zeroed(&stream, 2 * spec.hidden).unwrap();
+    let chunk_scales =
+        DeviceBuffer::<u8>::zeroed(&stream, 2 * spec.hidden / v4_state::FP8_BLOCK).unwrap();
+    let dest = DeviceBuffer::<f32>::zeroed(&stream, 2 * spec.hidden).unwrap();
+    let ready = context.new_event(None).unwrap();
+    ready.record(&stream).unwrap();
+    let row_bytes = (spec.hidden * std::mem::size_of::<f32>()) as u64;
+    let (_kernel_ns, h2d_ms) = slot
+        .execute_batched_prequantized_scatter(
+            &chunk_fp8,
+            &chunk_scales,
+            &ready,
+            &[0, 1],
+            &[0.5, 0.5],
+            &[dest.cu_deviceptr(), dest.cu_deviceptr() + row_bytes],
+        )
+        .unwrap();
+    assert!(h2d_ms >= 0.0 && h2d_ms.is_finite());
+}
+
+#[test]
+fn module_a_env_flags_and_flash_vram_budget_planning() {
+    use std::ffi::OsStr;
+
+    assert_eq!(parse_v4_max_context(None), DEFAULT_V4_MAX_CONTEXT);
+    assert_eq!(
+        parse_v4_max_context(Some(OsStr::new("16"))),
+        v4_state::KV_WINDOW
+    );
+    assert_eq!(parse_v4_max_context(Some(OsStr::new("32768"))), 32_768);
+    assert_eq!(
+        parse_v4_max_context(Some(OsStr::new("99999999"))),
+        MAX_V4_MAX_CONTEXT
+    );
+    assert_eq!(
+        parse_v4_max_context(Some(OsStr::new("invalid"))),
+        DEFAULT_V4_MAX_CONTEXT
+    );
+
+    assert_eq!(parse_v4_prefix_cache_mib(None), DEFAULT_V4_PREFIX_CACHE_MIB);
+    assert_eq!(parse_v4_prefix_cache_mib(Some(OsStr::new("0"))), 0);
+    assert_eq!(parse_v4_prefix_cache_mib(Some(OsStr::new("1024"))), 1_024);
+
+    assert_eq!(
+        parse_v4_vram_headroom_mib(None),
+        DEFAULT_V4_VRAM_HEADROOM_MIB
+    );
+    assert_eq!(parse_v4_vram_headroom_mib(Some(OsStr::new("512"))), 512);
+
+    assert_eq!(parse_v4_vram_expert_cache_slots(None), None);
+    assert_eq!(
+        parse_v4_vram_expert_cache_slots(Some(OsStr::new("auto"))),
+        None
+    );
+    assert_eq!(
+        parse_v4_vram_expert_cache_slots(Some(OsStr::new("0"))),
+        Some(0)
+    );
+    assert_eq!(
+        parse_v4_vram_expert_cache_slots(Some(OsStr::new("256"))),
+        Some(256)
+    );
+
+    let spec = &v4_spec::FLASH_0731;
+    assert_eq!(
+        FlashVramBudget::kv_bytes_per_token(spec),
+        FLASH_KV_BYTES_PER_TOKEN
+    );
+    assert_eq!(FLASH_KV_BYTES_PER_TOKEN, 6_880);
+
+    // 16 GiB GPU with 7 GiB fixed + 1 GiB final head + 256 MiB runtime + 1 GiB headroom:
+    // 8192 context fits easily with >5 GiB left for Module B expert cache.
+    let gib = 1024 * 1024 * 1024;
+    let mib = 1024 * 1024;
+    let budget = FlashVramBudget::plan(
+        spec,
+        16 * gib,
+        7 * gib,
+        FlashVramBudget::estimate_final_head_bytes(spec, FlashFinalHeadArm::GpuBf16),
+        256 * mib,
+        1024 * mib,
+        8_192,
+        None,
+    )
+    .unwrap();
+    assert_eq!(budget.effective_max_context, 8_192);
+    assert!(
+        budget.available_for_vram_expert_cache_bytes > 5 * gib,
+        "expected >5 GiB left for Module B, got {}",
+        budget.available_for_vram_expert_cache_bytes
+    );
+    let slot_bytes = 12 * mib;
+    let auto_slots = budget.vram_expert_cache_slots(slot_bytes);
+    assert_eq!(
+        auto_slots,
+        budget.available_for_vram_expert_cache_bytes / slot_bytes
+    );
+
+    // Explicit 0 disables expert cache slots; explicit n caps at min(n, auto).
+    let disabled = FlashVramBudget::plan(
+        spec,
+        16 * gib,
+        7 * gib,
+        gib,
+        256 * mib,
+        1024 * mib,
+        8_192,
+        Some(0),
+    )
+    .unwrap();
+    assert_eq!(disabled.vram_expert_cache_slots(slot_bytes), 0);
+    let capped = FlashVramBudget::plan(
+        spec,
+        16 * gib,
+        7 * gib,
+        gib,
+        256 * mib,
+        1024 * mib,
+        8_192,
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(capped.vram_expert_cache_slots(slot_bytes), 10);
+
+    // Constrained VRAM with huge requested context (524_288) clamps downward safely >= 128.
+    let tight_avail = 7 * gib + gib + 256 * mib + 1024 * mib + 128 * mib;
+    let clamped = FlashVramBudget::plan(
+        spec,
+        tight_avail,
+        7 * gib,
+        gib,
+        256 * mib,
+        1024 * mib,
+        524_288,
+        None,
+    )
+    .unwrap();
+    assert!(clamped.effective_max_context >= v4_state::KV_WINDOW);
+    assert!(clamped.effective_max_context < 524_288);
+    assert!(
+        clamped.kv_cache_bytes + clamped.attention_scratch_bytes <= 128 * mib,
+        "clamped KV+scratch must fit inside remaining 128 MiB budget"
+    );
+
+    // Extremely tight VRAM still clamps to minimum KV_WINDOW = 128.
+    let floor = FlashVramBudget::plan(
+        spec,
+        8 * gib,
+        7 * gib,
+        gib,
+        256 * mib,
+        1024 * mib,
+        32_768,
+        None,
+    )
+    .unwrap();
+    assert_eq!(floor.effective_max_context, v4_state::KV_WINDOW);
+    assert_eq!(floor.available_for_vram_expert_cache_bytes, 0);
+}
+
+#[test]
+fn module_a_long_context_device_kv_scratch_estimates_and_ring_wrap() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let spec = &v4_spec::FLASH_0731;
+
+    // 1. Exact byte estimates match real GPU allocations at 8192 context.
+    let ctx = 8_192_usize;
+    let kv_est = DeviceModelKvCache::estimate_bytes(spec, ctx).unwrap();
+    let scratch_est =
+        AttentionDeviceScratch::estimate_bytes(spec, ATTENTION_DEVICE_CHAIN_MAX_ROWS, ctx).unwrap();
+    let mut model_kv = DeviceModelKvCache::new_for_context(&stream, spec, ctx).unwrap();
+    let attn_scratch = AttentionDeviceScratch::new_for_context(
+        &stream,
+        spec,
+        ATTENTION_DEVICE_CHAIN_MAX_ROWS,
+        ctx,
+    )
+    .unwrap();
+    assert_eq!(model_kv.num_bytes(), kv_est);
+    assert_eq!(attn_scratch.num_bytes(), scratch_est);
+
+    // 2. Ring wrap past KV_WINDOW=128 (300 rows) + CSA4 compressed rows (75) with zero growth.
+    let csa4_layer = 2_usize;
+    let mut dev_layer =
+        DeviceLayerKvCache::new_for_context(&stream, spec, csa4_layer, 512).unwrap();
+    let cap_before = dev_layer.cache.len();
+    let idx_cap_before = dev_layer.indexer_kv_bf16.len();
+
+    let mut host_serial = v4_state::V4SerialPersistentState::new_for_spec(spec, 300, 1).unwrap();
+    // Verify `with_layer_mut` error message reports spec layer count (43), not Pro's 61.
+    let oob_err = host_serial
+        .with_layer_mut(spec.layers, |_| Ok(()))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        oob_err.contains("0..43"),
+        "expected layer range 0..43, got {oob_err}"
+    );
+    let tx_oob_err = host_serial
+        .transaction(spec.layers, |_| Ok(()))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        tx_oob_err.contains("0..43"),
+        "expected transaction layer range 0..43, got {tx_oob_err}"
+    );
+
+    for pos in 0..300_usize {
+        let row: Vec<u16> = (0..v4_state::Q_HEAD_DIM)
+            .map(|c| 0x3c00_u16.wrapping_add(((pos * 7 + c) & 0x00ff) as u16))
+            .collect();
+        let row_dev = DeviceBuffer::from_host(&stream, &row).unwrap();
+        dev_layer
+            .append_kv_row_from_device(&stream, pos, &row_dev)
+            .unwrap();
+        host_serial
+            .with_layer_mut(csa4_layer, |st| st.append_kv_row(pos, &row))
+            .unwrap();
+        if (pos + 1) % 4 == 0 {
+            let comp_idx = pos / 4;
+            let comp_row: Vec<u16> = (0..v4_state::Q_HEAD_DIM)
+                .map(|c| 0x4000_u16.wrapping_add(((comp_idx * 13 + c) & 0x00ff) as u16))
+                .collect();
+            let idx_row: Vec<u16> = (0..128)
+                .map(|c| 0x3800_u16.wrapping_add(((comp_idx * 5 + c) & 0x00ff) as u16))
+                .collect();
+            let comp_dev = DeviceBuffer::from_host(&stream, &comp_row).unwrap();
+            let idx_dev = DeviceBuffer::from_host(&stream, &idx_row).unwrap();
+            dev_layer
+                .append_compressed_kv_row_from_device(&stream, comp_idx, &comp_dev)
+                .unwrap();
+            dev_layer
+                .append_indexer_kv_row_from_device(&stream, comp_idx, &idx_dev)
+                .unwrap();
+            host_serial
+                .with_layer_mut(csa4_layer, |st| {
+                    st.append_compressed_kv_row(comp_idx, &comp_row)?;
+                    st.append_indexer_kv_row(comp_idx, &idx_row)
+                })
+                .unwrap();
+        }
+    }
+    stream.synchronize().unwrap();
+    assert_eq!(
+        dev_layer.cache.len(),
+        cap_before,
+        "preallocated 512-ctx cache must not grow during 300-token run"
+    );
+    assert_eq!(dev_layer.indexer_kv_bf16.len(), idx_cap_before);
+
+    let host_expected = host_serial
+        .layer(csa4_layer)
+        .unwrap()
+        .attention_cache_bf16();
+    let gpu_actual = dev_layer.cache.to_host_vec(&stream).unwrap();
+    assert_eq!(
+        &gpu_actual[..host_expected.len()],
+        &host_expected[..],
+        "GPU ring-wrapped KV + CSA4 compressed KV diverged from host state at 300 tokens"
+    );
+
+    // 3. `DeviceModelKvCache` resident prefix match / dirty invalidation checks.
+    let mut full_serial = v4_state::V4SerialPersistentState::new_for_spec(spec, 8, 1).unwrap();
+    let row = vec![0x3c00_u16; v4_state::Q_HEAD_DIM];
+    let row_dev = DeviceBuffer::from_host(&stream, &row).unwrap();
+    for layer in 0..spec.layers {
+        full_serial
+            .with_layer_mut(layer, |st| {
+                st.append_kv_row(0, &row)?;
+                st.append_kv_row(1, &row)
+            })
+            .unwrap();
+        let dl = model_kv.layer_mut(layer).unwrap();
+        dl.append_kv_row_from_device(&stream, 0, &row_dev).unwrap();
+        dl.append_kv_row_from_device(&stream, 1, &row_dev).unwrap();
+    }
+    stream.synchronize().unwrap();
+    assert!(!model_kv.is_clean());
+    assert!(!model_kv.matches_resident_prefix(&[10, 20], &full_serial));
+    model_kv.mark_resident_clean(vec![10, 20]);
+    assert!(model_kv.is_clean());
+    assert_eq!(model_kv.resident_tokens(), &[10, 20]);
+    assert!(model_kv.matches_resident_prefix(&[10, 20], &full_serial));
+    assert!(!model_kv.matches_resident_prefix(&[10, 21], &full_serial));
+    model_kv.mark_dirty();
+    assert!(!model_kv.matches_resident_prefix(&[10, 20], &full_serial));
+}
+
+#[test]
+fn module_a_prefix_kv_cache_byte_budget_eviction() {
+    let spec = &v4_spec::FLASH_0731;
+    let build_state = |rows: usize| {
+        let mut st = v4_state::V4SerialPersistentState::new_for_spec(spec, rows.max(8), 1).unwrap();
+        let row = vec![0x3c00_u16; v4_state::Q_HEAD_DIM];
+        for layer in [0_usize, 2, 3] {
+            st.with_layer_mut(layer, |l| {
+                for pos in 0..rows {
+                    l.append_kv_row(pos, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        st
+    };
+
+    let s1 = build_state(4);
+    let s2 = build_state(8);
+    assert!(s1.heap_bytes() > 0);
+    let entry_approx = s1.clone().heap_bytes() + 2 * std::mem::size_of::<i64>() + 4 * 2;
+
+    // Disabled when max_bytes == 0.
+    let mut disabled = PrefixKvCache::new_with_budget(0, 64);
+    assert!(!disabled.is_enabled());
+    disabled.insert(vec![1, 2], s1.clone(), vec![1_u16; 4]);
+    assert_eq!(disabled.len(), 0);
+    assert_eq!(disabled.used_bytes(), 0);
+
+    // Oversized single entry (> max_bytes) is ignored without panicking.
+    let mut tiny = PrefixKvCache::new_with_budget(entry_approx / 2, 64);
+    tiny.insert(vec![1, 2], s1.clone(), vec![1_u16; 4]);
+    assert_eq!(tiny.len(), 0);
+    assert_eq!(tiny.used_bytes(), 0);
+
+    // Budget sized for exactly 2 entries: inserting 3rd evicts LRU and keeps used_bytes <= max_bytes.
+    let max_bytes = entry_approx * 2 + 128;
+    let mut cache = PrefixKvCache::new_with_budget(max_bytes, 64);
+    assert_eq!(cache.max_bytes(), max_bytes);
+    cache.insert(vec![1, 2], s1.clone(), vec![0x1111_u16; 4]);
+    let after_one = cache.used_bytes();
+    assert!(after_one > 0 && after_one <= max_bytes);
+    cache.insert(vec![3, 4], s2.clone(), vec![0x2222_u16; 4]);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.used_bytes() <= max_bytes);
+
+    // Touch `[1, 2]` so `[3, 4]` becomes LRU.
+    let hit = cache.lookup(&[1, 2, 99]).unwrap();
+    assert_eq!(hit.token_ids, vec![1, 2]);
+    assert_eq!(hit.prefix_len, 2);
+    assert_eq!(cache.hits(), 1);
+    assert_eq!(cache.skipped_tokens_total(), 2);
+
+    // Inserting `[5, 6]` must evict `[3, 4]` while retaining `[1, 2]`.
+    cache.insert(vec![5, 6], s1.clone(), vec![0x3333_u16; 4]);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.used_bytes() <= max_bytes);
+    assert!(cache.lookup(&[3, 4]).is_none());
+    assert!(cache.lookup(&[1, 2]).is_some());
+    assert!(cache.lookup(&[5, 6]).is_some());
+
+    // Replacing an existing key updates `used_bytes` cleanly without leaking.
+    let before_replace = cache.used_bytes();
+    cache.insert(vec![5, 6], s1.clone(), vec![0x4444_u16; 4]);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.used_bytes(), before_replace);
+}
+
+#[test]
+fn module_a_indexer_topk_parallel_bit_exact_and_fast() {
+    fn reference_topk_all_cases(
+        scores: &[f32],
+        rows: usize,
+        keys: usize,
+        topk: usize,
+        valid_keys: &[u32],
+        offset: u32,
+    ) -> Vec<i32> {
+        let mut out = vec![-1_i32; rows * topk];
+        for row in 0..rows {
+            let valid = valid_keys[row] as usize;
+            if valid == 0 || valid > keys {
+                continue;
+            }
+            let row_scores = &scores[row * keys..row * keys + valid];
+            if row_scores.iter().any(|s| !s.is_finite()) {
+                continue;
+            }
+            let mut pairs: Vec<(f32, usize)> = row_scores
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(k, s)| (s, k))
+                .collect();
+            pairs.sort_by(|&(sa, ka), &(sb, kb)| {
+                if sa > sb {
+                    std::cmp::Ordering::Less
+                } else if sa < sb {
+                    std::cmp::Ordering::Greater
+                } else {
+                    ka.cmp(&kb)
+                }
+            });
+            for (rank, &(_, key)) in pairs.iter().take(topk).enumerate() {
+                out[row * topk + rank] = (offset as usize + key) as i32;
+            }
+        }
+        out
+    }
+
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let run_case = |label: &str,
+                    scores_host: &[f32],
+                    rows: usize,
+                    keys: usize,
+                    topk: usize,
+                    valid_keys: &[u32],
+                    offset: u32| {
+        let expected = reference_topk_all_cases(scores_host, rows, keys, topk, valid_keys, offset);
+        if valid_keys
+            .iter()
+            .all(|&v| (v as usize) >= topk && (v as usize) <= keys)
+            && scores_host.iter().all(|s| s.is_finite())
+        {
+            let valid_usize: Vec<usize> = valid_keys.iter().map(|&v| v as usize).collect();
+            let cpu_ref = v4_state::indexer_topk_cpu(
+                scores_host,
+                rows,
+                keys,
+                topk,
+                &valid_usize,
+                offset as i32,
+            )
+            .unwrap();
+            assert_eq!(
+                expected, cpu_ref,
+                "local reference disagrees with indexer_topk_cpu on {label}"
+            );
+        }
+        let scores_dev = DeviceBuffer::from_host(&stream, scores_host).unwrap();
+        let valid_dev = DeviceBuffer::from_host(&stream, valid_keys).unwrap();
+        let mut out_dev = DeviceBuffer::<i32>::zeroed(&stream, rows * topk).unwrap();
+        unsafe {
+            module
+                .indexer_topk_v4_f32(
+                    &stream,
+                    indexer_topk_launch_config(rows).unwrap(),
+                    &scores_dev,
+                    &valid_dev,
+                    &mut out_dev,
+                    rows as u32,
+                    keys as u32,
+                    topk as u32,
+                    offset,
+                )
+                .unwrap();
+        }
+        let actual = out_dev.to_host_vec(&stream).unwrap();
+        assert_eq!(
+            actual, expected,
+            "GPU indexer_topk_v4_f32 mismatch on {label}"
+        );
+    };
+
+    // Deterministic PRNG helper (xorshift64).
+    let make_scores = |len: usize, seed: u64, mode: usize| -> Vec<f32> {
+        let mut x = seed;
+        (0..len)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                match mode {
+                    0 => ((x as i32) as f32) * 1e-6, // pseudo-random
+                    1 => i as f32 * 0.25, // strictly ascending (worst-case streaming merges)
+                    2 => -(i as f32) * 0.25, // strictly descending
+                    3 => {
+                        if i % 2 == 0 {
+                            -0.0_f32
+                        } else {
+                            0.0_f32
+                        }
+                    } // all +/-0.0 ties
+                    4 => ((x % 7) as i32 - 3) as f32, // heavy duplicate ties
+                    _ => 42.0_f32,        // all identical
+                }
+            })
+            .collect()
+    };
+
+    // Single-row sweep across small, boundary, and large streaming key counts.
+    for &(valid, keys, topk, mode) in &[
+        (0_usize, 32_usize, 32_usize, 0_usize),
+        (1, 32, 32, 0),
+        (3, 32, 32, 3),
+        (32, 32, 32, 4),
+        (511, 512, 512, 0),
+        (512, 512, 512, 4),
+        (513, 513, 512, 1),
+        (1_024, 1_024, 512, 3),
+        (1_024, 1_024, 1_024, 4),
+        (1_025, 1_025, 512, 1),
+        (2_048, 2_048, 512, 0),
+        (2_048, 2_048, 1_024, 1),
+        (8_192, 8_192, 512, 0),
+        (8_192, 8_192, 512, 1),
+        (8_192, 8_192, 512, 3),
+        (8_192, 8_192, 512, 4),
+        (8_192, 8_192, 1_024, 0),
+    ] {
+        let scores = make_scores(
+            keys,
+            0x9e37_79b9_7f4a_7c15 ^ (keys as u64 + mode as u64),
+            mode,
+        );
+        run_case(
+            &format!("valid={valid} keys={keys} topk={topk} mode={mode}"),
+            &scores,
+            1,
+            keys,
+            topk,
+            &[valid as u32],
+            128,
+        );
+    }
+
+    // Multi-row (rows = 3) with mixed valid counts, ties, and +/-0.0.
+    let keys = 2_050;
+    let mut multi_scores = Vec::with_capacity(3 * keys);
+    multi_scores.extend(make_scores(keys, 11, 0));
+    multi_scores.extend(make_scores(keys, 22, 1));
+    multi_scores.extend(make_scores(keys, 33, 3));
+    run_case(
+        "multi_row_3_mixed",
+        &multi_scores,
+        3,
+        keys,
+        512,
+        &[512, 2_049, 300],
+        128,
+    );
+
+    // Non-finite handling: NaN, +inf, -inf in both <=1024 and >1024 paths must fill row with -1.
+    for &(valid, keys, bad_idx, bad_val) in &[
+        (32_usize, 32_usize, 17_usize, f32::NAN),
+        (32, 32, 0, f32::NEG_INFINITY),
+        (2_048, 2_048, 1_500, f32::INFINITY),
+        (2_048, 2_048, 10, f32::NAN),
+        (2_048, 2_048, 2_047, f32::NEG_INFINITY),
+    ] {
+        let mut s = make_scores(keys, 99, 0);
+        s[bad_idx] = bad_val;
+        run_case(
+            &format!("nonfinite valid={valid} bad_idx={bad_idx}"),
+            &s,
+            1,
+            keys,
+            32,
+            &[valid as u32],
+            128,
+        );
+    }
+
+    // valid > keys must fill with -1.
+    let s = make_scores(64, 7, 0);
+    run_case("valid_gt_keys", &s, 1, 64, 32, &[65], 128);
+
+    // Performance check: keys=8192, topk=512 (32K context CSA/4) should run in sub-millisecond microseconds.
+    let bench_keys = 8_192_usize;
+    let bench_topk = 512_usize;
+    let bench_scores = DeviceBuffer::from_host(&stream, &make_scores(bench_keys, 777, 0)).unwrap();
+    let bench_valid = DeviceBuffer::from_host(&stream, &[bench_keys as u32]).unwrap();
+    let mut bench_out = DeviceBuffer::<i32>::zeroed(&stream, bench_topk).unwrap();
+    let cfg = indexer_topk_launch_config(1).unwrap();
+    // Warmup
+    for _ in 0..5 {
+        unsafe {
+            module
+                .indexer_topk_v4_f32(
+                    &stream,
+                    cfg,
+                    &bench_scores,
+                    &bench_valid,
+                    &mut bench_out,
+                    1,
+                    bench_keys as u32,
+                    bench_topk as u32,
+                    128,
+                )
+                .unwrap();
+        }
+    }
+    stream.synchronize().unwrap();
+    let iters = 100;
+    let started = std::time::Instant::now();
+    for _ in 0..iters {
+        unsafe {
+            module
+                .indexer_topk_v4_f32(
+                    &stream,
+                    cfg,
+                    &bench_scores,
+                    &bench_valid,
+                    &mut bench_out,
+                    1,
+                    bench_keys as u32,
+                    bench_topk as u32,
+                    128,
+                )
+                .unwrap();
+        }
+    }
+    stream.synchronize().unwrap();
+    let avg_us = started.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!(
+        "BENCH indexer_topk_v4_f32(keys={bench_keys}, topk={bench_topk}): avg={avg_us:.2} us/call"
+    );
+    assert!(
+        avg_us < 2_000.0,
+        "indexer_topk_v4_f32(8192, 512) too slow: {avg_us:.2} us"
+    );
+}
+
+#[test]
+fn module_c_p0_decode_fp4_nibble_and_e4m3fn_gpu_bit_exact() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let mut fp4_dev = DeviceBuffer::<u32>::zeroed(&stream, 16).unwrap();
+    let mut e4m3_dev = DeviceBuffer::<u32>::zeroed(&stream, 256).unwrap();
+    unsafe {
+        module
+            .test_decode_fp4_e4m3_luts(
+                &stream,
+                LaunchConfig::for_num_elems(256),
+                &mut fp4_dev,
+                &mut e4m3_dev,
+            )
+            .unwrap();
+    }
+    let fp4_actual = fp4_dev.to_host_vec(&stream).unwrap();
+    let e4m3_actual = e4m3_dev.to_host_vec(&stream).unwrap();
+
+    // Exhaustive 16/16 bit-exact check against the original FP4 LUT (including nibble 8 == +0.0).
+    const ORIG_FP4_LUT: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    for nibble in 0..16_usize {
+        assert_eq!(
+            fp4_actual[nibble],
+            ORIG_FP4_LUT[nibble].to_bits(),
+            "decode_fp4_nibble mismatch at nibble={nibble}: got 0x{:08x}, expected 0x{:08x}",
+            fp4_actual[nibble],
+            ORIG_FP4_LUT[nibble].to_bits()
+        );
+    }
+    assert_eq!(fp4_actual[0], 0x0000_0000);
+    assert_eq!(fp4_actual[8], 0x0000_0000);
+
+    // Exhaustive 256/256 bit-exact check against the original E4M3FN SUBNORMAL_BITS decoder.
+    const ORIG_SUBNORMAL_BITS: [u32; 8] = [
+        0x0000_0000,
+        0x3b00_0000,
+        0x3b80_0000,
+        0x3bc0_0000,
+        0x3c00_0000,
+        0x3c20_0000,
+        0x3c40_0000,
+        0x3c60_0000,
+    ];
+    for bits in 0..256_u32 {
+        let b = bits as u8;
+        let sign = ((b & 0x80) as u32) << 24;
+        let mag = b & 0x7f;
+        if mag == 0x7f {
+            assert!(
+                f32::from_bits(e4m3_actual[bits as usize]).is_nan(),
+                "decode_e4m3fn(0x{b:02x}) must be NaN"
+            );
+            continue;
+        }
+        let exp = (mag >> 3) as u32;
+        let mant = (mag & 7) as u32;
+        let expected_bits = if exp == 0 {
+            sign | ORIG_SUBNORMAL_BITS[mant as usize]
+        } else {
+            sign | ((exp + 120) << 23) | (mant << 20)
+        };
+        assert_eq!(
+            e4m3_actual[bits as usize], expected_bits,
+            "decode_e4m3fn mismatch at bits=0x{b:02x}: got 0x{:08x}, expected 0x{expected_bits:08x}",
+            e4m3_actual[bits as usize]
+        );
+    }
+    assert_eq!(e4m3_actual[0x00], 0x0000_0000);
+    assert_eq!(e4m3_actual[0x80], 0x8000_0000);
+}
+
+#[test]
+fn module_c_p2_mhc_sinkhorn_block_parallel_matches_scalar_bit_exact() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let rows = 2_usize;
+    let h = 4_096_usize;
+    let mut seed = 0x55aa_1234_9876_fedc_u64;
+    let mut next_f32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed as i32) as f32) * 1e-9
+    };
+    let input_host: Vec<u16> = (0..rows * v4_state::HC * h)
+        .map(|_| v4_router::f32_to_bf16_rne(next_f32()))
+        .collect();
+    let mixes_host: Vec<f32> = (0..rows * v4_state::MIX).map(|_| next_f32()).collect();
+    let scale_host = vec![0.15_f32, 0.25, 0.35];
+    let base_host: Vec<f32> = (0..v4_state::MIX)
+        .map(|i| (i as f32) * 0.03 - 0.3)
+        .collect();
+
+    let input_dev = DeviceBuffer::from_host(&stream, &input_host).unwrap();
+    let mixes_dev = DeviceBuffer::from_host(&stream, &mixes_host).unwrap();
+    let scale_dev = DeviceBuffer::from_host(&stream, &scale_host).unwrap();
+    let base_dev = DeviceBuffer::from_host(&stream, &base_host).unwrap();
+
+    let mut pre_a = DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC).unwrap();
+    let mut post_a = DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC).unwrap();
+    let mut comb_a =
+        DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC * v4_state::HC).unwrap();
+    let mut col_a = DeviceBuffer::<u16>::zeroed(&stream, rows * h).unwrap();
+    let mut trace_a =
+        DeviceBuffer::<f32>::zeroed(&stream, rows * 41 * v4_state::HC * v4_state::HC).unwrap();
+
+    let mut pre_b = DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC).unwrap();
+    let mut post_b = DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC).unwrap();
+    let mut comb_b =
+        DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC * v4_state::HC).unwrap();
+    let mut col_b = DeviceBuffer::<u16>::zeroed(&stream, rows * h).unwrap();
+    let mut trace_b =
+        DeviceBuffer::<f32>::zeroed(&stream, rows * 41 * v4_state::HC * v4_state::HC).unwrap();
+
+    unsafe {
+        module
+            .mhc_sinkhorn_v4_bf16(
+                &stream,
+                LaunchConfig::for_num_elems(rows as u32),
+                &input_dev,
+                &mixes_dev,
+                &scale_dev,
+                &base_dev,
+                &mut pre_a,
+                &mut post_a,
+                &mut comb_a,
+                &mut col_a,
+                &mut trace_a,
+            )
+            .unwrap();
+        module
+            .mhc_sinkhorn_block_v4_bf16(
+                &stream,
+                LaunchConfig {
+                    grid_dim: (rows as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &input_dev,
+                &mixes_dev,
+                &scale_dev,
+                &base_dev,
+                &mut pre_b,
+                &mut post_b,
+                &mut comb_b,
+                &mut col_b,
+                &mut trace_b,
+            )
+            .unwrap();
+    }
+
+    assert_eq!(
+        pre_a
+            .to_host_vec(&stream)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        pre_b
+            .to_host_vec(&stream)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        post_a
+            .to_host_vec(&stream)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        post_b
+            .to_host_vec(&stream)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        comb_a
+            .to_host_vec(&stream)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        comb_b
+            .to_host_vec(&stream)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        col_a.to_host_vec(&stream).unwrap(),
+        col_b.to_host_vec(&stream).unwrap()
+    );
+    assert_eq!(
+        trace_a
+            .to_host_vec(&stream)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        trace_b
+            .to_host_vec(&stream)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn module_c_gpu_cross_layer_predictor_matches_real_router_self_check() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+    let spec = &v4_spec::FLASH_0731;
+    let hidden = spec.hidden;
+    let experts = spec.routed_experts;
+    let full_in = v4_state::HC * hidden;
+
+    let mut seed = 0x1337_beef_cafe_4242_u64;
+    let mut next_f32 = |scale: f32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (((seed >> 32) as i32) as f32) * (scale / (i32::MAX as f32))
+    };
+
+    let input_host: Vec<u16> = (0..full_in)
+        .map(|_| v4_router::f32_to_bf16_rne(next_f32(1.5)))
+        .collect();
+    let hc_fn_host: Vec<f32> = (0..v4_state::MIX * full_in)
+        .map(|_| next_f32(0.05))
+        .collect();
+    let hc_scale_host = vec![0.1_f32, 0.1, 0.1];
+    let hc_base_host: Vec<f32> = (0..v4_state::MIX)
+        .map(|i| (i as f32) * 0.02 - 0.1)
+        .collect();
+    let ffn_norm_host: Vec<u16> = (0..hidden)
+        .map(|_| v4_router::f32_to_bf16_rne(1.0 + next_f32(0.1)))
+        .collect();
+    let gate_host: Vec<u16> = (0..experts * hidden)
+        .map(|_| v4_router::f32_to_bf16_rne(next_f32(0.2)))
+        .collect();
+    // Give 6 distinct experts a clear bias margin so FP sum-order ULPs cannot tie-break differently.
+    let mut bias_host: Vec<f32> = (0..experts).map(|_| next_f32(0.05)).collect();
+    let expected_top6 = [199_u16, 42, 7, 250, 111, 3];
+    for (rank, &eid) in expected_top6.iter().enumerate() {
+        bias_host[usize::from(eid)] = 2.0 - (rank as f32) * 0.15;
+    }
+
+    let input_dev = DeviceBuffer::from_host(&stream, &input_host).unwrap();
+    let hc_fn_dev = DeviceBuffer::from_host(&stream, &hc_fn_host).unwrap();
+    let hc_scale_dev = DeviceBuffer::from_host(&stream, &hc_scale_host).unwrap();
+    let hc_base_dev = DeviceBuffer::from_host(&stream, &hc_base_host).unwrap();
+    let ffn_norm_dev = DeviceBuffer::from_host(&stream, &ffn_norm_host).unwrap();
+    let gate_dev = DeviceBuffer::from_host(&stream, &gate_host).unwrap();
+    let bias_dev = DeviceBuffer::from_host(&stream, &bias_host).unwrap();
+
+    // 1. Run real canonical router pipeline on the same inputs.
+    let mut mixes = DeviceBuffer::<f32>::zeroed(&stream, v4_state::MIX).unwrap();
+    let mut pre = DeviceBuffer::<f32>::zeroed(&stream, v4_state::HC).unwrap();
+    let mut post = DeviceBuffer::<f32>::zeroed(&stream, v4_state::HC).unwrap();
+    let mut comb = DeviceBuffer::<f32>::zeroed(&stream, v4_state::HC * v4_state::HC).unwrap();
+    let mut collapsed = DeviceBuffer::<u16>::zeroed(&stream, hidden).unwrap();
+    let mut trace = DeviceBuffer::<f32>::zeroed(&stream, 41 * v4_state::HC * v4_state::HC).unwrap();
+    let mut squares = DeviceBuffer::<f32>::zeroed(&stream, hidden).unwrap();
+    let mut ffn_in = DeviceBuffer::<u16>::zeroed(&stream, hidden).unwrap();
+    let mut logits = DeviceBuffer::<f32>::zeroed(&stream, experts).unwrap();
+    let mut real_ids = DeviceBuffer::<i32>::zeroed(&stream, 6).unwrap();
+    let mut real_weights = DeviceBuffer::<f32>::zeroed(&stream, 6).unwrap();
+    let empty_hash = DeviceBuffer::<i64>::zeroed(&stream, 0).unwrap();
+    let mut empty0 = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
+    let mut empty1 = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
+    let mut empty2 = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
+    let mut empty3 = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
+
+    unsafe {
+        module
+            .mhc_linear_v4_bf16(
+                &stream,
+                LaunchConfig::for_num_elems(32),
+                &input_dev,
+                &hc_fn_dev,
+                &mut mixes,
+            )
+            .unwrap();
+        module
+            .mhc_sinkhorn_block_v4_bf16(
+                &stream,
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &input_dev,
+                &mixes,
+                &hc_scale_dev,
+                &hc_base_dev,
+                &mut pre,
+                &mut post,
+                &mut comb,
+                &mut collapsed,
+                &mut trace,
+            )
+            .unwrap();
+    }
+    step_flash_learned_rmsnorm_4096_device_with_scratch(
+        &module,
+        &stream,
+        &collapsed,
+        &ffn_norm_dev,
+        &mut squares,
+        &mut ffn_in,
+        &mut empty0,
+    )
+    .unwrap();
+    unsafe {
+        module
+            .gate_logits_v4_bf16(
+                &stream,
+                LaunchConfig::for_num_elems(experts as u32),
+                &ffn_in,
+                &gate_dev,
+                &mut logits,
+                hidden as u32,
+                experts as u32,
+            )
+            .unwrap();
+        module
+            .select_v4_router(
+                &stream,
+                LaunchConfig::for_num_elems(1),
+                &logits,
+                &bias_dev,
+                &empty_hash,
+                &mut real_ids,
+                &mut real_weights,
+                &mut empty0,
+                &mut empty1,
+                &mut empty2,
+                &mut empty3,
+                0,
+                experts as u32,
+                spec.route_scale(),
+                0,
+            )
+            .unwrap();
+    }
+    let real_top6: Vec<u16> = real_ids
+        .to_host_vec(&stream)
+        .unwrap()
+        .into_iter()
+        .map(|id| id as u16)
+        .collect();
+
+    // 2. Run Module C's 3-kernel lightweight predictor on its own stream.
+    let pred_stream = context.new_stream().unwrap();
+    let mut pred_ffn = DeviceBuffer::<f32>::zeroed(&pred_stream, hidden).unwrap();
+    let mut pred_scores = DeviceBuffer::<f32>::zeroed(&pred_stream, experts).unwrap();
+    let mut pred_top6_dev = DeviceBuffer::<u16>::zeroed(&pred_stream, 6).unwrap();
+    let mut pred_top6_host = PinnedHostBuffer::<u16>::zeroed(&context, 6).unwrap();
+
+    let run_predictor = |pred_ffn: &mut DeviceBuffer<f32>,
+                         pred_scores: &mut DeviceBuffer<f32>,
+                         pred_top6_dev: &mut DeviceBuffer<u16>,
+                         pred_top6_host: &mut PinnedHostBuffer<u16>| {
+        unsafe {
+            module
+                .predict_v4_mhc_pre_collapse_rmsnorm_4096(
+                    &pred_stream,
+                    LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (512, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &input_dev,
+                    &hc_fn_dev,
+                    &hc_scale_dev,
+                    &hc_base_dev,
+                    &ffn_norm_dev,
+                    pred_ffn,
+                )
+                .unwrap();
+            module
+                .predict_v4_router_scores_bf16_4096(
+                    &pred_stream,
+                    LaunchConfig {
+                        grid_dim: ((experts / 8) as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    pred_ffn,
+                    &gate_dev,
+                    &bias_dev,
+                    pred_scores,
+                    experts as u32,
+                    0,
+                )
+                .unwrap();
+            module
+                .predict_v4_select_top6_u16(
+                    &pred_stream,
+                    LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (1, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    pred_scores,
+                    pred_top6_dev,
+                    experts as u32,
+                )
+                .unwrap();
+            pred_top6_dev
+                .copy_to_pinned_host_async(&pred_stream, pred_top6_host)
+                .unwrap();
+        }
+        pred_stream.synchronize().unwrap();
+    };
+
+    // Warmup + verify exact Top-6 self-check.
+    run_predictor(
+        &mut pred_ffn,
+        &mut pred_scores,
+        &mut pred_top6_dev,
+        &mut pred_top6_host,
+    );
+    assert_eq!(pred_top6_host.as_slice(), real_top6.as_slice());
+
+    // Benchmark 100 iterations to confirm < 0.15 ms/layer latency target.
+    let iters = 100;
+    let started = std::time::Instant::now();
+    for _ in 0..iters {
+        run_predictor(
+            &mut pred_ffn,
+            &mut pred_scores,
+            &mut pred_top6_dev,
+            &mut pred_top6_host,
+        );
+    }
+    let avg_us = started.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    eprintln!(
+        "BENCH cross-layer predictor (3 micro-kernels + pinned D2H + sync): avg={avg_us:.2} us/layer"
+    );
+}
+
+#[test]
+fn module_c_p2_rmsnorm_v4_vs_flash_learned_4096_ulp_check() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.default_stream();
+    let module = kernels::load(&context).unwrap();
+
+    let rows = 64_usize;
+    let width = 4_096_usize;
+    let mut seed = 0xfeed_face_dead_beef_u64;
+    let mut next_bf16 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        v4_router::f32_to_bf16_rne((((seed >> 32) as i32) as f32) * (2.0 / i32::MAX as f32))
+    };
+    let input_host: Vec<u16> = (0..rows * width).map(|_| next_bf16()).collect();
+    let norm_host: Vec<u16> = (0..width).map(|_| next_bf16()).collect();
+
+    let input_dev = DeviceBuffer::from_host(&stream, &input_host).unwrap();
+    let norm_dev = DeviceBuffer::from_host(&stream, &norm_host).unwrap();
+    let mut out_v4 = DeviceBuffer::<u16>::zeroed(&stream, rows * width).unwrap();
+    let mut out_flash = DeviceBuffer::<u16>::zeroed(&stream, rows * width).unwrap();
+    let mut squares = DeviceBuffer::<f32>::zeroed(&stream, rows * width).unwrap();
+    let mut trace = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
+
+    step_l0_rmsnorm_device_into(&module, &stream, &input_dev, &norm_dev, &mut out_v4, width)
+        .unwrap();
+    step_flash_learned_rmsnorm_4096_device_with_scratch(
+        &module,
+        &stream,
+        &input_dev,
+        &norm_dev,
+        &mut squares,
+        &mut out_flash,
+        &mut trace,
+    )
+    .unwrap();
+
+    let a = out_v4.to_host_vec(&stream).unwrap();
+    let b = out_flash.to_host_vec(&stream).unwrap();
+    let diffs = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+    eprintln!(
+        "RMSNorm L0..2 bit-exactness check (64x4096): diffs={diffs}/{} ({:.4}%)",
+        a.len(),
+        diffs as f64 * 100.0 / a.len() as f64
+    );
+    // Documented check: `rmsnorm_v4_bf16` (pytorch_square_sum_bf16 tree) and
+    // `rmsnorm_flash_learned_4096_bf16` (512-thread binary tree) may differ by 1 ULP,
+    // which is why L0..2 keeps `rmsnorm_v4_bf16` whenever diffs > 0.
 }

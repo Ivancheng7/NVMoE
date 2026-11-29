@@ -78,7 +78,7 @@ def _engine_error(fields, message):
     engine's context. Report it the way every OpenAI-compatible server does, so clients that
     know how to compact a conversation actually get the chance to (previously the engine
     silently truncated the prompt instead, which is #401)."""
-    if fields and fields[0] == "CONTEXT_EXCEEDED":
+    if fields and fields[0] in ("CONTEXT_EXCEEDED", "CONTEXT_WINDOW_EXCEEDED"):
         limit = fields[2] if len(fields) > 2 else "the context"
         used = fields[1] if len(fields) > 1 else "?"
         return APIError(400,
@@ -1711,8 +1711,6 @@ def serve(model, host="127.0.0.1", port=8000, model_id="glm-5.2-colibri", api_ke
         raise ValueError("kv_slots must be between 1 and 16")
     if flash_base and kv_slots != 1:
         raise ValueError("DeepSeek V4 Flash-0731 local serving requires kv_slots=1")
-    if flash_base and max_tokens > 64:
-        raise ValueError("DeepSeek V4 Flash-0731 local serving currently supports at most 64 output tokens")
     if host not in ("127.0.0.1", "localhost", "::1") and not api_key:
         # (#SEC-6) Fail closed: an unauthenticated engine on a non-loopback bind exposes
         # a compute-heavy API to the network. Refuse unless explicitly overridden.
@@ -1769,7 +1767,8 @@ def main():
     parser.add_argument("--flash-base", action="store_true",
                         help="serve pinned DeepSeek-V4-Flash-0731 base weights (greedy, one slot)")
     args = parser.parse_args()
-    max_tokens = args.max_tokens if args.max_tokens is not None else (64 if args.flash_base else 1024)
+    default_max_tokens = int(os.environ.get("COLI_MAX_TOKENS", "1024"))
+    max_tokens = args.max_tokens if args.max_tokens is not None else default_max_tokens
     serve(args.model, args.host, args.port, args.model_id, args.api_key,
           args.cap,max_tokens,args.engine,cors_origins=args.cors_origin,
           max_queue=args.max_queue,queue_timeout=args.queue_timeout,kv_slots=args.kv_slots,

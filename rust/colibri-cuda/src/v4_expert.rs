@@ -82,6 +82,9 @@ pub struct RoutedExpertRangePlan {
     pub expert_id: u16,
     names: [String; 6],
     bytes: [usize; 6],
+    ranges: [crate::safetensors::FileRange; 6],
+    weights_contiguous: Option<crate::safetensors::FileRange>,
+    scales_contiguous: Option<crate::safetensors::FileRange>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -169,6 +172,7 @@ impl RoutedExpertRangePlan {
                 ],
             ),
         ];
+        let mut ranges = [crate::safetensors::FileRange { offset: 0, len: 0 }; 6];
         for (((name, bytes), (dtype, shape)), index) in
             names.iter().zip(bytes).zip(expected).zip(0_usize..)
         {
@@ -182,12 +186,89 @@ impl RoutedExpertRangePlan {
                 ))
                 .into());
             }
+            ranges[index] = shard.tensor_file_range(name, 0, info.byte_len)?;
         }
+        // Real Flash-0731 shards store (w1,w2,w3).weight contiguously and
+        // (w1,w2,w3).scale contiguously. Detect adjacency dynamically so we
+        // coalesce 6 pread syscalls into 2 while keeping non-contiguous shards safe.
+        let weights_contiguous = (ranges[0].end() == Some(ranges[2].offset)
+            && ranges[2].end() == Some(ranges[4].offset))
+        .then(|| crate::safetensors::FileRange {
+            offset: ranges[0].offset,
+            len: ranges[0].len + ranges[2].len + ranges[4].len,
+        });
+        let scales_contiguous = (ranges[1].end() == Some(ranges[3].offset)
+            && ranges[3].end() == Some(ranges[5].offset))
+        .then(|| crate::safetensors::FileRange {
+            offset: ranges[1].offset,
+            len: ranges[1].len + ranges[3].len + ranges[5].len,
+        });
         Ok(Self {
             expert_id,
             names,
             bytes,
+            ranges,
+            weights_contiguous,
+            scales_contiguous,
         })
+    }
+
+    /// Hot-path routed expert loader: coalesces contiguous (w1,w2,w3) weights and
+    /// (w1,w2,w3) scales into 2 `pread` syscalls instead of 6, and skips the
+    /// per-read 768 KiB CPU scale validation scan (checkpoint bytes are pinned).
+    pub fn read_into_coalesced_fast(
+        &self,
+        shard: &ShardFile,
+        weights_buf: &mut [u8],
+        scales_buf: &mut [u8],
+    ) -> Result<RoutedRangeReadTelemetry, Box<dyn Error>> {
+        let mode = crate::safetensors::RangeReadMode::from_stream_env()?;
+        let expected_weights = self.bytes[0] + self.bytes[2] + self.bytes[4];
+        let expected_scales = self.bytes[1] + self.bytes[3] + self.bytes[5];
+        if weights_buf.len() != expected_weights || scales_buf.len() != expected_scales {
+            return Err(ExpertError::Tensor(format!(
+                "coalesced routed lane buffer length mismatch: weights={} (exp {expected_weights}), scales={} (exp {expected_scales})",
+                weights_buf.len(),
+                scales_buf.len()
+            ))
+            .into());
+        }
+        let mut telemetry = RoutedRangeReadTelemetry::default();
+        if let Some(range) = self.weights_contiguous {
+            let read = shard.read_file_range_mode(range, weights_buf, mode)?;
+            telemetry.logical_bytes += read.logical_bytes;
+            telemetry.physical_bytes += read.physical_bytes;
+        } else {
+            let (w1, rest) = weights_buf.split_at_mut(self.bytes[0]);
+            let (w2, w3) = rest.split_at_mut(self.bytes[2]);
+            for (range, slice) in [
+                (self.ranges[0], w1),
+                (self.ranges[2], w2),
+                (self.ranges[4], w3),
+            ] {
+                let read = shard.read_file_range_mode(range, slice, mode)?;
+                telemetry.logical_bytes += read.logical_bytes;
+                telemetry.physical_bytes += read.physical_bytes;
+            }
+        }
+        if let Some(range) = self.scales_contiguous {
+            let read = shard.read_file_range_mode(range, scales_buf, mode)?;
+            telemetry.logical_bytes += read.logical_bytes;
+            telemetry.physical_bytes += read.physical_bytes;
+        } else {
+            let (s1, rest) = scales_buf.split_at_mut(self.bytes[1]);
+            let (s2, s3) = rest.split_at_mut(self.bytes[3]);
+            for (range, slice) in [
+                (self.ranges[1], s1),
+                (self.ranges[3], s2),
+                (self.ranges[5], s3),
+            ] {
+                let read = shard.read_file_range_mode(range, slice, mode)?;
+                telemetry.logical_bytes += read.logical_bytes;
+                telemetry.physical_bytes += read.physical_bytes;
+            }
+        }
+        Ok(telemetry)
     }
 
     pub fn read_into(

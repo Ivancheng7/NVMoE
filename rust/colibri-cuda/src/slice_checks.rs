@@ -696,7 +696,7 @@ pub(crate) fn run_real_v4_fp8_projection_slice_if_available(
     unsafe {
         module.quantize_v4_fp8_bf16(
             stream,
-            LaunchConfig::for_num_elems(u32::try_from(rows * blocks)?),
+            LaunchConfig::for_num_elems(u32::try_from(rows * blocks * 32)?),
             &input,
             &mut input_fp8,
             &mut input_scale,
@@ -749,7 +749,7 @@ pub(crate) fn run_real_v4_fp8_projection_slice_if_available(
         )?;
         module.quantize_v4_fp8_bf16(
             stream,
-            LaunchConfig::for_num_elems(u32::try_from(wq_b_input_scale.len())?),
+            LaunchConfig::for_num_elems(u32::try_from(wq_b_input_scale.len() * 32)?),
             &q_fixture,
             &mut wq_b_input_fp8,
             &mut wq_b_input_scale,
@@ -1248,7 +1248,7 @@ pub(crate) unsafe fn launch_v4_kv_ready(
         )?;
         module.quantize_v4_fp8_bf16(
             stream,
-            LaunchConfig::for_num_elems(u32::try_from(scales.len())?),
+            LaunchConfig::for_num_elems(u32::try_from(scales.len() * 32)?),
             rope,
             empty_fp8,
             scales,
@@ -1281,12 +1281,13 @@ pub(crate) unsafe fn launch_v4_fp8_matvec(
 ) -> Result<(), Box<dyn Error>> {
     if in_features % 128 == 0 && out_features % 8 == 0 {
         let rows = input.len() / in_features;
-        let threads = rows
+        let row_tiles = rows.div_ceil(16);
+        let threads = row_tiles
             .checked_mul(out_features / 8)
             .and_then(|tiles| tiles.checked_mul(32))
             .ok_or("FP8 MMA projection launch overflow")?;
         // SAFETY: caller provides validated FP8 buffers; the launch contains
-        // complete warps and one warp owns each 8-wide output tile.
+        // complete warps and one warp owns each 16x8 output tile.
         unsafe {
             module.matvec_v4_fp8_mma(
                 stream,
