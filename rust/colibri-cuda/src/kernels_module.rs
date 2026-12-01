@@ -37,16 +37,6 @@ mod kernels {
         }
     }
 
-    #[inline(always)]
-    fn router_sqrtsoftplus(logit: f32, score_arm: u32) -> f32 {
-        let softplus = router_softplus(logit, score_arm);
-        if score_arm != 0 {
-            router_accurate_sqrt(softplus)
-        } else {
-            sqrt_newton(softplus)
-        }
-    }
-
     /// Mirrors the positive-FP32 sqrt refinement emitted by the pinned
     /// official Flash SASS: rsqrt, two FTZ multiplies, then two FTZ FMAs.
     /// Softplus is mathematically positive; preserving zero/non-finite input
@@ -529,6 +519,43 @@ mod kernels {
         *destination = quantize_e4m3fn(bf16_to_f32(input[output_index]) / scale) * scale;
     }
 
+    #[inline(always)]
+    unsafe fn quantize_v4_activation_raw_group(
+        input: &[u16],
+        output_ptr: *mut u8,
+        scales_ptr: *mut u8,
+        group: usize,
+        lane: usize,
+    ) {
+        const BLOCK: usize = 128;
+        let start = group * BLOCK;
+        let mut amax = 0.0_f32;
+        let mut offset = lane;
+        while offset < BLOCK {
+            amax = amax.max(bf16_to_f32(input[start + offset]).abs());
+            offset += 32;
+        }
+        amax = amax.max(warp::shuffle_xor_f32(amax, 16));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 8));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 4));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 2));
+        amax = amax.max(warp::shuffle_xor_f32(amax, 1));
+        let scale = pow2_ceil(amax.max(1e-4) / 448.0);
+        // SAFETY: one complete warp owns a complete 128-value activation group;
+        // lane 0 writes the group scale and each lane owns disjoint offsets.
+        unsafe {
+            if lane == 0 {
+                *scales_ptr.add(group) = encode_e8m0_power_of_two(scale);
+            }
+            let mut offset = lane;
+            while offset < BLOCK {
+                *output_ptr.add(start + offset) =
+                    quantize_e4m3fn_bits(bf16_to_f32(input[start + offset]) / scale);
+                offset += 32;
+            }
+        }
+    }
+
     #[kernel]
     pub fn quantize_v4_activation_raw(
         input: &[u16],
@@ -547,31 +574,15 @@ mod kernels {
         {
             return;
         }
-        let start = group * BLOCK;
-        let mut amax = 0.0_f32;
-        let mut offset = lane;
-        while offset < BLOCK {
-            amax = amax.max(bf16_to_f32(input[start + offset]).abs());
-            offset += 32;
-        }
-        amax = amax.max(warp::shuffle_xor_f32(amax, 16));
-        amax = amax.max(warp::shuffle_xor_f32(amax, 8));
-        amax = amax.max(warp::shuffle_xor_f32(amax, 4));
-        amax = amax.max(warp::shuffle_xor_f32(amax, 2));
-        amax = amax.max(warp::shuffle_xor_f32(amax, 1));
-        let scale = pow2_ceil(amax.max(1e-4) / 448.0);
-        // SAFETY: one complete warp owns a complete 128-value activation group;
-        // lane 0 writes the group scale and each lane owns disjoint offsets.
+        // SAFETY: validated group and buffer lengths above.
         unsafe {
-            if lane == 0 {
-                *scales.as_mut_ptr().add(group) = encode_e8m0_power_of_two(scale);
-            }
-            let mut offset = lane;
-            while offset < BLOCK {
-                *output.as_mut_ptr().add(start + offset) =
-                    quantize_e4m3fn_bits(bf16_to_f32(input[start + offset]) / scale);
-                offset += 32;
-            }
+            quantize_v4_activation_raw_group(
+                input,
+                output.as_mut_ptr(),
+                scales.as_mut_ptr(),
+                group,
+                lane,
+            );
         }
     }
 
@@ -731,6 +742,7 @@ mod kernels {
     }
 
     /// Streamed BF16 output-head GEMV: one warp owns one vocabulary row.
+    #[cfg(test)]
     #[kernel]
     pub fn matvec_bf16_streamed(
         input: &[u16],
@@ -1310,6 +1322,56 @@ mod kernels {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_scores_v4_core(
+        q: &[f32],
+        kv_f32: &[f32],
+        kv_bf16: &[u16],
+        weights: &[f32],
+        scores_len: usize,
+        output: usize,
+        rows: u32,
+        heads: u32,
+        head_dim: u32,
+        keys: u32,
+        kv_is_bf16: bool,
+    ) -> Option<f32> {
+        let rows = rows as usize;
+        let heads = heads as usize;
+        let head_dim = head_dim as usize;
+        let keys = keys as usize;
+        let kv_len = if kv_is_bf16 { kv_bf16.len() } else { kv_f32.len() };
+        if rows == 0
+            || heads == 0
+            || head_dim == 0
+            || keys == 0
+            || q.len() != rows * heads * head_dim
+            || kv_len < keys * head_dim
+            || weights.len() != rows * heads
+            || scores_len < rows * keys
+            || output >= rows * keys
+        {
+            return None;
+        }
+        let row = output / keys;
+        let key = output % keys;
+        let mut score = 0.0_f32;
+        for head in 0..heads {
+            let mut dot = 0.0_f32;
+            for dimension in 0..head_dim {
+                let kv_val = if kv_is_bf16 {
+                    bf16_to_f32(kv_bf16[key * head_dim + dimension])
+                } else {
+                    kv_f32[key * head_dim + dimension]
+                };
+                dot += q[(row * heads + head) * head_dim + dimension] * kv_val;
+            }
+            score += dot.max(0.0) * weights[row * heads + head];
+        }
+        Some(score)
+    }
+
     /// CSA indexer scoring after its q/kv projections, rotation, FP4
     /// simulation, and per-head weight projection.
     #[kernel]
@@ -1324,34 +1386,21 @@ mod kernels {
         keys: u32,
     ) {
         let index = thread::index_1d();
-        let output = index.get() as usize;
-        let rows = rows as usize;
-        let heads = heads as usize;
-        let head_dim = head_dim as usize;
-        let keys = keys as usize;
-        if rows == 0
-            || heads == 0
-            || head_dim == 0
-            || keys == 0
-            || q.len() != rows * heads * head_dim
-            || kv.len() < keys * head_dim
-            || weights.len() != rows * heads
-            || scores.len() < rows * keys
-            || output >= rows * keys
-        {
+        let Some(score) = indexer_scores_v4_core(
+            q,
+            kv,
+            &[],
+            weights,
+            scores.len(),
+            index.get(),
+            rows,
+            heads,
+            head_dim,
+            keys,
+            false,
+        ) else {
             return;
-        }
-        let row = output / keys;
-        let key = output % keys;
-        let mut score = 0.0_f32;
-        for head in 0..heads {
-            let mut dot = 0.0_f32;
-            for dimension in 0..head_dim {
-                dot +=
-                    q[(row * heads + head) * head_dim + dimension] * kv[key * head_dim + dimension];
-            }
-            score += dot.max(0.0) * weights[row * heads + head];
-        }
+        };
         if let Some(destination) = scores.get_mut(index) {
             *destination = score;
         }
@@ -1371,34 +1420,21 @@ mod kernels {
         keys: u32,
     ) {
         let index = thread::index_1d();
-        let output = index.get() as usize;
-        let rows = rows as usize;
-        let heads = heads as usize;
-        let head_dim = head_dim as usize;
-        let keys = keys as usize;
-        if rows == 0
-            || heads == 0
-            || head_dim == 0
-            || keys == 0
-            || q.len() != rows * heads * head_dim
-            || kv_bf16.len() < keys * head_dim
-            || weights.len() != rows * heads
-            || scores.len() < rows * keys
-            || output >= rows * keys
-        {
+        let Some(score) = indexer_scores_v4_core(
+            q,
+            &[],
+            kv_bf16,
+            weights,
+            scores.len(),
+            index.get(),
+            rows,
+            heads,
+            head_dim,
+            keys,
+            true,
+        ) else {
             return;
-        }
-        let row = output / keys;
-        let key = output % keys;
-        let mut score = 0.0_f32;
-        for head in 0..heads {
-            let mut dot = 0.0_f32;
-            for dimension in 0..head_dim {
-                dot += q[(row * heads + head) * head_dim + dimension]
-                    * bf16_to_f32(kv_bf16[key * head_dim + dimension]);
-            }
-            score += dot.max(0.0) * weights[row * heads + head];
-        }
+        };
         if let Some(destination) = scores.get_mut(index) {
             *destination = score;
         }
@@ -1869,46 +1905,23 @@ mod kernels {
         (b0, b1, b2, b3)
     }
 
-    /// Vectorized bit-exact Flash FP4 block32 GEMV/GEMM: 8 lanes per 32-K block
-    /// (4 blocks = 128 K per warp iteration), coalesced u32 input + u16 packed
-    /// weight loads, and 4-row tiling when `rows > 1` so weights are loaded and
-    /// decoded once per 4 rows.
-    #[kernel]
-    pub fn matvec_v4_fp4_block32(
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn matvec_v4_fp4_block32_warp(
         input: &[u8],
         input_scales: &[u8],
         packed: &[u8],
         scales: &[u8],
-        mut output: DisjointSlice<u16>,
-        in_features: u32,
-        out_features: u32,
+        output_ptr: *mut u16,
+        rows: usize,
+        in_features: usize,
+        out_features: usize,
+        warp_index: usize,
+        lane: usize,
     ) {
         const WEIGHT_BLOCK: usize = 32;
         const ACTIVATION_BLOCK: usize = 128;
         const ROW_TILE: usize = 4;
-        let thread_index = thread::index_1d().get() as usize;
-        let warp_index = thread_index / 32;
-        let lane = warp::lane_id() as usize;
-        let in_features = in_features as usize;
-        let out_features = out_features as usize;
-        if in_features == 0
-            || !in_features.is_multiple_of(ACTIVATION_BLOCK)
-            || out_features == 0
-            || !input.len().is_multiple_of(in_features)
-        {
-            return;
-        }
-        let rows = input.len() / in_features;
-        let row_tiles = rows.div_ceil(ROW_TILE);
-        if rows == 0
-            || output.len() != rows * out_features
-            || input_scales.len() != input.len() / ACTIVATION_BLOCK
-            || packed.len() != out_features * in_features / 2
-            || scales.len() != out_features * in_features / WEIGHT_BLOCK
-            || warp_index >= row_tiles * out_features
-        {
-            return;
-        }
         let row_base = (warp_index / out_features) * ROW_TILE;
         let output_row = warp_index % out_features;
         let act_blocks = in_features / ACTIVATION_BLOCK;
@@ -1947,8 +1960,7 @@ mod kernels {
             }
             if lane == 0 {
                 unsafe {
-                    *output.as_mut_ptr().add(row_base * out_features + output_row) =
-                        f32_to_bf16_rne(acc);
+                    *output_ptr.add(row_base * out_features + output_row) = f32_to_bf16_rne(acc);
                 }
             }
             return;
@@ -2020,21 +2032,85 @@ mod kernels {
         }
         if lane == 0 {
             unsafe {
-                *output.as_mut_ptr().add(r0 * out_features + output_row) = f32_to_bf16_rne(acc0);
+                *output_ptr.add(r0 * out_features + output_row) = f32_to_bf16_rne(acc0);
                 if tile_rows > 1 {
-                    *output.as_mut_ptr().add(r1 * out_features + output_row) =
-                        f32_to_bf16_rne(acc1);
+                    *output_ptr.add(r1 * out_features + output_row) = f32_to_bf16_rne(acc1);
                 }
                 if tile_rows > 2 {
-                    *output.as_mut_ptr().add(r2 * out_features + output_row) =
-                        f32_to_bf16_rne(acc2);
+                    *output_ptr.add(r2 * out_features + output_row) = f32_to_bf16_rne(acc2);
                 }
                 if tile_rows > 3 {
-                    *output.as_mut_ptr().add(r3 * out_features + output_row) =
-                        f32_to_bf16_rne(acc3);
+                    *output_ptr.add(r3 * out_features + output_row) = f32_to_bf16_rne(acc3);
                 }
             }
         }
+    }
+
+    /// Vectorized bit-exact Flash FP4 block32 GEMV/GEMM: 8 lanes per 32-K block
+    /// (4 blocks = 128 K per warp iteration), coalesced u32 input + u16 packed
+    /// weight loads, and 4-row tiling when `rows > 1` so weights are loaded and
+    /// decoded once per 4 rows.
+    #[kernel]
+    pub fn matvec_v4_fp4_block32(
+        input: &[u8],
+        input_scales: &[u8],
+        packed: &[u8],
+        scales: &[u8],
+        mut output: DisjointSlice<u16>,
+        in_features: u32,
+        out_features: u32,
+    ) {
+        const WEIGHT_BLOCK: usize = 32;
+        const ACTIVATION_BLOCK: usize = 128;
+        const ROW_TILE: usize = 4;
+        let thread_index = thread::index_1d().get() as usize;
+        let warp_index = thread_index / 32;
+        let lane = warp::lane_id() as usize;
+        let in_features = in_features as usize;
+        let out_features = out_features as usize;
+        if in_features == 0
+            || !in_features.is_multiple_of(ACTIVATION_BLOCK)
+            || out_features == 0
+            || !input.len().is_multiple_of(in_features)
+        {
+            return;
+        }
+        let rows = input.len() / in_features;
+        let row_tiles = rows.div_ceil(ROW_TILE);
+        if rows == 0
+            || output.len() != rows * out_features
+            || input_scales.len() != input.len() / ACTIVATION_BLOCK
+            || packed.len() != out_features * in_features / 2
+            || scales.len() != out_features * in_features / WEIGHT_BLOCK
+            || warp_index >= row_tiles * out_features
+        {
+            return;
+        }
+        // SAFETY: all slice dimensions and warp bounds validated above.
+        unsafe {
+            matvec_v4_fp4_block32_warp(
+                input,
+                input_scales,
+                packed,
+                scales,
+                output.as_mut_ptr(),
+                rows,
+                in_features,
+                out_features,
+                warp_index,
+                lane,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn swiglu_route_elem_bf16(gate_bits: u16, up_bits: u16, route_weight: f32) -> u16 {
+        let gate = bf16_to_f32(gate_bits).min(10.0);
+        // Match `swiglu_route_bf16` PTX `max.f32`/`min.f32` semantics without
+        // introducing `core::f32::clamp`'s panic check in device codegen.
+        #[allow(clippy::manual_clamp)]
+        let up = bf16_to_f32(up_bits).max(-10.0).min(10.0);
+        f32_to_bf16_rne(gate / (1.0 + libm::expf(-gate)) * up * route_weight)
     }
 
     #[kernel]
@@ -2052,12 +2128,7 @@ mod kernels {
         if index_raw >= gate.len() || index_raw >= up.len() {
             return;
         }
-        let gate = bf16_to_f32(gate[index_raw]).min(10.0);
-        // Match `swiglu_route_bf16` PTX `max.f32`/`min.f32` semantics without
-        // introducing `core::f32::clamp`'s panic check in device codegen.
-        #[allow(clippy::manual_clamp)]
-        let up = bf16_to_f32(up[index_raw]).max(-10.0).min(10.0);
-        *value = f32_to_bf16_rne(gate / (1.0 + libm::expf(-gate)) * up * route_weight);
+        *value = swiglu_route_elem_bf16(gate[index_raw], up[index_raw], route_weight);
     }
 
     /// Capacity-aware raw FP8 activation quantizer for variable-row batched experts.
@@ -2080,29 +2151,15 @@ mod kernels {
         {
             return;
         }
-        let start = group * BLOCK;
-        let mut amax = 0.0_f32;
-        let mut offset = lane;
-        while offset < BLOCK {
-            amax = amax.max(bf16_to_f32(input[start + offset]).abs());
-            offset += 32;
-        }
-        amax = amax.max(warp::shuffle_xor_f32(amax, 16));
-        amax = amax.max(warp::shuffle_xor_f32(amax, 8));
-        amax = amax.max(warp::shuffle_xor_f32(amax, 4));
-        amax = amax.max(warp::shuffle_xor_f32(amax, 2));
-        amax = amax.max(warp::shuffle_xor_f32(amax, 1));
-        let scale = pow2_ceil(amax.max(1e-4) / 448.0);
+        // SAFETY: validated group and capacity bounds above.
         unsafe {
-            if lane == 0 {
-                *scales.as_mut_ptr().add(group) = encode_e8m0_power_of_two(scale);
-            }
-            let mut offset = lane;
-            while offset < BLOCK {
-                *output.as_mut_ptr().add(start + offset) =
-                    quantize_e4m3fn_bits(bf16_to_f32(input[start + offset]) / scale);
-                offset += 32;
-            }
+            quantize_v4_activation_raw_group(
+                input,
+                output.as_mut_ptr(),
+                scales.as_mut_ptr(),
+                group,
+                lane,
+            );
         }
     }
 
@@ -2146,129 +2203,20 @@ mod kernels {
         {
             return;
         }
-        let row_base = (warp_index / out_features) * ROW_TILE;
-        let output_row = warp_index % out_features;
-        let packed_row = output_row * (in_features / 2);
-        let scale_row = output_row * (in_features / WEIGHT_BLOCK);
-        let tile_rows = (rows - row_base).min(ROW_TILE);
-
-        if tile_rows == 1 {
-            let input_row = row_base * in_features;
-            let scale_in_row = row_base * act_blocks;
-            let mut acc = 0.0_f32;
-            for act_block in 0..act_blocks {
-                let (in4, pk2) = unsafe {
-                    let in4 = *(input.as_ptr().add(input_row + act_block * 128 + lane * 4)
-                        as *const u32);
-                    let pk2 = *(packed.as_ptr().add(packed_row + act_block * 64 + lane * 2)
-                        as *const u16);
-                    (in4, pk2)
-                };
-                let w0 = decode_fp4_nibble((pk2 & 0x0f) as u8);
-                let w1 = decode_fp4_nibble(((pk2 >> 4) & 0x0f) as u8);
-                let w2 = decode_fp4_nibble(((pk2 >> 8) & 0x0f) as u8);
-                let w3 = decode_fp4_nibble(((pk2 >> 12) & 0x0f) as u8);
-                let (b0, b1, b2, b3) = reduce_fp4_block32_x4(in4, w0, w1, w2, w3);
-                if lane == 0 {
-                    let act_scale = decode_e8m0fnu(input_scales[scale_in_row + act_block]);
-                    let ws = unsafe {
-                        *(scales.as_ptr().add(scale_row + act_block * 4) as *const u32)
-                    };
-                    acc += b0 * act_scale * decode_e8m0fnu((ws & 0xff) as u8);
-                    acc += b1 * act_scale * decode_e8m0fnu(((ws >> 8) & 0xff) as u8);
-                    acc += b2 * act_scale * decode_e8m0fnu(((ws >> 16) & 0xff) as u8);
-                    acc += b3 * act_scale * decode_e8m0fnu((ws >> 24) as u8);
-                }
-            }
-            if lane == 0 {
-                unsafe {
-                    *output.as_mut_ptr().add(row_base * out_features + output_row) =
-                        f32_to_bf16_rne(acc);
-                }
-            }
-            return;
-        }
-
-        let r0 = row_base;
-        let r1 = if tile_rows > 1 { row_base + 1 } else { r0 };
-        let r2 = if tile_rows > 2 { row_base + 2 } else { r0 };
-        let r3 = if tile_rows > 3 { row_base + 3 } else { r0 };
-        let mut acc0 = 0.0_f32;
-        let mut acc1 = 0.0_f32;
-        let mut acc2 = 0.0_f32;
-        let mut acc3 = 0.0_f32;
-        for act_block in 0..act_blocks {
-            let pk2 = unsafe {
-                *(packed.as_ptr().add(packed_row + act_block * 64 + lane * 2) as *const u16)
-            };
-            let w0 = decode_fp4_nibble((pk2 & 0x0f) as u8);
-            let w1 = decode_fp4_nibble(((pk2 >> 4) & 0x0f) as u8);
-            let w2 = decode_fp4_nibble(((pk2 >> 8) & 0x0f) as u8);
-            let w3 = decode_fp4_nibble(((pk2 >> 12) & 0x0f) as u8);
-            let col_off = act_block * 128 + lane * 4;
-            let in0 = unsafe { *(input.as_ptr().add(r0 * in_features + col_off) as *const u32) };
-            let in1 = unsafe { *(input.as_ptr().add(r1 * in_features + col_off) as *const u32) };
-            let in2 = unsafe { *(input.as_ptr().add(r2 * in_features + col_off) as *const u32) };
-            let in3 = unsafe { *(input.as_ptr().add(r3 * in_features + col_off) as *const u32) };
-
-            let (b0_0, b1_0, b2_0, b3_0) = reduce_fp4_block32_x4(in0, w0, w1, w2, w3);
-            let (b0_1, b1_1, b2_1, b3_1) = reduce_fp4_block32_x4(in1, w0, w1, w2, w3);
-            let (b0_2, b1_2, b2_2, b3_2) = reduce_fp4_block32_x4(in2, w0, w1, w2, w3);
-            let (b0_3, b1_3, b2_3, b3_3) = reduce_fp4_block32_x4(in3, w0, w1, w2, w3);
-
-            if lane == 0 {
-                let ws =
-                    unsafe { *(scales.as_ptr().add(scale_row + act_block * 4) as *const u32) };
-                let ws0 = decode_e8m0fnu((ws & 0xff) as u8);
-                let ws1 = decode_e8m0fnu(((ws >> 8) & 0xff) as u8);
-                let ws2 = decode_e8m0fnu(((ws >> 16) & 0xff) as u8);
-                let ws3 = decode_e8m0fnu((ws >> 24) as u8);
-
-                let s0 = decode_e8m0fnu(input_scales[r0 * act_blocks + act_block]);
-                acc0 += b0_0 * s0 * ws0;
-                acc0 += b1_0 * s0 * ws1;
-                acc0 += b2_0 * s0 * ws2;
-                acc0 += b3_0 * s0 * ws3;
-
-                if tile_rows > 1 {
-                    let s1 = decode_e8m0fnu(input_scales[r1 * act_blocks + act_block]);
-                    acc1 += b0_1 * s1 * ws0;
-                    acc1 += b1_1 * s1 * ws1;
-                    acc1 += b2_1 * s1 * ws2;
-                    acc1 += b3_1 * s1 * ws3;
-                }
-                if tile_rows > 2 {
-                    let s2 = decode_e8m0fnu(input_scales[r2 * act_blocks + act_block]);
-                    acc2 += b0_2 * s2 * ws0;
-                    acc2 += b1_2 * s2 * ws1;
-                    acc2 += b2_2 * s2 * ws2;
-                    acc2 += b3_2 * s2 * ws3;
-                }
-                if tile_rows > 3 {
-                    let s3 = decode_e8m0fnu(input_scales[r3 * act_blocks + act_block]);
-                    acc3 += b0_3 * s3 * ws0;
-                    acc3 += b1_3 * s3 * ws1;
-                    acc3 += b2_3 * s3 * ws2;
-                    acc3 += b3_3 * s3 * ws3;
-                }
-            }
-        }
-        if lane == 0 {
-            unsafe {
-                *output.as_mut_ptr().add(r0 * out_features + output_row) = f32_to_bf16_rne(acc0);
-                if tile_rows > 1 {
-                    *output.as_mut_ptr().add(r1 * out_features + output_row) =
-                        f32_to_bf16_rne(acc1);
-                }
-                if tile_rows > 2 {
-                    *output.as_mut_ptr().add(r2 * out_features + output_row) =
-                        f32_to_bf16_rne(acc2);
-                }
-                if tile_rows > 3 {
-                    *output.as_mut_ptr().add(r3 * out_features + output_row) =
-                        f32_to_bf16_rne(acc3);
-                }
-            }
+        // SAFETY: all capacity dimensions and warp bounds validated above.
+        unsafe {
+            matvec_v4_fp4_block32_warp(
+                input,
+                input_scales,
+                packed,
+                scales,
+                output.as_mut_ptr(),
+                rows,
+                in_features,
+                out_features,
+                warp_index,
+                lane,
+            );
         }
     }
 
@@ -2300,24 +2248,22 @@ mod kernels {
         if row >= route_weights.len() {
             return;
         }
-        let gate = bf16_to_f32(gate[index_raw]).min(10.0);
-        // Match `swiglu_route_bf16` PTX `max.f32`/`min.f32` semantics without
-        // introducing `core::f32::clamp`'s panic check in device codegen.
-        #[allow(clippy::manual_clamp)]
-        let up = bf16_to_f32(up[index_raw]).max(-10.0).min(10.0);
-        *value = f32_to_bf16_rne(gate / (1.0 + libm::expf(-gate)) * up * route_weights[row]);
+        *value = swiglu_route_elem_bf16(gate[index_raw], up[index_raw], route_weights[row]);
+    }
+
+    #[inline(always)]
+    fn copy_bf16_to_f32_elem(input: &[u16], index_raw: usize, limit: usize, dst: &mut f32) {
+        if index_raw < limit && index_raw < input.len() {
+            *dst = bf16_to_f32(input[index_raw]);
+        }
     }
 
     #[kernel]
     pub fn bf16_to_f32_rows_n(input: &[u16], mut output: DisjointSlice<f32>, count: u32) {
         let index = thread::index_1d();
         let index_raw = index.get();
-        let count = count as usize;
-        let Some(value) = output.get_mut(index) else {
-            return;
-        };
-        if index_raw < count && index_raw < input.len() {
-            *value = bf16_to_f32(input[index_raw]);
+        if let Some(value) = output.get_mut(index) {
+            copy_bf16_to_f32_elem(input, index_raw, count as usize, value);
         }
     }
 
@@ -2512,11 +2458,8 @@ mod kernels {
     pub fn bf16_to_f32_rows(input: &[u16], mut output: DisjointSlice<f32>) {
         let index = thread::index_1d();
         let index_raw = index.get();
-        let Some(value) = output.get_mut(index) else {
-            return;
-        };
-        if index_raw < input.len() {
-            *value = bf16_to_f32(input[index_raw]);
+        if let Some(value) = output.get_mut(index) {
+            copy_bf16_to_f32_elem(input, index_raw, input.len(), value);
         }
     }
 
@@ -2531,14 +2474,6 @@ mod kernels {
 
     #[kernel]
     pub fn fill_f32(mut output: DisjointSlice<f32>, value: f32) {
-        let index = thread::index_1d().get() as usize;
-        if index < output.len() {
-            unsafe { *output.as_mut_ptr().add(index) = value };
-        }
-    }
-
-    #[kernel]
-    pub fn fill_u32(mut output: DisjointSlice<u32>, value: u32) {
         let index = thread::index_1d().get() as usize;
         if index < output.len() {
             unsafe { *output.as_mut_ptr().add(index) = value };
@@ -2590,21 +2525,7 @@ mod kernels {
         } else {
             byte >> 4
         };
-        let magnitude = match nibble & 0x07 {
-            0 => 0.0,
-            1 => 0.5,
-            2 => 1.0,
-            3 => 1.5,
-            4 => 2.0,
-            5 => 3.0,
-            6 => 4.0,
-            _ => 6.0,
-        };
-        let fp4 = if magnitude == 0.0 || nibble & 0x08 == 0 {
-            magnitude
-        } else {
-            -magnitude
-        };
+        let fp4 = decode_fp4_nibble(nibble);
         let scale = scales[row * (logical_cols / 32) + column / 32];
         // E8M0's stored exponent matches the exponent field in an f32 power of two.
         *value = fp4 * f32::from_bits((scale as u32) << 23);
@@ -3263,130 +3184,6 @@ mod kernels {
         }
     }
 
-    #[kernel]
-    pub fn mhc_pre_v4_bf16(
-        input: &[u16],
-        hc_fn: &[f32],
-        hc_scale: &[f32],
-        hc_base: &[f32],
-        mut collapsed: DisjointSlice<u16>,
-        mut post: DisjointSlice<f32>,
-        mut comb: DisjointSlice<f32>,
-    ) {
-        const HC: usize = 4;
-        const MIX: usize = 24;
-        const EPS: f32 = 1e-6;
-        const K_BLOCK: usize = 192;
-        let row = thread::index_1d().get() as usize;
-        if hc_fn.len() % (MIX * HC) != 0 {
-            return;
-        }
-        let h = hc_fn.len() / (MIX * HC);
-        if h == 0
-            || input.len() % (HC * h) != 0
-            || row >= input.len() / (HC * h)
-            || hc_scale.len() != 3
-            || hc_base.len() != MIX
-            || collapsed.len() != input.len() / HC
-            || post.len() != input.len() / h
-            || comb.len() != input.len() / (HC * h) * HC * HC
-        {
-            return;
-        }
-        let start = row * HC * h;
-        let square = pytorch_square_sum_bf16(input, start, HC * h);
-        let inv = 1.0 / sqrt_newton(square / (HC * h) as f32 + EPS);
-        let mut mixes = [0.0; MIX];
-        for out in 0..MIX {
-            let mut dot = 0.0;
-            let mut block = 0;
-            while block < HC * h {
-                let mut partial = 0.0;
-                let end = (block + K_BLOCK).min(HC * h);
-                for i in block..end {
-                    partial = cuda_device::float::fma_rn_f32(
-                        bf16_to_f32(input[start + i]),
-                        hc_fn[out * HC * h + i],
-                        partial,
-                    );
-                }
-                dot += partial;
-                block += K_BLOCK;
-            }
-            mixes[out] = dot * inv;
-        }
-        let mut pre = [0.0; HC];
-        for i in 0..HC {
-            pre[i] = 1.0 / (1.0 + libm::expf(-(mixes[i] * hc_scale[0] + hc_base[i]))) + EPS;
-            unsafe {
-                *post.as_mut_ptr().add(row * HC + i) =
-                    2.0 / (1.0 + libm::expf(-(mixes[HC + i] * hc_scale[1] + hc_base[HC + i])));
-            }
-        }
-        let base = row * HC * HC;
-        for i in 0..HC {
-            let mut max = f32::NEG_INFINITY;
-            for j in 0..HC {
-                let x = mixes[2 * HC + i * HC + j] * hc_scale[2] + hc_base[2 * HC + i * HC + j];
-                unsafe {
-                    *comb.as_mut_ptr().add(base + i * HC + j) = x;
-                }
-                max = max.max(x);
-            }
-            let mut sum = 0.0;
-            for j in 0..HC {
-                let x = libm::expf(unsafe { *comb.as_mut_ptr().add(base + i * HC + j) } - max);
-                unsafe {
-                    *comb.as_mut_ptr().add(base + i * HC + j) = x;
-                }
-                sum += x;
-            }
-            for j in 0..HC {
-                unsafe {
-                    let p = comb.as_mut_ptr().add(base + i * HC + j);
-                    *p = *p / sum + EPS;
-                }
-            }
-        }
-        for step in 0..20 {
-            for j in 0..HC {
-                let mut sum = 0.0;
-                for i in 0..HC {
-                    unsafe { sum += *comb.as_mut_ptr().add(base + i * HC + j) }
-                }
-                for i in 0..HC {
-                    unsafe {
-                        let p = comb.as_mut_ptr().add(base + i * HC + j);
-                        *p = *p / (sum + EPS)
-                    }
-                }
-            }
-            if step != 19 {
-                for i in 0..HC {
-                    let mut sum = 0.0;
-                    for j in 0..HC {
-                        unsafe { sum += *comb.as_mut_ptr().add(base + i * HC + j) }
-                    }
-                    for j in 0..HC {
-                        unsafe {
-                            let p = comb.as_mut_ptr().add(base + i * HC + j);
-                            *p = *p / (sum + EPS)
-                        }
-                    }
-                }
-            }
-        }
-        for col in 0..h {
-            let mut value = 0.0;
-            for copy in 0..HC {
-                value += pre[copy] * bf16_to_f32(input[start + copy * h + col]);
-            }
-            unsafe {
-                *collapsed.as_mut_ptr().add(row * h + col) = f32_to_bf16_rne(value);
-            }
-        }
-    }
-
     /// mHC's normalized linear stage only: [rows, 4, H] -> [rows, 24].
     #[kernel]
     pub fn mhc_linear_v4_bf16_scalar(input: &[u16], hc_fn: &[f32], mut mixes: DisjointSlice<f32>) {
@@ -3508,6 +3305,7 @@ mod kernels {
 
     /// Parity-only mHC normalization probe.  This runs after the committed
     /// scale kernel and writes no tensor consumed by inference.
+    #[cfg(test)]
     #[kernel]
     pub fn mhc_rsqrt_debug_v4(input: &[u16], mut debug: DisjointSlice<u32>) {
         const HC: usize = 4;
@@ -3540,6 +3338,150 @@ mod kernels {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn mhc_sinkhorn_row_4x4(
+        mixes: &[f32],
+        hc_scale: &[f32],
+        hc_base: &[f32],
+        pre_ptr: *mut f32,
+        post_ptr: *mut f32,
+        comb_ptr: *mut f32,
+        trace_ptr: *mut f32,
+        row: usize,
+        write_trace: bool,
+    ) -> (f32, f32, f32, f32) {
+        const HC: usize = 4;
+        const MIX: usize = 24;
+        const EPS: f32 = 1e-6;
+        let mix = row * MIX;
+        let base = row * HC * HC;
+        let trace_base = row * 41 * HC * HC;
+        let mut local_pre = [0.0_f32; HC];
+        for i in 0..HC {
+            local_pre[i] =
+                1.0 / (1.0 + libm::expf(-(mixes[mix + i] * hc_scale[0] + hc_base[i]))) + EPS;
+            // SAFETY: caller validated row-major output layouts.
+            unsafe {
+                *pre_ptr.add(row * HC + i) = local_pre[i];
+                *post_ptr.add(row * HC + i) = 2.0
+                    / (1.0 + libm::expf(-(mixes[mix + HC + i] * hc_scale[1] + hc_base[HC + i])));
+            }
+        }
+        for i in 0..HC {
+            let mut max = f32::NEG_INFINITY;
+            for j in 0..HC {
+                let value =
+                    mixes[mix + 2 * HC + i * HC + j] * hc_scale[2] + hc_base[2 * HC + i * HC + j];
+                unsafe { *comb_ptr.add(base + i * HC + j) = value }
+                max = max.max(value);
+            }
+            if write_trace {
+                for j in 0..HC {
+                    unsafe {
+                        *trace_ptr.add(trace_base + i * HC + j) =
+                            *comb_ptr.add(base + i * HC + j)
+                    }
+                }
+            }
+            let mut values = [0.0_f32; HC];
+            for (j, slot) in values.iter_mut().enumerate() {
+                let value = libm::expf(unsafe { *comb_ptr.add(base + i * HC + j) } - max);
+                unsafe { *comb_ptr.add(base + i * HC + j) = value }
+                *slot = value;
+            }
+            let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
+            for j in 0..HC {
+                unsafe {
+                    let value = comb_ptr.add(base + i * HC + j);
+                    *value = *value / sum + EPS;
+                    if write_trace {
+                        *trace_ptr.add(trace_base + HC * HC + i * HC + j) = *value;
+                    }
+                }
+            }
+        }
+        for step in 0..20 {
+            for j in 0..HC {
+                let mut values = [0.0_f32; HC];
+                for (i, slot) in values.iter_mut().enumerate() {
+                    *slot = unsafe { *comb_ptr.add(base + i * HC + j) };
+                }
+                let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
+                for i in 0..HC {
+                    unsafe {
+                        let value = comb_ptr.add(base + i * HC + j);
+                        *value /= sum + EPS;
+                    }
+                }
+            }
+            if write_trace {
+                for i in 0..HC {
+                    for j in 0..HC {
+                        unsafe {
+                            *trace_ptr
+                                .add(trace_base + (2 + step * 2) * HC * HC + i * HC + j) =
+                                *comb_ptr.add(base + i * HC + j)
+                        }
+                    }
+                }
+            }
+            if step != 19 {
+                for i in 0..HC {
+                    let mut values = [0.0_f32; HC];
+                    for (j, slot) in values.iter_mut().enumerate() {
+                        *slot = unsafe { *comb_ptr.add(base + i * HC + j) };
+                    }
+                    let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
+                    for j in 0..HC {
+                        unsafe {
+                            let value = comb_ptr.add(base + i * HC + j);
+                            *value /= sum + EPS;
+                        }
+                    }
+                }
+                if write_trace {
+                    for i in 0..HC {
+                        for j in 0..HC {
+                            unsafe {
+                                *trace_ptr
+                                    .add(trace_base + (3 + step * 2) * HC * HC + i * HC + j) =
+                                    *comb_ptr.add(base + i * HC + j)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (local_pre[0], local_pre[1], local_pre[2], local_pre[3])
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn mhc_collapse_col_bf16(
+        input: &[u16],
+        start: usize,
+        h: usize,
+        col: usize,
+        pre0: f32,
+        pre1: f32,
+        pre2: f32,
+        pre3: f32,
+    ) -> u16 {
+        // PyTorch's `torch.sum(..., dim=2)` at the pinned four-lane
+        // boundary is a source-lane serial reduction.  Keep each product
+        // and add explicitly rounded so cuda-oxide cannot contract the
+        // cross-lane TileLang tree into FMAs.
+        let p0 = cuda_device::float::mul_rn_f32(pre0, bf16_to_f32(input[start + col]));
+        let p1 = cuda_device::float::mul_rn_f32(pre1, bf16_to_f32(input[start + h + col]));
+        let p2 = cuda_device::float::mul_rn_f32(pre2, bf16_to_f32(input[start + 2 * h + col]));
+        let p3 = cuda_device::float::mul_rn_f32(pre3, bf16_to_f32(input[start + 3 * h + col]));
+        let p01 = cuda_device::float::add_rn_f32(p0, p1);
+        let p012 = cuda_device::float::add_rn_f32(p01, p2);
+        let value = cuda_device::float::add_rn_f32(p012, p3);
+        f32_to_bf16_rne(value)
+    }
+
     /// mHC's Sinkhorn/collapse stage. Trace order is logits, softmax, then
     /// every column and (except the final iteration) row normalization.
     #[kernel]
@@ -3556,7 +3498,6 @@ mod kernels {
     ) {
         const HC: usize = 4;
         const MIX: usize = 24;
-        const EPS: f32 = 1e-6;
         let row = thread::index_1d().get() as usize;
         if mixes.len() % MIX != 0 {
             return;
@@ -3578,119 +3519,23 @@ mod kernels {
             return;
         }
         let start = row * HC * h;
-        let mix = row * MIX;
-        let base = row * HC * HC;
-        let trace_base = row * 41 * HC * HC;
-        let mut local_pre = [0.0; HC];
-        for i in 0..HC {
-            local_pre[i] =
-                1.0 / (1.0 + libm::expf(-(mixes[mix + i] * hc_scale[0] + hc_base[i]))) + EPS;
-            // SAFETY: checked row-major output layouts above.
-            unsafe {
-                *pre.as_mut_ptr().add(row * HC + i) = local_pre[i];
-                *post.as_mut_ptr().add(row * HC + i) = 2.0
-                    / (1.0 + libm::expf(-(mixes[mix + HC + i] * hc_scale[1] + hc_base[HC + i])));
-            }
-        }
-        for i in 0..HC {
-            let mut max = f32::NEG_INFINITY;
-            for j in 0..HC {
-                let value =
-                    mixes[mix + 2 * HC + i * HC + j] * hc_scale[2] + hc_base[2 * HC + i * HC + j];
-                unsafe { *comb.as_mut_ptr().add(base + i * HC + j) = value }
-                max = max.max(value);
-            }
-            for j in 0..HC {
-                unsafe {
-                    *trace.as_mut_ptr().add(trace_base + i * HC + j) =
-                        *comb.as_mut_ptr().add(base + i * HC + j)
-                }
-            }
-            let mut values = [0.0; HC];
-            for j in 0..HC {
-                let value = libm::expf(unsafe { *comb.as_mut_ptr().add(base + i * HC + j) } - max);
-                unsafe { *comb.as_mut_ptr().add(base + i * HC + j) = value }
-                values[j] = value;
-            }
-            let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
-            for j in 0..HC {
-                unsafe {
-                    let value = comb.as_mut_ptr().add(base + i * HC + j);
-                    *value = *value / sum + EPS;
-                    *trace.as_mut_ptr().add(trace_base + HC * HC + i * HC + j) = *value;
-                }
-            }
-        }
-        for step in 0..20 {
-            for j in 0..HC {
-                let mut values = [0.0; HC];
-                for i in 0..HC {
-                    values[i] = unsafe { *comb.as_mut_ptr().add(base + i * HC + j) };
-                }
-                let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
-                for i in 0..HC {
-                    unsafe {
-                        let value = comb.as_mut_ptr().add(base + i * HC + j);
-                        *value = *value / (sum + EPS);
-                    }
-                }
-            }
-            for i in 0..HC {
-                for j in 0..HC {
-                    unsafe {
-                        *trace
-                            .as_mut_ptr()
-                            .add(trace_base + (2 + step * 2) * HC * HC + i * HC + j) =
-                            *comb.as_mut_ptr().add(base + i * HC + j)
-                    }
-                }
-            }
-            if step != 19 {
-                for i in 0..HC {
-                    let mut values = [0.0; HC];
-                    for j in 0..HC {
-                        values[j] = unsafe { *comb.as_mut_ptr().add(base + i * HC + j) };
-                    }
-                    let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
-                    for j in 0..HC {
-                        unsafe {
-                            let value = comb.as_mut_ptr().add(base + i * HC + j);
-                            *value = *value / (sum + EPS);
-                        }
-                    }
-                }
-                for i in 0..HC {
-                    for j in 0..HC {
-                        unsafe {
-                            *trace
-                                .as_mut_ptr()
-                                .add(trace_base + (3 + step * 2) * HC * HC + i * HC + j) =
-                                *comb.as_mut_ptr().add(base + i * HC + j)
-                        }
-                    }
-                }
-            }
-        }
+        // SAFETY: validated row-major layouts for all outputs including trace above.
+        let (pre0, pre1, pre2, pre3) = unsafe {
+            mhc_sinkhorn_row_4x4(
+                mixes,
+                hc_scale,
+                hc_base,
+                pre.as_mut_ptr(),
+                post.as_mut_ptr(),
+                comb.as_mut_ptr(),
+                trace.as_mut_ptr(),
+                row,
+                true,
+            )
+        };
         for col in 0..h {
-            // PyTorch's `torch.sum(..., dim=2)` at the pinned four-lane
-            // boundary is a source-lane serial reduction.  Keep each product
-            // and add explicitly rounded so cuda-oxide cannot contract the
-            // cross-lane TileLang tree into FMAs.
-            let p0 = cuda_device::float::mul_rn_f32(local_pre[0], bf16_to_f32(input[start + col]));
-            let p1 =
-                cuda_device::float::mul_rn_f32(local_pre[1], bf16_to_f32(input[start + h + col]));
-            let p2 = cuda_device::float::mul_rn_f32(
-                local_pre[2],
-                bf16_to_f32(input[start + 2 * h + col]),
-            );
-            let p3 = cuda_device::float::mul_rn_f32(
-                local_pre[3],
-                bf16_to_f32(input[start + 3 * h + col]),
-            );
-            let p01 = cuda_device::float::add_rn_f32(p0, p1);
-            let p012 = cuda_device::float::add_rn_f32(p01, p2);
-            let value = cuda_device::float::add_rn_f32(p012, p3);
-            unsafe { *collapsed.as_mut_ptr().add(row * h + col) = f32_to_bf16_rne(value) }
+            let value = mhc_collapse_col_bf16(input, start, h, col, pre0, pre1, pre2, pre3);
+            unsafe { *collapsed.as_mut_ptr().add(row * h + col) = value }
         }
     }
 
@@ -3813,53 +3658,9 @@ mod kernels {
         }
     }
 
-    /// Parity-only router score dump.  This never feeds routing or model state.
-    #[kernel]
-    pub fn router_post_score_v4(logits: &[f32], mut scores: DisjointSlice<f32>, score_arm: u32) {
-        let index = thread::index_1d().get() as usize;
-        if index >= logits.len() || scores.len() != logits.len() {
-            return;
-        }
-        unsafe { *scores.as_mut_ptr().add(index) = router_sqrtsoftplus(logits[index], score_arm) }
-    }
-
-    /// Parity-only selected-score trace in the already committed route order.
-    #[kernel]
-    pub fn router_selected_score_denom_v4(
-        scores: &[f32],
-        ids: &[i32],
-        mut selected_scores: DisjointSlice<f32>,
-        mut denoms: DisjointSlice<f32>,
-        experts: u32,
-    ) {
-        const TOPK: usize = 6;
-        let experts = experts as usize;
-        let row = thread::index_1d().get() as usize;
-        let start = row * experts;
-        let output_start = row * TOPK;
-        if experts == 0
-            || start + experts > scores.len()
-            || output_start + TOPK > ids.len()
-            || output_start + TOPK > selected_scores.len()
-            || row >= denoms.len()
-        {
-            return;
-        }
-        let mut denom = 0.0_f32;
-        for slot in 0..TOPK {
-            let id = ids[output_start + slot];
-            if id < 0 || id as usize >= experts {
-                return;
-            }
-            let score = scores[start + id as usize];
-            denom += score;
-            unsafe { *selected_scores.as_mut_ptr().add(output_start + slot) = score }
-        }
-        unsafe { *denoms.as_mut_ptr().add(row) = denom }
-    }
-
     /// GPU verification kernel for register-only `decode_fp4_nibble` (16 entries)
     /// and `decode_e4m3fn` (256 entries) bit-exactness checks in unit tests.
+    #[cfg(test)]
     #[kernel]
     pub fn test_decode_fp4_e4m3_luts(
         mut fp4_out: DisjointSlice<u32>,
@@ -3898,7 +3699,6 @@ mod kernels {
     ) {
         const HC: usize = 4;
         const MIX: usize = 24;
-        const EPS: f32 = 1e-6;
         static mut SHARED_PRE: SharedArray<f32, 4> = SharedArray::UNINIT;
 
         let row = thread::blockIdx_x() as usize;
@@ -3926,108 +3726,25 @@ mod kernels {
         }
         let start = row * HC * h;
         if tid == 0 {
-            let mix = row * MIX;
-            let base = row * HC * HC;
-            let trace_base = row * 41 * HC * HC;
-            let mut local_pre = [0.0_f32; HC];
-            for i in 0..HC {
-                local_pre[i] =
-                    1.0 / (1.0 + libm::expf(-(mixes[mix + i] * hc_scale[0] + hc_base[i]))) + EPS;
-                unsafe {
-                    SHARED_PRE[i] = local_pre[i];
-                    *pre.as_mut_ptr().add(row * HC + i) = local_pre[i];
-                    *post.as_mut_ptr().add(row * HC + i) = 2.0
-                        / (1.0
-                            + libm::expf(-(mixes[mix + HC + i] * hc_scale[1] + hc_base[HC + i])));
-                }
-            }
-            for i in 0..HC {
-                let mut max = f32::NEG_INFINITY;
-                for j in 0..HC {
-                    let value = mixes[mix + 2 * HC + i * HC + j] * hc_scale[2]
-                        + hc_base[2 * HC + i * HC + j];
-                    unsafe { *comb.as_mut_ptr().add(base + i * HC + j) = value }
-                    max = max.max(value);
-                }
-                if write_trace {
-                    for j in 0..HC {
-                        unsafe {
-                            *trace.as_mut_ptr().add(trace_base + i * HC + j) =
-                                *comb.as_mut_ptr().add(base + i * HC + j)
-                        }
-                    }
-                }
-                let mut values = [0.0_f32; HC];
-                for (j, slot) in values.iter_mut().enumerate() {
-                    let value =
-                        libm::expf(unsafe { *comb.as_mut_ptr().add(base + i * HC + j) } - max);
-                    unsafe { *comb.as_mut_ptr().add(base + i * HC + j) = value }
-                    *slot = value;
-                }
-                let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
-                for j in 0..HC {
-                    unsafe {
-                        let value = comb.as_mut_ptr().add(base + i * HC + j);
-                        *value = *value / sum + EPS;
-                        if write_trace {
-                            *trace.as_mut_ptr().add(trace_base + HC * HC + i * HC + j) = *value;
-                        }
-                    }
-                }
-            }
-            for step in 0..20 {
-                for j in 0..HC {
-                    let mut values = [0.0_f32; HC];
-                    for (i, slot) in values.iter_mut().enumerate() {
-                        *slot = unsafe { *comb.as_mut_ptr().add(base + i * HC + j) };
-                    }
-                    let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
-                    for i in 0..HC {
-                        unsafe {
-                            let value = comb.as_mut_ptr().add(base + i * HC + j);
-                            *value /= sum + EPS;
-                        }
-                    }
-                }
-                if write_trace {
-                    for i in 0..HC {
-                        for j in 0..HC {
-                            unsafe {
-                                *trace
-                                    .as_mut_ptr()
-                                    .add(trace_base + (2 + step * 2) * HC * HC + i * HC + j) =
-                                    *comb.as_mut_ptr().add(base + i * HC + j)
-                            }
-                        }
-                    }
-                }
-                if step != 19 {
-                    for i in 0..HC {
-                        let mut values = [0.0_f32; HC];
-                        for (j, slot) in values.iter_mut().enumerate() {
-                            *slot = unsafe { *comb.as_mut_ptr().add(base + i * HC + j) };
-                        }
-                        let sum = tilelang_sum4!(values[0], values[1], values[2], values[3]);
-                        for j in 0..HC {
-                            unsafe {
-                                let value = comb.as_mut_ptr().add(base + i * HC + j);
-                                *value /= sum + EPS;
-                            }
-                        }
-                    }
-                    if write_trace {
-                        for i in 0..HC {
-                            for j in 0..HC {
-                                unsafe {
-                                    *trace
-                                        .as_mut_ptr()
-                                        .add(trace_base + (3 + step * 2) * HC * HC + i * HC + j) =
-                                        *comb.as_mut_ptr().add(base + i * HC + j)
-                                }
-                            }
-                        }
-                    }
-                }
+            // SAFETY: validated row-major layouts above; trace is only accessed when `write_trace`.
+            let (pre0, pre1, pre2, pre3) = unsafe {
+                mhc_sinkhorn_row_4x4(
+                    mixes,
+                    hc_scale,
+                    hc_base,
+                    pre.as_mut_ptr(),
+                    post.as_mut_ptr(),
+                    comb.as_mut_ptr(),
+                    trace.as_mut_ptr(),
+                    row,
+                    write_trace,
+                )
+            };
+            unsafe {
+                SHARED_PRE[0] = pre0;
+                SHARED_PRE[1] = pre1;
+                SHARED_PRE[2] = pre2;
+                SHARED_PRE[3] = pre3;
             }
         }
         thread::sync_threads();
@@ -4037,243 +3754,9 @@ mod kernels {
         let pre3 = unsafe { SHARED_PRE[3] };
         let mut col = tid;
         while col < h {
-            let p0 = cuda_device::float::mul_rn_f32(pre0, bf16_to_f32(input[start + col]));
-            let p1 = cuda_device::float::mul_rn_f32(pre1, bf16_to_f32(input[start + h + col]));
-            let p2 = cuda_device::float::mul_rn_f32(pre2, bf16_to_f32(input[start + 2 * h + col]));
-            let p3 = cuda_device::float::mul_rn_f32(pre3, bf16_to_f32(input[start + 3 * h + col]));
-            let p01 = cuda_device::float::add_rn_f32(p0, p1);
-            let p012 = cuda_device::float::add_rn_f32(p01, p2);
-            let value = cuda_device::float::add_rn_f32(p012, p3);
-            unsafe { *collapsed.as_mut_ptr().add(row * h + col) = f32_to_bf16_rne(value) };
+            let value = mhc_collapse_col_bf16(input, start, h, col, pre0, pre1, pre2, pre3);
+            unsafe { *collapsed.as_mut_ptr().add(row * h + col) = value };
             col += 256;
-        }
-    }
-
-    /// Module C lightweight cross-layer lookahead stage 1:
-    /// Single 512-thread block computes ONLY `pre[0..4]` (skipping 20-step Sinkhorn),
-    /// collapses `[4, 4096]` BF16 -> `[4096]`, and applies `ffn_norm` into `ffn_out` (F32).
-    /// Purely speculative prefetch hint; never mutates model state.
-    #[kernel]
-    pub fn predict_v4_mhc_pre_collapse_rmsnorm_4096(
-        input: &[u16],
-        hc_fn: &[f32],
-        hc_scale: &[f32],
-        hc_base: &[f32],
-        ffn_norm: &[u16],
-        mut ffn_out: DisjointSlice<f32>,
-    ) {
-        const HIDDEN: usize = 4_096;
-        const FULL_IN: usize = 16_384;
-        const EPS: f32 = 1e-6;
-        static mut WARP_RED: SharedArray<f32, 80> = SharedArray::UNINIT;
-
-        let tid = thread::threadIdx_x() as usize;
-        let lane = warp::lane_id() as usize;
-        let warp_id = tid >> 5;
-        if tid >= 512
-            || input.len() != FULL_IN
-            || hc_fn.len() < 4 * FULL_IN
-            || hc_scale.is_empty()
-            || hc_base.len() < 4
-            || ffn_norm.len() != HIDDEN
-            || ffn_out.len() != HIDDEN
-        {
-            return;
-        }
-
-        // 1. Fused input RMS square-sum + 4-row dot product for pre[0..4].
-        let mut sq = 0.0_f32;
-        let mut d0 = 0.0_f32;
-        let mut d1 = 0.0_f32;
-        let mut d2 = 0.0_f32;
-        let mut d3 = 0.0_f32;
-        let mut idx = tid;
-        while idx < FULL_IN {
-            let x = bf16_to_f32(input[idx]);
-            sq = cuda_device::float::fma_rn_f32(x, x, sq);
-            d0 = cuda_device::float::fma_rn_f32(x, hc_fn[idx], d0);
-            d1 = cuda_device::float::fma_rn_f32(x, hc_fn[FULL_IN + idx], d1);
-            d2 = cuda_device::float::fma_rn_f32(x, hc_fn[2 * FULL_IN + idx], d2);
-            d3 = cuda_device::float::fma_rn_f32(x, hc_fn[3 * FULL_IN + idx], d3);
-            idx += 512;
-        }
-        for offset in [16_u32, 8, 4, 2, 1] {
-            sq += warp::shuffle_down_f32(sq, offset);
-            d0 += warp::shuffle_down_f32(d0, offset);
-            d1 += warp::shuffle_down_f32(d1, offset);
-            d2 += warp::shuffle_down_f32(d2, offset);
-            d3 += warp::shuffle_down_f32(d3, offset);
-        }
-        if lane == 0 {
-            unsafe {
-                WARP_RED[warp_id] = sq;
-                WARP_RED[16 + warp_id] = d0;
-                WARP_RED[32 + warp_id] = d1;
-                WARP_RED[48 + warp_id] = d2;
-                WARP_RED[64 + warp_id] = d3;
-            }
-        }
-        thread::sync_threads();
-        if warp_id == 0 {
-            let mut s_sq = if lane < 16 { unsafe { WARP_RED[lane] } } else { 0.0_f32 };
-            let mut s_d0 = if lane < 16 { unsafe { WARP_RED[16 + lane] } } else { 0.0_f32 };
-            let mut s_d1 = if lane < 16 { unsafe { WARP_RED[32 + lane] } } else { 0.0_f32 };
-            let mut s_d2 = if lane < 16 { unsafe { WARP_RED[48 + lane] } } else { 0.0_f32 };
-            let mut s_d3 = if lane < 16 { unsafe { WARP_RED[64 + lane] } } else { 0.0_f32 };
-            for offset in [16_u32, 8, 4, 2, 1] {
-                s_sq += warp::shuffle_down_f32(s_sq, offset);
-                s_d0 += warp::shuffle_down_f32(s_d0, offset);
-                s_d1 += warp::shuffle_down_f32(s_d1, offset);
-                s_d2 += warp::shuffle_down_f32(s_d2, offset);
-                s_d3 += warp::shuffle_down_f32(s_d3, offset);
-            }
-            if lane == 0 {
-                let inv = mhc_committed_rsqrt(s_sq * (1.0_f32 / FULL_IN as f32) + EPS);
-                let scale = hc_scale[0];
-                let p0 = 1.0_f32 / (1.0_f32 + unsafe { __nv_expf(-(s_d0 * inv * scale + hc_base[0])) }) + EPS;
-                let p1 = 1.0_f32 / (1.0_f32 + unsafe { __nv_expf(-(s_d1 * inv * scale + hc_base[1])) }) + EPS;
-                let p2 = 1.0_f32 / (1.0_f32 + unsafe { __nv_expf(-(s_d2 * inv * scale + hc_base[2])) }) + EPS;
-                let p3 = 1.0_f32 / (1.0_f32 + unsafe { __nv_expf(-(s_d3 * inv * scale + hc_base[3])) }) + EPS;
-                unsafe {
-                    WARP_RED[0] = p0;
-                    WARP_RED[1] = p1;
-                    WARP_RED[2] = p2;
-                    WARP_RED[3] = p3;
-                }
-            }
-        }
-        thread::sync_threads();
-
-        // 2. Parallel 4-lane collapse + RMSNorm square sum.
-        let pre0 = unsafe { WARP_RED[0] };
-        let pre1 = unsafe { WARP_RED[1] };
-        let pre2 = unsafe { WARP_RED[2] };
-        let pre3 = unsafe { WARP_RED[3] };
-        let mut norm_sq = 0.0_f32;
-        let mut col = tid;
-        while col < HIDDEN {
-            let p0 = pre0 * bf16_to_f32(input[col]);
-            let p1 = pre1 * bf16_to_f32(input[HIDDEN + col]);
-            let p2 = pre2 * bf16_to_f32(input[2 * HIDDEN + col]);
-            let p3 = pre3 * bf16_to_f32(input[3 * HIDDEN + col]);
-            let collapsed = bf16_to_f32(f32_to_bf16_rne(((p0 + p1) + p2) + p3));
-            unsafe { *ffn_out.as_mut_ptr().add(col) = collapsed };
-            norm_sq = cuda_device::float::fma_rn_f32(collapsed, collapsed, norm_sq);
-            col += 512;
-        }
-        for offset in [16_u32, 8, 4, 2, 1] {
-            norm_sq += warp::shuffle_down_f32(norm_sq, offset);
-        }
-        if lane == 0 {
-            unsafe { WARP_RED[warp_id] = norm_sq };
-        }
-        thread::sync_threads();
-        if warp_id == 0 {
-            let mut s = if lane < 16 { unsafe { WARP_RED[lane] } } else { 0.0_f32 };
-            for offset in [16_u32, 8, 4, 2, 1] {
-                s += warp::shuffle_down_f32(s, offset);
-            }
-            if lane == 0 {
-                let inv_rms = mhc_committed_rsqrt(s * (1.0_f32 / HIDDEN as f32) + EPS);
-                unsafe { WARP_RED[0] = inv_rms };
-            }
-        }
-        thread::sync_threads();
-
-        // 3. Apply ffn_norm and round to BF16-precision F32.
-        let inv_rms = unsafe { WARP_RED[0] };
-        let mut col = tid;
-        while col < HIDDEN {
-            let v = unsafe { *ffn_out.as_mut_ptr().add(col) } * inv_rms * bf16_to_f32(ffn_norm[col]);
-            unsafe { *ffn_out.as_mut_ptr().add(col) = bf16_to_f32(f32_to_bf16_rne(v)) };
-            col += 512;
-        }
-    }
-
-    /// Module C lightweight cross-layer lookahead stage 2:
-    /// One warp per expert computes `dot(ffn_in, gate[expert])` over 4096 BF16 weights
-    /// with coalesced u32 (2x BF16) loads, then `sqrtsoftplus + router_bias`.
-    #[kernel]
-    pub fn predict_v4_router_scores_bf16_4096(
-        ffn_in: &[f32],
-        gate: &[u16],
-        bias: &[f32],
-        mut scores: DisjointSlice<f32>,
-        experts: u32,
-        score_arm: u32,
-    ) {
-        const HIDDEN: usize = 4_096;
-        let experts = experts as usize;
-        let tid = thread::index_1d().get() as usize;
-        let expert = tid >> 5;
-        let lane = warp::lane_id() as usize;
-        if expert >= experts
-            || ffn_in.len() != HIDDEN
-            || gate.len() != experts * HIDDEN
-            || bias.len() != experts
-            || scores.len() != experts
-        {
-            return;
-        }
-        let row_base = expert * HIDDEN;
-        let mut acc = 0.0_f32;
-        let mut k = lane * 2;
-        while k < HIDDEN {
-            // SAFETY: HIDDEN=4096 is even, k is even, and CUDA allocations are 256B aligned.
-            let pair = unsafe { *(gate.as_ptr().add(row_base + k) as *const u32) };
-            let w0 = f32::from_bits((pair & 0xffff) << 16);
-            let w1 = f32::from_bits(pair & 0xffff_0000);
-            acc = cuda_device::float::fma_rn_f32(ffn_in[k], w0, acc);
-            acc = cuda_device::float::fma_rn_f32(ffn_in[k + 1], w1, acc);
-            k += 64;
-        }
-        acc += warp::shuffle_xor_f32(acc, 16);
-        acc += warp::shuffle_xor_f32(acc, 8);
-        acc += warp::shuffle_xor_f32(acc, 4);
-        acc += warp::shuffle_xor_f32(acc, 2);
-        acc += warp::shuffle_xor_f32(acc, 1);
-        if lane == 0 {
-            let score = router_sqrtsoftplus(acc, score_arm) + bias[expert];
-            unsafe { *scores.as_mut_ptr().add(expert) = score };
-        }
-    }
-
-    /// Module C lightweight cross-layer lookahead stage 3:
-    /// Single-thread exact Top-6 selection over `scores[0..experts]` into 6 `u16` IDs.
-    #[kernel]
-    pub fn predict_v4_select_top6_u16(
-        scores: &[f32],
-        mut out_ids: DisjointSlice<u16>,
-        experts: u32,
-    ) {
-        const TOPK: usize = 6;
-        if thread::index_1d().get() != 0 {
-            return;
-        }
-        let experts = experts as usize;
-        if experts < TOPK || scores.len() < experts || out_ids.len() < TOPK {
-            return;
-        }
-        let mut best_scores = [f32::NEG_INFINITY; TOPK];
-        let mut best_ids = [0_u16; TOPK];
-        for (expert, &candidate) in scores.iter().enumerate().take(experts) {
-            let mut slot = 0;
-            while slot < TOPK && candidate <= best_scores[slot] {
-                slot += 1;
-            }
-            if slot < TOPK {
-                let mut tail = TOPK - 1;
-                while tail > slot {
-                    best_scores[tail] = best_scores[tail - 1];
-                    best_ids[tail] = best_ids[tail - 1];
-                    tail -= 1;
-                }
-                best_scores[slot] = candidate;
-                best_ids[slot] = expert as u16;
-            }
-        }
-        for (slot, &best_id) in best_ids.iter().enumerate() {
-            unsafe { *out_ids.as_mut_ptr().add(slot) = best_id };
         }
     }
 }

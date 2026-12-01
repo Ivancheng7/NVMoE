@@ -1,10 +1,5 @@
 use super::*;
 
-/// Byte footprint of a single Flash-0731 routed expert's FP4 weights + E8M0 scales
-/// (`w1`, `w1_scale`, `w2`, `w2_scale`, `w3`, `w3_scale` = 13,369,344 B = 12.75 MiB).
-#[allow(dead_code)]
-pub(crate) const FLASH_EXPERT_VRAM_SLOT_BYTES: usize = 13_369_344;
-
 /// Exact device byte footprint of one routed expert's 6 weight/scale tensors for `spec`.
 pub(crate) fn routed_expert_vram_slot_bytes(spec: &v4_spec::V4Spec) -> usize {
     let [w1, w1s, w2, w2s, w3, w3s] = routed_lane_bytes(spec);
@@ -142,7 +137,6 @@ pub(crate) struct VramExpertCachePolicy {
     layers: usize,
     routed_experts: usize,
     max_slots: usize,
-    probation_cap: usize,
     protected_cap: usize,
     decay_period: u64,
     access_count: u64,
@@ -167,13 +161,12 @@ impl VramExpertCachePolicy {
         max_slots: usize,
         decay_period: u64,
     ) -> Self {
-        let (probation_cap, protected_cap) = Self::tier_caps(max_slots);
+        let protected_cap = Self::protected_cap_for(max_slots);
         let key_space = layers.saturating_mul(routed_experts);
         Self {
             layers,
             routed_experts,
             max_slots,
-            probation_cap,
             protected_cap,
             decay_period,
             access_count: 0,
@@ -187,13 +180,12 @@ impl VramExpertCachePolicy {
         }
     }
 
-    fn tier_caps(max_slots: usize) -> (usize, usize) {
+    fn protected_cap_for(max_slots: usize) -> usize {
         if max_slots == 0 {
-            return (0, 0);
+            return 0;
         }
-        let probation_cap = (max_slots / 4).max(1).min(max_slots);
-        let protected_cap = max_slots.saturating_sub(probation_cap);
-        (probation_cap, protected_cap)
+        let probation_reserve = (max_slots / 4).max(1).min(max_slots);
+        max_slots.saturating_sub(probation_reserve)
     }
 
     #[inline]
@@ -254,14 +246,19 @@ impl VramExpertCachePolicy {
         }
     }
 
+    pub(crate) fn key_is_absent(&self, key: ExpertCacheKey) -> bool {
+        self.max_slots > 0
+            && self
+                .flat_index(key)
+                .is_some_and(|flat| self.key_table[flat] == KeyEntry::Absent)
+    }
+
     /// Updates `max_slots` (never below `allocated_slots`), rebalancing the
     /// `Protected` queue if its cap shrank.
     pub(crate) fn set_max_slots(&mut self, new_max_slots: usize) {
         let clamped = new_max_slots.max(self.slots.len());
         self.max_slots = clamped;
-        let (prob_cap, prot_cap) = Self::tier_caps(clamped);
-        self.probation_cap = prob_cap;
-        self.protected_cap = prot_cap;
+        self.protected_cap = Self::protected_cap_for(clamped);
         self.rebalance_protected_to_probation();
     }
 
@@ -349,23 +346,28 @@ impl VramExpertCachePolicy {
         }
     }
 
-    /// Plans access to `key` under `mode`. `can_allocate_new_slot` reflects
-    /// live VRAM headroom availability for lazy slot growth.
-    pub(crate) fn prepare_access(
+    /// Plans access to `key` under `mode`. `can_allocate_new_slot` is evaluated
+    /// lazily ONLY on an `Absent` miss when `free_slots` is empty and
+    /// `allocated_slots < max_slots`, so `Hit` / `Filling` / free-reuse / full
+    /// paths never trigger live VRAM queries.
+    pub(crate) fn prepare_access_with<F: FnOnce() -> bool>(
         &mut self,
         key: ExpertCacheKey,
         mode: VramAccessMode,
-        can_allocate_new_slot: bool,
+        can_allocate_new_slot: F,
     ) -> PolicyDecision {
+        // Unified no-op Bypass for disabled cache (`max_slots == 0`) or out-of-range keys.
         if self.max_slots == 0 {
             return PolicyDecision::Bypass;
         }
         let Some(flat) = self.flat_index(key) else {
-            self.stats.misses += 1;
-            self.stats.bypasses += 1;
             return PolicyDecision::Bypass;
         };
-        self.maybe_decay_frequencies();
+        // Only Decode traffic advances the periodic TinyLFU decay clock so
+        // large batched prefills cannot halve hot Protected decode frequencies.
+        if matches!(mode, VramAccessMode::Decode) {
+            self.maybe_decay_frequencies();
+        }
 
         match self.key_table[flat] {
             KeyEntry::Resident(slot_idx) => {
@@ -420,20 +422,21 @@ impl VramExpertCachePolicy {
                         }
                     }
                 };
-                self.freq[flat] = self.freq[flat].saturating_add(freq_delta);
-                let new_freq = self.freq[flat];
+                let candidate_freq = self.freq[flat].saturating_add(freq_delta);
 
                 // 1. Reuse a previously aborted / free physical slot.
                 if let Some(slot_idx) = self.free_slots.pop() {
                     debug_assert_eq!(self.slots[slot_idx].state, SlotState::Free);
+                    self.freq[flat] = candidate_freq;
                     self.slots[slot_idx].state = SlotState::Filling { key };
                     self.key_table[flat] = KeyEntry::Filling(slot_idx);
                     return PolicyDecision::AdmitReuse { slot_idx };
                 }
 
                 // 2. Lazily allocate a new physical slot while below `max_slots` and VRAM allows.
-                if self.slots.len() < self.max_slots && can_allocate_new_slot {
+                if self.slots.len() < self.max_slots && can_allocate_new_slot() {
                     let slot_idx = self.slots.len();
+                    self.freq[flat] = candidate_freq;
                     self.slots.push(SlotMeta {
                         state: SlotState::Filling { key },
                         prev: None,
@@ -446,6 +449,9 @@ impl VramExpertCachePolicy {
                 // 3. Cache full (or VRAM headroom reached): apply mode-specific TinyLFU gate.
                 match mode {
                     VramAccessMode::Decode => {
+                        // Record decode miss frequency so recurring experts can climb
+                        // and eventually displace colder victims in TinyLFU.
+                        self.freq[flat] = candidate_freq;
                         let prob_victim =
                             self.find_unpinned_victim_in(CacheTier::Probation)
                                 .map(|(idx, k)| {
@@ -476,15 +482,13 @@ impl VramExpertCachePolicy {
                             self.stats.bypasses += 1;
                             return PolicyDecision::Bypass;
                         };
-                        let victim_flat = self
-                            .flat_index(victim_key)
-                            .expect("resident victim key must be in range");
-                        let admit = new_freq >= victim_freq
-                            || (victim_tier == CacheTier::Probation && victim_freq <= 1);
-                        if !admit {
+                        if candidate_freq < victim_freq {
                             self.stats.bypasses += 1;
                             return PolicyDecision::Bypass;
                         }
+                        let victim_flat = self
+                            .flat_index(victim_key)
+                            .expect("resident victim key must be in range");
                         self.queue_remove(victim_tier, victim_slot);
                         self.key_table[victim_flat] = KeyEntry::Absent;
                         self.slots[victim_slot].state = SlotState::Filling { key };
@@ -495,7 +499,8 @@ impl VramExpertCachePolicy {
                         }
                     }
                     VramAccessMode::BatchedPrefill { batch_tokens } => {
-                        // Batched prefill MUST NEVER evict the Protected hot working set.
+                        // Batched prefill MUST NEVER evict the Protected hot working set,
+                        // and bypassed prefill probes MUST NOT pollute the frequency table.
                         if batch_tokens < 2 {
                             self.stats.bypasses += 1;
                             return PolicyDecision::Bypass;
@@ -510,10 +515,11 @@ impl VramExpertCachePolicy {
                             .flat_index(victim_key)
                             .expect("resident probation victim key must be in range");
                         let victim_freq = self.freq[victim_flat];
-                        if new_freq <= victim_freq {
+                        if candidate_freq <= victim_freq {
                             self.stats.bypasses += 1;
                             return PolicyDecision::Bypass;
                         }
+                        self.freq[flat] = candidate_freq;
                         self.queue_remove(CacheTier::Probation, victim_slot);
                         self.key_table[victim_flat] = KeyEntry::Absent;
                         self.slots[victim_slot].state = SlotState::Filling { key };
@@ -528,9 +534,20 @@ impl VramExpertCachePolicy {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn prepare_access(
+        &mut self,
+        key: ExpertCacheKey,
+        mode: VramAccessMode,
+        can_allocate_new_slot: bool,
+    ) -> PolicyDecision {
+        self.prepare_access_with(key, mode, || can_allocate_new_slot)
+    }
+
     /// Rolls back a freshly requested `AdmitAlloc` when the GPU allocation itself
     /// failed (e.g., VRAM fragmentation), capping `max_slots` at the live count
     /// so subsequent accesses never OOM.
+    #[cfg(test)]
     pub(crate) fn cancel_failed_alloc(&mut self, slot_idx: usize) {
         assert_eq!(
             slot_idx + 1,
@@ -549,9 +566,7 @@ impl VramExpertCachePolicy {
         self.stats.bypasses += 1;
         let live_cap = self.slots.len();
         self.max_slots = live_cap;
-        let (prob_cap, prot_cap) = Self::tier_caps(live_cap);
-        self.probation_cap = prob_cap;
-        self.protected_cap = prot_cap;
+        self.protected_cap = Self::protected_cap_for(live_cap);
         self.rebalance_protected_to_probation();
     }
 
@@ -733,16 +748,52 @@ impl VramExpertWeightSlot {
 /// Shared read-only lease to a resident VRAM expert slot (pinned against eviction).
 pub(crate) struct VramHitLease {
     slot_idx: usize,
-    slot: std::sync::Arc<VramExpertWeightSlot>,
+    slot: Option<std::sync::Arc<VramExpertWeightSlot>>,
 }
 
 impl VramHitLease {
-    pub(crate) fn slot_idx(&self) -> usize {
-        self.slot_idx
+    fn new(slot_idx: usize, slot: std::sync::Arc<VramExpertWeightSlot>) -> Self {
+        Self {
+            slot_idx,
+            slot: Some(slot),
+        }
+    }
+
+    /// Synchronization event marking completion of the slot's most recent write
+    /// or prior read; cross-stream hit readers should `stream.wait(...)` on it
+    /// whenever the preceding fill may still be in flight asynchronously.
+    pub(crate) fn last_use_event(&self) -> &cuda_core::CudaEvent {
+        &self
+            .slot
+            .as_ref()
+            .expect("VramHitLease accessed after release")
+            .last_use_event
     }
 
     pub(crate) fn weights_ref(&self) -> ExpertDeviceWeightsRef<'_> {
-        self.slot.weights_ref()
+        self.slot
+            .as_ref()
+            .expect("VramHitLease accessed after release")
+            .weights_ref()
+    }
+
+    fn take_slot(&mut self) -> std::sync::Arc<VramExpertWeightSlot> {
+        self.slot.take().expect("VramHitLease already released")
+    }
+}
+
+impl Drop for VramHitLease {
+    fn drop(&mut self) {
+        if self.slot.is_some() {
+            let msg = format!(
+                "VramHitLease for slot {} dropped without release_hit/release_hit_after_sync (VRAM pin leak)",
+                self.slot_idx
+            );
+            if !std::thread::panicking() {
+                debug_assert!(false, "{msg}");
+            }
+            eprintln!("error: {msg}");
+        }
     }
 }
 
@@ -753,21 +804,58 @@ impl VramHitLease {
 /// without locks or `unsafe`, even when concurrent workers grow the slot vector.
 pub(crate) struct VramFillLease {
     slot_idx: usize,
-    slot: std::sync::Arc<VramExpertWeightSlot>,
+    slot: Option<std::sync::Arc<VramExpertWeightSlot>>,
 }
 
 impl VramFillLease {
+    fn new(slot_idx: usize, slot: std::sync::Arc<VramExpertWeightSlot>) -> Self {
+        Self {
+            slot_idx,
+            slot: Some(slot),
+        }
+    }
+
     pub(crate) fn last_use_event(&self) -> &cuda_core::CudaEvent {
-        &self.slot.last_use_event
+        &self
+            .slot
+            .as_ref()
+            .expect("VramFillLease accessed after finalize")
+            .last_use_event
     }
 
     pub(crate) fn slot_mut(&mut self) -> &mut VramExpertWeightSlot {
-        std::sync::Arc::get_mut(&mut self.slot)
-            .expect("VRAM fill lease must have exclusive ownership of its slot")
+        std::sync::Arc::get_mut(
+            self.slot
+                .as_mut()
+                .expect("VramFillLease accessed after finalize"),
+        )
+        .expect("VRAM fill lease must have exclusive ownership of its slot")
     }
 
     pub(crate) fn weights_ref(&self) -> ExpertDeviceWeightsRef<'_> {
-        self.slot.weights_ref()
+        self.slot
+            .as_ref()
+            .expect("VramFillLease accessed after finalize")
+            .weights_ref()
+    }
+
+    fn take_slot(&mut self) -> std::sync::Arc<VramExpertWeightSlot> {
+        self.slot.take().expect("VramFillLease already finalized")
+    }
+}
+
+impl Drop for VramFillLease {
+    fn drop(&mut self) {
+        if self.slot.is_some() {
+            let msg = format!(
+                "VramFillLease for slot {} dropped without commit_fill/abort_fill (KeyEntry::Filling leak)",
+                self.slot_idx
+            );
+            if !std::thread::panicking() {
+                debug_assert!(false, "{msg}");
+            }
+            eprintln!("error: {msg}");
+        }
     }
 }
 
@@ -776,6 +864,47 @@ pub(crate) enum VramPreparedAccess {
     Hit(VramHitLease),
     AdmitFill(VramFillLease),
     Bypass,
+}
+
+/// RAII token tracking one in-flight out-of-lock physical slot allocation so
+/// concurrent workers neither exceed `max_slots`/headroom nor leak the counter
+/// on panic.
+pub(crate) struct VramPendingAlloc {
+    context: std::sync::Arc<CudaContext>,
+    spec: &'static v4_spec::V4Spec,
+    pending_counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    active: bool,
+}
+
+impl VramPendingAlloc {
+    pub(crate) fn context(&self) -> &std::sync::Arc<CudaContext> {
+        &self.context
+    }
+
+    pub(crate) fn spec(&self) -> &'static v4_spec::V4Spec {
+        self.spec
+    }
+
+    fn disarm(&mut self) {
+        if self.active {
+            self.active = false;
+            self.pending_counter
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for VramPendingAlloc {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+/// Two-phase preparation result allowing multi-worker callers to run
+/// [`VramExpertWeightSlot::new`] outside the cache mutex.
+pub(crate) enum VramPreparePlan {
+    Ready(VramPreparedAccess),
+    NeedsAlloc(VramPendingAlloc),
 }
 
 /// VRAM L1 cache for routed experts: zero disk reads, zero PCIe H2D, zero D2D
@@ -788,6 +917,10 @@ pub(crate) struct VramRoutedExpertCache {
     safety_headroom_bytes: usize,
     reserve_bytes: usize,
     configured_max_slots: Option<usize>,
+    headroom_exhausted: bool,
+    pending_allocs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    vram_probe_count: usize,
     policy: VramExpertCachePolicy,
     slots: Vec<Option<std::sync::Arc<VramExpertWeightSlot>>>,
 }
@@ -814,6 +947,10 @@ impl VramRoutedExpertCache {
             safety_headroom_bytes,
             reserve_bytes,
             configured_max_slots,
+            headroom_exhausted: false,
+            pending_allocs: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            vram_probe_count: 0,
             policy: VramExpertCachePolicy::new(spec.layers, spec.routed_experts, effective_max),
             slots: Vec::with_capacity(effective_max.min(1024)),
         }
@@ -845,9 +982,17 @@ impl VramRoutedExpertCache {
         self.policy.stats()
     }
 
+    #[cfg(test)]
+    pub(crate) fn vram_probe_count(&self) -> usize {
+        self.vram_probe_count
+    }
+
     /// Updates dynamic VRAM reservation (e.g., remaining unloaded fixed layers,
     /// non-resident swap buffer, or unallocated batched FFN scratch).
     pub(crate) fn set_reserve_bytes(&mut self, reserve_bytes: usize) {
+        if reserve_bytes < self.reserve_bytes {
+            self.headroom_exhausted = false;
+        }
         self.reserve_bytes = reserve_bytes;
     }
 
@@ -860,6 +1005,7 @@ impl VramRoutedExpertCache {
         reserve_bytes: usize,
     ) {
         self.reserve_bytes = reserve_bytes;
+        self.headroom_exhausted = false;
         if self.configured_max_slots == Some(0) || self.slot_bytes == 0 {
             return;
         }
@@ -877,15 +1023,130 @@ impl VramRoutedExpertCache {
         self.policy.set_max_slots(target);
     }
 
-    fn can_allocate_new_slot(&self) -> bool {
-        if self.policy.allocated_slots() >= self.policy.max_slots() {
-            return false;
-        }
-        let required = self
-            .slot_bytes
+    fn probe_vram_for_new_slot(&mut self, slots_needed: usize) -> bool {
+        let required = slots_needed
+            .saturating_mul(self.slot_bytes)
             .saturating_add(self.reserve_bytes)
             .saturating_add(self.safety_headroom_bytes);
-        device_available_bytes().is_ok_and(|free| free >= required)
+        #[cfg(test)]
+        {
+            self.vram_probe_count = self.vram_probe_count.saturating_add(1);
+        }
+        let ok = device_available_bytes().is_ok_and(|free| free >= required);
+        if !ok {
+            // Stop hammering `cuMemGetInfo_v2()` on every subsequent miss until
+            // `reserve_bytes` shrinks or `refresh_max_slots_from_live_vram` runs.
+            self.headroom_exhausted = true;
+        }
+        ok
+    }
+
+    fn apply_policy_decision(
+        &mut self,
+        key: ExpertCacheKey,
+        mode: VramAccessMode,
+        physical: Option<VramExpertWeightSlot>,
+    ) -> VramPreparedAccess {
+        let can_alloc = physical.is_some();
+        match self.policy.prepare_access_with(key, mode, || can_alloc) {
+            PolicyDecision::Hit { slot_idx } => {
+                let slot = std::sync::Arc::clone(
+                    self.slots[slot_idx]
+                        .as_ref()
+                        .expect("resident VRAM cache slot missing storage"),
+                );
+                VramPreparedAccess::Hit(VramHitLease::new(slot_idx, slot))
+            }
+            PolicyDecision::AdmitReuse { slot_idx } => {
+                let slot = self.slots[slot_idx]
+                    .take()
+                    .expect("reused VRAM cache slot missing storage");
+                VramPreparedAccess::AdmitFill(VramFillLease::new(slot_idx, slot))
+            }
+            PolicyDecision::AdmitAlloc { slot_idx } => {
+                let physical =
+                    physical.expect("prepare_access_with(can_alloc=false) cannot return AdmitAlloc");
+                debug_assert_eq!(slot_idx, self.slots.len());
+                self.slots.push(None);
+                VramPreparedAccess::AdmitFill(VramFillLease::new(
+                    slot_idx,
+                    std::sync::Arc::new(physical),
+                ))
+            }
+            PolicyDecision::Bypass => VramPreparedAccess::Bypass,
+        }
+    }
+
+    /// Phase 1 of lock-minimized access planning: resolves `Hit`, `AdmitReuse`,
+    /// and `Bypass` immediately without any GPU allocation or `cuMemGetInfo_v2()`,
+    /// and probes live VRAM ONLY on an actual `Absent` miss when `free_slots` is
+    /// empty and capacity remains below `max_slots`.
+    pub(crate) fn begin_prepare_access(
+        &mut self,
+        layer: usize,
+        expert_id: u16,
+        mode: VramAccessMode,
+    ) -> VramPreparePlan {
+        if !self.is_enabled() {
+            return VramPreparePlan::Ready(VramPreparedAccess::Bypass);
+        }
+        let Ok(layer_u16) = u16::try_from(layer) else {
+            return VramPreparePlan::Ready(VramPreparedAccess::Bypass);
+        };
+        let key = ExpertCacheKey::new(layer_u16, expert_id);
+        if self.policy.key_is_absent(key)
+            && self.policy.free_slots_len() == 0
+            && !self.headroom_exhausted
+        {
+            let pending = self
+                .pending_allocs
+                .load(std::sync::atomic::Ordering::Acquire);
+            if self.policy.allocated_slots().saturating_add(pending) < self.policy.max_slots()
+                && self.probe_vram_for_new_slot(pending.saturating_add(1))
+            {
+                self.pending_allocs
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                return VramPreparePlan::NeedsAlloc(VramPendingAlloc {
+                    context: self.context.clone(),
+                    spec: self.spec,
+                    pending_counter: std::sync::Arc::clone(&self.pending_allocs),
+                    active: true,
+                });
+            }
+        }
+        VramPreparePlan::Ready(self.apply_policy_decision(key, mode, None))
+    }
+
+    /// Phase 2 of lock-minimized access planning after out-of-lock
+    /// [`VramExpertWeightSlot::new`] finishes (or fails).
+    pub(crate) fn complete_prepare_with_alloc(
+        &mut self,
+        layer: usize,
+        expert_id: u16,
+        mode: VramAccessMode,
+        mut pending: VramPendingAlloc,
+        alloc_res: Result<VramExpertWeightSlot, Box<dyn Error>>,
+    ) -> VramPreparedAccess {
+        pending.disarm();
+        if !self.is_enabled() {
+            return VramPreparedAccess::Bypass;
+        }
+        let Ok(layer_u16) = u16::try_from(layer) else {
+            return VramPreparedAccess::Bypass;
+        };
+        let key = ExpertCacheKey::new(layer_u16, expert_id);
+        match alloc_res {
+            Ok(physical) => self.apply_policy_decision(key, mode, Some(physical)),
+            Err(error) => {
+                let live_slots = self.policy.allocated_slots();
+                eprintln!(
+                    "warning: VRAM expert cache slot alloc failed at {live_slots} slots ({error}); clamping cache capacity and bypassing"
+                );
+                self.headroom_exhausted = true;
+                self.policy.set_max_slots(live_slots);
+                self.apply_policy_decision(key, mode, None)
+            }
+        }
     }
 
     /// Plans access to `(layer, expert_id)` under `mode`, lazily allocating a
@@ -900,55 +1161,13 @@ impl VramRoutedExpertCache {
         mode: VramAccessMode,
         alloc_stream: &std::sync::Arc<CudaStream>,
     ) -> VramPreparedAccess {
-        if !self.is_enabled() {
-            return VramPreparedAccess::Bypass;
-        }
-        let Ok(layer_u16) = u16::try_from(layer) else {
-            return VramPreparedAccess::Bypass;
-        };
-        let key = ExpertCacheKey::new(layer_u16, expert_id);
-        let can_alloc = if self.policy.free_slots_len() == 0
-            && self.policy.allocated_slots() < self.policy.max_slots()
-        {
-            self.can_allocate_new_slot()
-        } else {
-            false
-        };
-        match self.policy.prepare_access(key, mode, can_alloc) {
-            PolicyDecision::Hit { slot_idx } => {
-                let slot = std::sync::Arc::clone(
-                    self.slots[slot_idx]
-                        .as_ref()
-                        .expect("resident VRAM cache slot missing storage"),
-                );
-                VramPreparedAccess::Hit(VramHitLease { slot_idx, slot })
+        match self.begin_prepare_access(layer, expert_id, mode) {
+            VramPreparePlan::Ready(access) => access,
+            VramPreparePlan::NeedsAlloc(pending) => {
+                let alloc_res =
+                    VramExpertWeightSlot::new(pending.context(), alloc_stream, pending.spec());
+                self.complete_prepare_with_alloc(layer, expert_id, mode, pending, alloc_res)
             }
-            PolicyDecision::AdmitReuse { slot_idx } => {
-                let slot = self.slots[slot_idx]
-                    .take()
-                    .expect("reused VRAM cache slot missing storage");
-                VramPreparedAccess::AdmitFill(VramFillLease { slot_idx, slot })
-            }
-            PolicyDecision::AdmitAlloc { slot_idx } => {
-                match VramExpertWeightSlot::new(&self.context, alloc_stream, self.spec) {
-                    Ok(physical) => {
-                        debug_assert_eq!(slot_idx, self.slots.len());
-                        self.slots.push(None);
-                        VramPreparedAccess::AdmitFill(VramFillLease {
-                            slot_idx,
-                            slot: std::sync::Arc::new(physical),
-                        })
-                    }
-                    Err(error) => {
-                        eprintln!(
-                            "warning: VRAM expert cache slot alloc failed at {slot_idx} slots ({error}); clamping cache capacity and bypassing"
-                        );
-                        self.policy.cancel_failed_alloc(slot_idx);
-                        VramPreparedAccess::Bypass
-                    }
-                }
-            }
-            PolicyDecision::Bypass => VramPreparedAccess::Bypass,
         }
     }
 
@@ -969,56 +1188,104 @@ impl VramRoutedExpertCache {
     /// all succeeded and `order_stream` is ordered after the worker stream.
     pub(crate) fn commit_fill(
         &mut self,
-        lease: VramFillLease,
+        mut lease: VramFillLease,
         order_stream: &CudaStream,
     ) -> Result<(), Box<dyn Error>> {
         let slot_idx = lease.slot_idx;
-        let record_res = lease.slot.last_use_event.record(order_stream);
-        self.slots[slot_idx] = Some(lease.slot);
+        let slot = lease.take_slot();
+        let record_res = slot.last_use_event.record(order_stream);
+        self.slots[slot_idx] = Some(slot);
         match record_res {
             Ok(()) => {
                 self.policy.commit_fill(slot_idx);
                 Ok(())
             }
             Err(error) => {
-                self.policy.abort_fill(slot_idx);
+                // Only recycle the slot into `free_slots` if synchronizing
+                // `order_stream` confirms no GPU work is still touching it.
+                if order_stream.synchronize().is_ok() {
+                    self.policy.abort_fill(slot_idx);
+                }
                 Err(error.into())
             }
         }
     }
 
-    /// Aborts a failed fill, reclaiming the physical slot to `free_slots`
-    /// without inserting the expert into the lookup table.
-    pub(crate) fn abort_fill(&mut self, lease: VramFillLease) {
+    /// Aborts a failed fill after chaining `last_use_event` on `order_stream`,
+    /// reclaiming the physical slot to `free_slots` without exposing unverified bytes.
+    #[allow(dead_code)]
+    pub(crate) fn abort_fill(
+        &mut self,
+        mut lease: VramFillLease,
+        order_stream: &CudaStream,
+    ) -> Result<(), Box<dyn Error>> {
         let slot_idx = lease.slot_idx;
-        self.slots[slot_idx] = Some(lease.slot);
+        let slot = lease.take_slot();
+        let chain_res = order_stream
+            .wait(&slot.last_use_event)
+            .and_then(|()| slot.last_use_event.record(order_stream));
+        self.slots[slot_idx] = Some(slot);
+        match chain_res {
+            Ok(()) => {
+                self.policy.abort_fill(slot_idx);
+                Ok(())
+            }
+            Err(error) => {
+                if order_stream.synchronize().is_ok() {
+                    self.policy.abort_fill(slot_idx);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Aborts a failed fill when either no GPU work was submitted on `lease`
+    /// or all streams that touched it have already been synchronized.
+    pub(crate) fn abort_fill_after_sync(&mut self, mut lease: VramFillLease) {
+        let slot_idx = lease.slot_idx;
+        let slot = lease.take_slot();
+        self.slots[slot_idx] = Some(slot);
         self.policy.abort_fill(slot_idx);
     }
 
-    /// Releases a `Hit` lease, recording `last_use_event` on `order_stream`
-    /// (unless already recorded for this slot by an earlier duplicate release)
+    /// Releases a `Hit` lease after chaining `last_use_event` on `order_stream`
     /// and decrementing the slot's pin count.
     pub(crate) fn release_hit(
         &mut self,
-        lease: VramHitLease,
+        mut lease: VramHitLease,
         order_stream: &CudaStream,
-        record_event: bool,
     ) -> Result<(), Box<dyn Error>> {
         let slot_idx = lease.slot_idx;
-        let record_res = if record_event {
-            lease.slot.last_use_event.record(order_stream)
-        } else {
-            Ok(())
-        };
-        drop(lease.slot);
-        self.policy.release_hit(slot_idx);
-        record_res.map_err(Into::into)
+        let slot = lease.take_slot();
+        // Chain `order_stream` after any prior stream's `last_use_event` before
+        // recording the new event. Per CUDA semantics, `cuStreamWaitEvent`
+        // captures the event's previous state before `cuEventRecord` updates it,
+        // so this single event strictly dominates every concurrent or sequential
+        // reader stream (preventing Use-After-Evict on multi-stream Hits).
+        let chain_res = order_stream
+            .wait(&slot.last_use_event)
+            .and_then(|()| slot.last_use_event.record(order_stream));
+        drop(slot);
+        match chain_res {
+            Ok(()) => {
+                self.policy.release_hit(slot_idx);
+                Ok(())
+            }
+            Err(error) => {
+                // Do not silently unpin on event failure: only unpin if
+                // synchronizing `order_stream` proves the GPU read completed.
+                if order_stream.synchronize().is_ok() {
+                    self.policy.release_hit(slot_idx);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     /// Releases a `Hit` lease on an error/cleanup path after streams were drained.
-    pub(crate) fn release_hit_after_sync(&mut self, lease: VramHitLease) {
+    pub(crate) fn release_hit_after_sync(&mut self, mut lease: VramHitLease) {
         let slot_idx = lease.slot_idx;
-        drop(lease.slot);
+        drop(lease.take_slot());
         self.policy.release_hit(slot_idx);
     }
 
@@ -1043,6 +1310,8 @@ impl VramRoutedExpertCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FLASH_EXPERT_VRAM_SLOT_BYTES: usize = 13_369_344;
 
     fn key(layer: u16, expert: u16) -> ExpertCacheKey {
         ExpertCacheKey::new(layer, expert)
@@ -1189,9 +1458,11 @@ mod tests {
     }
 
     #[test]
-    fn module_b_policy_batched_prefill_protects_hot_set() {
-        // max_slots = 8 -> probation_cap = 2, protected_cap = 6.
-        let mut policy = VramExpertCachePolicy::new(43, 256, 8);
+    fn module_b_policy_prefill_protects_hot_set_without_decay_or_bypass_pollution() {
+        // decay_period = 64 exceeds the 20-access Decode warmup (no unintended warmup
+        // decay) while staying far below the 200-access BatchedPrefill hammer (>3x period),
+        // so any unintended Prefill decay would immediately halve Protected frequencies.
+        let mut policy = VramExpertCachePolicy::with_decay_period(43, 256, 8, 64);
 
         // Warm 6 hot decode experts into Protected (freq = 3 each).
         for e in 0..6_u16 {
@@ -1204,8 +1475,10 @@ mod tests {
         access_complete(&mut policy, key(0, 11), VramAccessMode::Decode, true);
         assert_eq!(policy.protected_len(), 6);
         assert_eq!(policy.probation_len(), 2);
+        let prot_freqs_before: Vec<u16> = (0..6_u16).map(|e| policy.frequency(key(0, e))).collect();
+        assert_eq!(prot_freqs_before, vec![3; 6]);
 
-        // Prefill with batch_tokens = 1 must NEVER evict even Probation when full.
+        // Prefill with batch_tokens = 1 must Bypass WITHOUT polluting freq.
         let d1 = access_complete(
             &mut policy,
             key(1, 50),
@@ -1213,9 +1486,10 @@ mod tests {
             true,
         );
         assert_eq!(d1, PolicyDecision::Bypass);
+        assert_eq!(policy.frequency(key(1, 50)), 0);
 
-        // Prefill with batch_tokens = 8 gives freq += 2 > victim freq (1) -> may replace Probation,
-        // NEVER Protected!
+        // Prefill with batch_tokens = 8 gives candidate_freq = 2 > Probation victim (1)
+        // -> replaces Probation, NEVER Protected.
         let d2 = access_complete(
             &mut policy,
             key(1, 51),
@@ -1223,22 +1497,40 @@ mod tests {
             true,
         );
         assert!(matches!(d2, PolicyDecision::AdmitReuse { .. }));
+        assert_eq!(policy.frequency(key(1, 51)), 2);
 
-        // Hammer 50 heavy batched-prefill experts (batch_tokens = 16 -> freq=2 each).
-        // Even if Probation gets churned, ALL 6 Protected experts MUST stay resident!
-        for e in 60..110_u16 {
-            access_complete(
+        // Hammer 200 heavy batched-prefill experts (>3x decay_period).
+        // Protected set MUST survive with ZERO frequency decay, and bypassed prefill
+        // keys MUST NOT pollute the frequency table.
+        let mut bypassed_key = None;
+        for e in 56..256_u16 {
+            let d = access_complete(
                 &mut policy,
                 key(2, e),
                 VramAccessMode::BatchedPrefill { batch_tokens: 16 },
                 true,
             );
+            if d == PolicyDecision::Bypass && bypassed_key.is_none() {
+                bypassed_key = Some(key(2, e));
+            }
         }
+        let bypassed_key = bypassed_key.expect("expected prefill bypasses once Probation has freq=2");
+        assert_eq!(
+            policy.frequency(bypassed_key),
+            0,
+            "bypassed BatchedPrefill access must not pollute frequency table"
+        );
         assert_eq!(policy.protected_len(), 6);
-        for e in 0..6_u16 {
+        for (e, &expected_freq) in prot_freqs_before.iter().enumerate() {
+            let k = key(0, e as u16);
             assert!(
-                policy.lookup_resident_slot(key(0, e)).is_some(),
+                policy.lookup_resident_slot(k).is_some(),
                 "BatchedPrefill must never evict Protected expert {e}"
+            );
+            assert_eq!(
+                policy.frequency(k),
+                expected_freq,
+                "BatchedPrefill must not decay Protected expert {e} frequency"
             );
         }
     }
@@ -1275,12 +1567,98 @@ mod tests {
     }
 
     #[test]
-    fn module_b_policy_pin_protection_prevents_eviction() {
+    fn module_b_policy_hit_never_probes_vram_and_unified_disabled_stats() {
+        // Unified no-op Bypass for max_slots == 0 and out-of-range keys.
+        let mut disabled = VramExpertCachePolicy::new(43, 256, 0);
+        assert_eq!(
+            disabled.prepare_access(key(0, 0), VramAccessMode::Decode, true),
+            PolicyDecision::Bypass
+        );
+        assert_eq!(disabled.stats(), VramCacheStats::default());
+
+        let mut policy = VramExpertCachePolicy::new(43, 256, 4);
+        assert_eq!(
+            policy.prepare_access(key(99, 0), VramAccessMode::Decode, true),
+            PolicyDecision::Bypass
+        );
+        assert_eq!(policy.stats(), VramCacheStats::default());
+
+        // Populate 1 slot while allocated_slots (1) < max_slots (4).
+        let mut probes = 0_usize;
+        let d_alloc = policy.prepare_access_with(key(0, 1), VramAccessMode::Decode, || {
+            probes += 1;
+            true
+        });
+        let slot0 = match d_alloc {
+            PolicyDecision::AdmitAlloc { slot_idx } => slot_idx,
+            other => panic!("expected AdmitAlloc, got {other:?}"),
+        };
+        assert_eq!(probes, 1);
+
+        // Duplicate Filling key MUST NOT invoke VRAM probe.
+        assert_eq!(
+            policy.prepare_access_with(key(0, 1), VramAccessMode::Decode, || {
+                probes += 1;
+                true
+            }),
+            PolicyDecision::Bypass
+        );
+        assert_eq!(probes, 1);
+
+        // Commit and Hit while allocated_slots < max_slots: MUST NOT probe VRAM!
+        policy.commit_fill(slot0);
+        let hit = policy.prepare_access_with(key(0, 1), VramAccessMode::Decode, || {
+            probes += 1;
+            true
+        });
+        assert_eq!(hit, PolicyDecision::Hit { slot_idx: slot0 });
+        assert_eq!(probes, 1, "Hit must never invoke live VRAM headroom probe");
+        policy.release_hit(slot0);
+
+        // Abort a fill -> free_slots == 1 -> next miss reuses free slot with 0 VRAM probes.
+        let d2 = policy.prepare_access_with(key(0, 2), VramAccessMode::Decode, || {
+            probes += 1;
+            true
+        });
+        let slot1 = match d2 {
+            PolicyDecision::AdmitAlloc { slot_idx } => slot_idx,
+            other => panic!("expected AdmitAlloc, got {other:?}"),
+        };
+        assert_eq!(probes, 2);
+        policy.abort_fill(slot1);
+        let d3 = policy.prepare_access_with(key(0, 3), VramAccessMode::Decode, || {
+            probes += 1;
+            true
+        });
+        assert_eq!(d3, PolicyDecision::AdmitReuse { slot_idx: slot1 });
+        assert_eq!(probes, 2, "free_slots reuse must not probe VRAM");
+        policy.commit_fill(slot1);
+
+        // When can_alloc = false, stops allocating; cancel_failed_alloc clamps max_slots.
+        let d4 = access_complete(&mut policy, key(0, 4), VramAccessMode::Decode, false);
+        assert_eq!(policy.allocated_slots(), 2);
+        assert!(matches!(
+            d4,
+            PolicyDecision::AdmitReuse { .. } | PolicyDecision::Bypass
+        ));
+        let d5 = policy.prepare_access(key(0, 5), VramAccessMode::Decode, true);
+        let new_slot = match d5 {
+            PolicyDecision::AdmitAlloc { slot_idx } => slot_idx,
+            other => panic!("expected AdmitAlloc, got {other:?}"),
+        };
+        policy.cancel_failed_alloc(new_slot);
+        assert_eq!(policy.allocated_slots(), 2);
+        assert_eq!(policy.max_slots(), 2);
+        policy.assert_invariants();
+    }
+
+    #[test]
+    fn module_b_policy_pin_protection_and_abort_poison_free() {
         let mut policy = VramExpertCachePolicy::new(43, 256, 4);
         for e in 0..4_u16 {
             access_complete(&mut policy, key(0, e), VramAccessMode::Decode, true);
         }
-        // Pin all 4 slots (simulating active concurrent readers in the current layer).
+        // Pin all 4 slots: any miss MUST Bypass (0 evictions).
         let mut pinned_slots = Vec::new();
         for e in 0..4_u16 {
             match policy.prepare_access(key(0, e), VramAccessMode::Decode, true) {
@@ -1288,157 +1666,39 @@ mod tests {
                 other => panic!("expected Hit for resident expert {e}, got {other:?}"),
             }
         }
-        policy.assert_invariants();
-
-        // While all 4 slots are pinned, any miss MUST Bypass (0 evictions).
-        let d = policy.prepare_access(key(0, 99), VramAccessMode::Decode, true);
-        assert_eq!(d, PolicyDecision::Bypass);
+        assert_eq!(
+            policy.prepare_access(key(0, 99), VramAccessMode::Decode, true),
+            PolicyDecision::Bypass
+        );
         assert_eq!(policy.stats().evictions, 0);
 
-        // Release only the first pin; now only that unpinned slot is eligible for eviction.
+        // Release only the first pin; next admitted fill MUST evict that exact slot,
+        // and aborting it must leave the index poison-free and reclaim it to free_slots.
         let unpinned = pinned_slots.remove(0);
         policy.release_hit(unpinned);
-        // Pump key(0, 99) frequency so TinyLFU accepts it.
+        let mut evicted_slot = None;
         for _ in 0..4 {
-            let dec = policy.prepare_access(key(0, 99), VramAccessMode::Decode, true);
-            if let PolicyDecision::AdmitReuse { slot_idx } = dec {
+            if let PolicyDecision::AdmitReuse { slot_idx } =
+                policy.prepare_access(key(0, 99), VramAccessMode::Decode, true)
+            {
                 assert_eq!(slot_idx, unpinned, "must evict only the unpinned slot");
-                policy.commit_fill(slot_idx);
+                evicted_slot = Some(slot_idx);
                 break;
             }
         }
-        assert!(policy.lookup_resident_slot(key(0, 99)).is_some());
+        let evicted_slot = evicted_slot.expect("expected unpinned slot eviction");
+        policy.abort_fill(evicted_slot);
+        assert!(policy.lookup_resident_slot(key(0, 99)).is_none());
+        assert_eq!(policy.free_slots_len(), 1);
+        assert_eq!(policy.stats().aborted_fills, 1);
+
+        let reclaimed = policy.prepare_access(key(0, 100), VramAccessMode::Decode, true);
+        assert_eq!(reclaimed, PolicyDecision::AdmitReuse { slot_idx: evicted_slot });
+        policy.commit_fill(evicted_slot);
+        assert_eq!(policy.lookup_resident_slot(key(0, 100)), Some(evicted_slot));
         for s in pinned_slots {
             policy.release_hit(s);
         }
-        policy.assert_invariants();
-    }
-
-    #[test]
-    fn module_b_policy_duplicate_filling_key_returns_bypass() {
-        let mut policy = VramExpertCachePolicy::new(43, 256, 4);
-        let first = policy.prepare_access(key(2, 7), VramAccessMode::Decode, true);
-        let slot_idx = match first {
-            PolicyDecision::AdmitAlloc { slot_idx } => slot_idx,
-            other => panic!("expected AdmitAlloc, got {other:?}"),
-        };
-        assert!(policy.lookup_resident_slot(key(2, 7)).is_none());
-
-        // Second concurrent access for the same key while Filling MUST Bypass.
-        let second = policy.prepare_access(key(2, 7), VramAccessMode::Decode, true);
-        assert_eq!(second, PolicyDecision::Bypass);
-        assert_eq!(policy.allocated_slots(), 1);
-        policy.assert_invariants();
-
-        // Once committed, subsequent access hits the committed slot.
-        policy.commit_fill(slot_idx);
-        let third = policy.prepare_access(key(2, 7), VramAccessMode::Decode, true);
-        assert_eq!(third, PolicyDecision::Hit { slot_idx });
-        policy.release_hit(slot_idx);
-        policy.assert_invariants();
-    }
-
-    #[test]
-    fn module_b_policy_abort_fill_poison_free_and_reclaims_slot() {
-        let mut policy = VramExpertCachePolicy::new(43, 256, 4);
-        let first = policy.prepare_access(key(5, 13), VramAccessMode::Decode, true);
-        let slot_idx = match first {
-            PolicyDecision::AdmitAlloc { slot_idx } => slot_idx,
-            other => panic!("expected AdmitAlloc, got {other:?}"),
-        };
-        // Simulate read/upload failure: abort_fill must never poison the index.
-        policy.abort_fill(slot_idx);
-        policy.assert_invariants();
-        assert!(policy.lookup_resident_slot(key(5, 13)).is_none());
-        assert_eq!(policy.free_slots_len(), 1);
-        assert_eq!(policy.stats().fills, 0);
-        assert_eq!(policy.stats().aborted_fills, 1);
-
-        // Next miss must reclaim the exact free slot via AdmitReuse (no new alloc).
-        let second = policy.prepare_access(key(5, 14), VramAccessMode::Decode, true);
-        assert_eq!(second, PolicyDecision::AdmitReuse { slot_idx });
-        assert_eq!(policy.allocated_slots(), 1);
-        policy.commit_fill(slot_idx);
-        assert_eq!(policy.lookup_resident_slot(key(5, 14)), Some(slot_idx));
-        assert!(policy.lookup_resident_slot(key(5, 13)).is_none());
-        policy.assert_invariants();
-    }
-
-    #[test]
-    fn module_b_budget_clamping_and_no_oom() {
-        let spec = &v4_spec::FLASH_0731;
-        assert_eq!(
-            routed_expert_vram_slot_bytes(spec),
-            FLASH_EXPERT_VRAM_SLOT_BYTES
-        );
-        assert_eq!(FLASH_EXPERT_VRAM_SLOT_BYTES, 13_369_344);
-
-        let budget_for = |avail_vram: usize, configured: Option<usize>| {
-            FlashVramBudget::plan(
-                spec,
-                avail_vram,
-                7 * 1024 * 1024 * 1024,
-                1024 * 1024 * 1024,
-                256 * 1024 * 1024,
-                1024 * 1024 * 1024,
-                8_192,
-                configured,
-            )
-            .unwrap()
-        };
-
-        // Explicit 0 disables VRAM expert cache.
-        let disabled = budget_for(16 * 1024 * 1024 * 1024, Some(0));
-        assert_eq!(
-            disabled.vram_expert_cache_slots(FLASH_EXPERT_VRAM_SLOT_BYTES),
-            0
-        );
-
-        // Auto allocates all remaining budget slots.
-        let auto = budget_for(16 * 1024 * 1024 * 1024, None);
-        let auto_slots = auto.vram_expert_cache_slots(FLASH_EXPERT_VRAM_SLOT_BYTES);
-        assert!(
-            auto_slots > 300,
-            "expected >300 auto slots on 16 GiB, got {auto_slots}"
-        );
-
-        // Configured cap below budget cap honors user cap.
-        let capped_low = budget_for(16 * 1024 * 1024 * 1024, Some(64));
-        assert_eq!(
-            capped_low.vram_expert_cache_slots(FLASH_EXPERT_VRAM_SLOT_BYTES),
-            64
-        );
-
-        // Configured cap above budget cap is clamped to budget cap (no OOM).
-        let capped_high = budget_for(16 * 1024 * 1024 * 1024, Some(10_000));
-        assert_eq!(
-            capped_high.vram_expert_cache_slots(FLASH_EXPERT_VRAM_SLOT_BYTES),
-            auto_slots
-        );
-
-        // When live VRAM stops permitting growth (can_allocate_new_slot = false),
-        // policy stops allocating and degrades to reuse/bypass without exceeding VRAM.
-        let mut policy = VramExpertCachePolicy::new(43, 256, 100);
-        access_complete(&mut policy, key(0, 0), VramAccessMode::Decode, true);
-        access_complete(&mut policy, key(0, 1), VramAccessMode::Decode, true);
-        assert_eq!(policy.allocated_slots(), 2);
-        // VRAM tight now: can_alloc = false -> must not allocate a 3rd slot!
-        let d = access_complete(&mut policy, key(0, 2), VramAccessMode::Decode, false);
-        assert_eq!(policy.allocated_slots(), 2);
-        assert!(matches!(
-            d,
-            PolicyDecision::AdmitReuse { .. } | PolicyDecision::Bypass
-        ));
-
-        // Simulate failed GPU alloc rollback: clamps max_slots cleanly.
-        let d_alloc = policy.prepare_access(key(0, 3), VramAccessMode::Decode, true);
-        let new_slot = match d_alloc {
-            PolicyDecision::AdmitAlloc { slot_idx } => slot_idx,
-            other => panic!("expected AdmitAlloc, got {other:?}"),
-        };
-        policy.cancel_failed_alloc(new_slot);
-        assert_eq!(policy.allocated_slots(), 2);
-        assert_eq!(policy.max_slots(), 2);
         policy.assert_invariants();
     }
 
@@ -1450,6 +1710,10 @@ mod tests {
         let stream_b = context.new_stream().expect("create stream B");
         let module = kernels::load(&context).expect("load embedded Rust PTX");
         let spec = &v4_spec::FLASH_0731;
+        assert_eq!(
+            routed_expert_vram_slot_bytes(spec),
+            FLASH_EXPERT_VRAM_SLOT_BYTES
+        );
         let [w1_b, w1s_b, w2_b, w2s_b, w3_b, w3s_b] = routed_lane_bytes(spec);
 
         let make_lane = |seed: u8| -> RoutedReadLane {
@@ -1457,12 +1721,10 @@ mod tests {
             let gen_weights = |len: usize, salt: u8| -> Vec<u8> {
                 (0..len)
                     .map(|i| {
-                        let x = ((i.wrapping_mul(31)
+                        ((i.wrapping_mul(31)
                             ^ (usize::from(seed) * 17)
                             ^ (usize::from(salt) * 13))
-                            & 0xff) as u8;
-                        // Keep nibbles within valid E2M1 range (all 16 values are valid).
-                        x
+                            & 0xff) as u8
                     })
                     .collect()
             };
@@ -1539,51 +1801,88 @@ mod tests {
         let ref0 = run_baseline(&mut slot_ref, &lane0);
         let ref1 = run_baseline(&mut slot_ref, &lane1);
         let ref2 = run_baseline(&mut slot_ref, &lane2);
-        assert_ne!(
-            ref0, ref1,
-            "synthetic experts 0 and 1 must produce distinct outputs"
-        );
-        assert_ne!(
-            ref1, ref2,
-            "synthetic experts 1 and 2 must produce distinct outputs"
-        );
+        assert_ne!(ref0, ref1);
+        assert_ne!(ref1, ref2);
 
-        // Create a real GPU VramRoutedExpertCache with only 2 physical slots (25.5 MiB).
+        // Device capture buffers so Steps 1-4 run genuinely asynchronously across
+        // stream_a and stream_b with ZERO intermediate `to_host_vec` / host syncs!
+        let mut out0_dev = DeviceBuffer::<f32>::zeroed(&stream_a, spec.hidden).unwrap();
+        let mut out0_hit_dev = DeviceBuffer::<f32>::zeroed(&stream_b, spec.hidden).unwrap();
+        let mut out0_conc_a_dev = DeviceBuffer::<f32>::zeroed(&stream_a, spec.hidden).unwrap();
+        let mut out0_conc_b_dev = DeviceBuffer::<f32>::zeroed(&stream_b, spec.hidden).unwrap();
+        let mut out1_dev = DeviceBuffer::<f32>::zeroed(&stream_b, spec.hidden).unwrap();
+        let mut out2_dev = DeviceBuffer::<f32>::zeroed(&stream_a, spec.hidden).unwrap();
+        stream_a.synchronize().unwrap();
+        stream_b.synchronize().unwrap();
+
+        let run_and_capture = |slot: &mut ExpertSlot<'_>,
+                               weights: ExpertDeviceWeightsRef<'_>,
+                               dst: &mut DeviceBuffer<f32>| {
+            slot.execute_prequantized_device_no_d2h_with_weights(
+                &row0_fp8,
+                &row0_scales,
+                &input_ready,
+                route_weight,
+                weights,
+            )
+            .unwrap();
+            dst.copy_from_device_async(&slot.output, &slot.stream)
+                .unwrap();
+        };
+
+        // Create a real GPU VramRoutedExpertCache with 2 physical slots (25.5 MiB).
         let mut cache = VramRoutedExpertCache::new(&context, spec, 2, 0, 0, Some(2));
         assert_eq!(cache.max_slots(), 2);
 
-        // 1. Fill expert 0 on stream_a and verify 100% bit-exact output.
-        let mut fill0 = match cache.prepare_access(0, 0, VramAccessMode::Decode, &main_stream) {
+        // 1. Fill expert 0 on stream_a (NO host sync after commit!).
+        let mut fill0 = match cache.prepare_access(0, 0, VramAccessMode::Decode, &stream_a) {
             VramPreparedAccess::AdmitFill(lease) => lease,
             _ => panic!("expected AdmitFill for expert 0"),
         };
+        assert_eq!(cache.vram_probe_count(), 1);
         slot_a.stream.wait(fill0.last_use_event()).unwrap();
         assert_eq!(fill0.slot_mut().num_bytes(), FLASH_EXPERT_VRAM_SLOT_BYTES);
         slot_a
             .upload_lane_async_into(&lane0, fill0.slot_mut())
             .unwrap();
-        slot_a
-            .execute_prequantized_device_no_d2h_with_weights(
-                &row0_fp8,
-                &row0_scales,
-                &input_ready,
-                route_weight,
-                fill0.weights_ref(),
-            )
-            .unwrap();
-        main_stream.wait(&slot_a.complete).unwrap();
-        cache.commit_fill(fill0, &main_stream).unwrap();
-        let got0: Vec<u32> = slot_a
-            .output
-            .to_host_vec(&slot_a.stream)
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-        assert_eq!(got0, ref0, "AdmitFill expert 0 must be 100% bit-exact");
+        run_and_capture(&mut slot_a, fill0.weights_ref(), &mut out0_dev);
+        cache.commit_fill(fill0, &slot_a.stream).unwrap();
 
-        // 2. Fill expert 1 on stream_b and verify 100% bit-exact output.
-        let mut fill1 = match cache.prepare_access(0, 1, VramAccessMode::Decode, &main_stream) {
+        // 2. Immediately Hit expert 0 on stream_b while allocated_slots (1) < max_slots (2):
+        // MUST trigger 0 live VRAM probes AND order cross-stream via `hit0.last_use_event()`.
+        let probes_before_hit = cache.vram_probe_count();
+        let hit0 = match cache.prepare_access(0, 0, VramAccessMode::Decode, &stream_b) {
+            VramPreparedAccess::Hit(lease) => lease,
+            _ => panic!("expected Hit for expert 0"),
+        };
+        assert_eq!(
+            cache.vram_probe_count(),
+            probes_before_hit,
+            "VRAM Hit must never call cuMemGetInfo_v2 even when allocated_slots < max_slots"
+        );
+        slot_b.stream.wait(hit0.last_use_event()).unwrap();
+        run_and_capture(&mut slot_b, hit0.weights_ref(), &mut out0_hit_dev);
+        cache.release_hit(hit0, &slot_b.stream).unwrap();
+
+        // 2b. Concurrent multi-stream Hits (`pins == 2`) on stream_a and stream_b,
+        // exercising `last_use_event` chaining on release.
+        let hit_a = match cache.prepare_access(0, 0, VramAccessMode::Decode, &stream_a) {
+            VramPreparedAccess::Hit(lease) => lease,
+            _ => panic!("expected concurrent Hit A"),
+        };
+        let hit_b = match cache.prepare_access(0, 0, VramAccessMode::Decode, &stream_b) {
+            VramPreparedAccess::Hit(lease) => lease,
+            _ => panic!("expected concurrent Hit B"),
+        };
+        slot_a.stream.wait(hit_a.last_use_event()).unwrap();
+        run_and_capture(&mut slot_a, hit_a.weights_ref(), &mut out0_conc_a_dev);
+        slot_b.stream.wait(hit_b.last_use_event()).unwrap();
+        run_and_capture(&mut slot_b, hit_b.weights_ref(), &mut out0_conc_b_dev);
+        cache.release_hit(hit_a, &slot_a.stream).unwrap();
+        cache.release_hit(hit_b, &slot_b.stream).unwrap();
+
+        // 3. Fill expert 1 on stream_b (NO host sync!).
+        let mut fill1 = match cache.prepare_access(0, 1, VramAccessMode::Decode, &stream_b) {
             VramPreparedAccess::AdmitFill(lease) => lease,
             _ => panic!("expected AdmitFill for expert 1"),
         };
@@ -1591,59 +1890,14 @@ mod tests {
         slot_b
             .upload_lane_async_into(&lane1, fill1.slot_mut())
             .unwrap();
-        slot_b
-            .execute_prequantized_device_no_d2h_with_weights(
-                &row0_fp8,
-                &row0_scales,
-                &input_ready,
-                route_weight,
-                fill1.weights_ref(),
-            )
-            .unwrap();
-        main_stream.wait(&slot_b.complete).unwrap();
-        cache.commit_fill(fill1, &main_stream).unwrap();
-        let got1: Vec<u32> = slot_b
-            .output
-            .to_host_vec(&slot_b.stream)
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-        assert_eq!(got1, ref1, "AdmitFill expert 1 must be 100% bit-exact");
+        run_and_capture(&mut slot_b, fill1.weights_ref(), &mut out1_dev);
+        cache.commit_fill(fill1, &slot_b.stream).unwrap();
         assert_eq!(cache.allocated_slots(), 2);
         assert_eq!(cache.vram_bytes(), 2 * FLASH_EXPERT_VRAM_SLOT_BYTES);
 
-        // 3. Hit expert 0 on stream_b (cross-stream read, ZERO H2D!) -> promotes expert 0 to Protected.
-        let hit0 = match cache.prepare_access(0, 0, VramAccessMode::Decode, &main_stream) {
-            VramPreparedAccess::Hit(lease) => lease,
-            _ => panic!("expected Hit for expert 0"),
-        };
-        slot_b
-            .execute_prequantized_device_no_d2h_with_weights(
-                &row0_fp8,
-                &row0_scales,
-                &input_ready,
-                route_weight,
-                hit0.weights_ref(),
-            )
-            .unwrap();
-        main_stream.wait(&slot_b.complete).unwrap();
-        cache.release_hit(hit0, &main_stream, true).unwrap();
-        let got0_hit: Vec<u32> = slot_b
-            .output
-            .to_host_vec(&slot_b.stream)
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-        assert_eq!(
-            got0_hit, ref0,
-            "Cross-stream VRAM Hit expert 0 must be 100% bit-exact"
-        );
-
-        // 4. Expert 2 evicts Probation slot (expert 1) and fills on stream_a with
-        // cross-stream wait on `last_use_event` -> 100% bit-exact.
-        let mut fill2 = match cache.prepare_access(0, 2, VramAccessMode::Decode, &main_stream) {
+        // 4. Immediately evict Probation expert 1 on stream_a with NO host sync between
+        // Step 3 and Step 4: relies purely on `slot_a.stream.wait(fill2.last_use_event())`!
+        let mut fill2 = match cache.prepare_access(0, 2, VramAccessMode::Decode, &stream_a) {
             VramPreparedAccess::AdmitFill(lease) => lease,
             _ => panic!("expected AdmitFill evicting Probation expert 1"),
         };
@@ -1651,26 +1905,24 @@ mod tests {
         slot_a
             .upload_lane_async_into(&lane2, fill2.slot_mut())
             .unwrap();
-        slot_a
-            .execute_prequantized_device_no_d2h_with_weights(
-                &row0_fp8,
-                &row0_scales,
-                &input_ready,
-                route_weight,
-                fill2.weights_ref(),
-            )
-            .unwrap();
-        main_stream.wait(&slot_a.complete).unwrap();
-        cache.commit_fill(fill2, &main_stream).unwrap();
-        let got2: Vec<u32> = slot_a
-            .output
-            .to_host_vec(&slot_a.stream)
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-        assert_eq!(got2, ref2, "Evict+Fill expert 2 must be 100% bit-exact");
+        run_and_capture(&mut slot_a, fill2.weights_ref(), &mut out2_dev);
+        cache.commit_fill(fill2, &slot_a.stream).unwrap();
         assert_eq!(cache.stats().evictions, 1);
+
+        // Now synchronize once at the end and verify every single async cross-stream result!
+        let to_bits = |buf: &DeviceBuffer<f32>, s: &CudaStream| -> Vec<u32> {
+            buf.to_host_vec(s)
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        assert_eq!(to_bits(&out0_dev, &slot_a.stream), ref0);
+        assert_eq!(to_bits(&out0_hit_dev, &slot_b.stream), ref0);
+        assert_eq!(to_bits(&out0_conc_a_dev, &slot_a.stream), ref0);
+        assert_eq!(to_bits(&out0_conc_b_dev, &slot_b.stream), ref0);
+        assert_eq!(to_bits(&out1_dev, &slot_b.stream), ref1);
+        assert_eq!(to_bits(&out2_dev, &slot_a.stream), ref2);
 
         // 5. Batched prefill scatter parity on VRAM Hit (zero H2D, h2d_ms == 0.0).
         let chunk_bf16 = DeviceBuffer::from_host(&main_stream, &bf16_rows).unwrap();
@@ -1686,11 +1938,10 @@ mod tests {
             &mut chunk_scales,
         )
         .unwrap();
-        let chunk_ready = context.new_event(None).unwrap();
-        chunk_ready.record(&main_stream).unwrap();
-
         let ref_dest = DeviceBuffer::<f32>::zeroed(&main_stream, 2 * spec.hidden).unwrap();
         let cache_dest = DeviceBuffer::<f32>::zeroed(&main_stream, 2 * spec.hidden).unwrap();
+        let chunk_ready = context.new_event(None).unwrap();
+        chunk_ready.record(&main_stream).unwrap();
         let row_bytes = (spec.hidden * std::mem::size_of::<f32>()) as u64;
         let ref_ptrs = [ref_dest.cu_deviceptr(), ref_dest.cu_deviceptr() + row_bytes];
         let cache_ptrs = [
@@ -1720,6 +1971,7 @@ mod tests {
             VramPreparedAccess::Hit(lease) => lease,
             _ => panic!("expected Hit for Protected expert 0 in BatchedPrefill"),
         };
+        slot_b.stream.wait(hit0_batch.last_use_event()).unwrap();
         let (_, hit_h2d_ms) = slot_b
             .execute_batched_prequantized_scatter_with_weights(
                 &chunk_fp8,
@@ -1733,32 +1985,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hit_h2d_ms, 0.0, "VRAM Hit must report 0.0 H2D ms");
-        cache.release_hit(hit0_batch, &slot_b.stream, true).unwrap();
+        cache.release_hit(hit0_batch, &slot_b.stream).unwrap();
 
-        let ref_batch_bits: Vec<u32> = ref_dest
-            .to_host_vec(&main_stream)
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
-        let cache_batch_bits: Vec<u32> = cache_dest
-            .to_host_vec(&main_stream)
-            .unwrap()
-            .into_iter()
-            .map(f32::to_bits)
-            .collect();
         assert_eq!(
-            cache_batch_bits, ref_batch_bits,
+            to_bits(&cache_dest, &main_stream),
+            to_bits(&ref_dest, &main_stream),
             "Batched prefill scatter on VRAM Hit must be 100% bit-exact"
         );
 
-        // 6. Abort fill on a real GPU slot reclaims storage cleanly with no extra allocation.
-        let fill_abort = match cache.prepare_access(0, 3, VramAccessMode::Decode, &main_stream) {
+        // 6. Abort fill on a real GPU slot orders stream event and reclaims storage cleanly.
+        let fill_abort = match cache.prepare_access(0, 3, VramAccessMode::Decode, &slot_a.stream) {
             VramPreparedAccess::AdmitFill(lease) => lease,
             _ => panic!("expected AdmitFill for expert 3"),
         };
-        cache.abort_fill(fill_abort);
+        cache.abort_fill(fill_abort, &slot_a.stream).unwrap();
         assert_eq!(cache.allocated_slots(), 2);
         assert_eq!(cache.stats().aborted_fills, 1);
+
+        // 7. Exhausted VRAM headroom stops probing `cuMemGetInfo_v2()` on subsequent misses
+        // until `refresh_max_slots_from_live_vram` resets it.
+        let mut tight =
+            VramRoutedExpertCache::new(&context, spec, 4, usize::MAX / 2, 0, Some(4));
+        assert!(matches!(
+            tight.prepare_access(0, 10, VramAccessMode::Decode, &main_stream),
+            VramPreparedAccess::Bypass
+        ));
+        assert_eq!(tight.vram_probe_count(), 1);
+        for eid in 11..16_u16 {
+            assert!(matches!(
+                tight.prepare_access(0, eid, VramAccessMode::Decode, &main_stream),
+                VramPreparedAccess::Bypass
+            ));
+        }
+        assert_eq!(
+            tight.vram_probe_count(),
+            1,
+            "exhausted headroom must latch and stop probing cuMemGetInfo_v2 on subsequent misses"
+        );
     }
 }

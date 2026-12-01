@@ -1,7 +1,15 @@
 use super::*;
 
-/// Device VRAM headroom reserved when clamping fixed-weight residency budgets.
-pub(crate) const V4_DEVICE_CAPACITY_HEADROOM_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Default device VRAM headroom reserved across fixed-weight residency,
+/// BF16 final head, and Module A/B budgeting (`DEFAULT_V4_VRAM_HEADROOM_MIB = 1024 MiB`).
+#[cfg(test)]
+pub(crate) const V4_DEVICE_CAPACITY_HEADROOM_BYTES: usize =
+    DEFAULT_V4_VRAM_HEADROOM_MIB * 1024 * 1024;
+
+/// Unified VRAM safety headroom in bytes from `COLIBRI_V4_VRAM_HEADROOM_MIB`.
+pub(crate) fn v4_vram_headroom_bytes() -> usize {
+    v4_vram_headroom_mib().saturating_mul(1024 * 1024)
+}
 
 /// Incremental compressed-KV VRAM cost per context token on Flash-0731:
 /// 21 CSA/4 layers * (512 + 128) * 2 B / 4 (= 6720 B/tok) +
@@ -14,9 +22,14 @@ pub(crate) const FLASH_KV_BYTES_PER_TOKEN: usize = 6_880;
 pub(crate) const FLASH_FIXED_RESIDENT_ESTIMATE_BYTES: usize = 7 * 1024 * 1024 * 1024;
 
 /// Conservative estimate for non-KV, non-attention runtime GPU scratch
-/// (single-row FFN scratch + 128-row batched prefill FFN scratch + 6 routed
-/// fan-out execution slots).
-pub(crate) const FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES: usize = 256 * 1024 * 1024;
+/// allocated after initial budget planning:
+/// - `StrictCompressorScratch` (HCA + CSA + indexer BF16/FP32 + cuBLAS workspaces): ~81 MiB
+/// - single-row `FfnDeviceScratch`: ~5 MiB
+/// - 128-row batched prefill `FfnDeviceScratch` reserve: 80 MiB
+/// - 6 routed fan-out `ExpertSlot` lanes reserve: 96 MiB
+/// - fixed-layer swap / CUDA runtime & allocator margin: ~250 MiB
+/// Total: 512 MiB (previously 256 MiB, which underestimated real peak runtime scratch).
+pub(crate) const FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Unified priority-ordered VRAM budget shared by Module A (long-context KV +
 /// attention scratch) and Module B (VRAM routed-expert cache).
@@ -123,9 +136,15 @@ impl FlashVramBudget {
     }
 
     /// Plans the unified VRAM budget given `available_vram_bytes` and priority
-    /// reservations. If `requested_max_context` exceeds the remaining KV+scratch
-    /// capacity, `effective_max_context` is safely clamped downward (at least
-    /// `KV_WINDOW = 128`) and a warning is emitted to stderr.
+    /// reservations.
+    ///
+    /// - Fails fast with a clear error when raw `available_vram_bytes` cannot
+    ///   even fit `runtime_scratch_bytes` plus the minimum `KV_WINDOW = 128`
+    ///   KV/attention scratch (preventing a guaranteed OOM on allocation).
+    /// - If `requested_max_context` exceeds the remaining KV+scratch capacity
+    ///   after fixed/final-head/headroom reservations, clamps
+    ///   `effective_max_context` downward (at least `KV_WINDOW = 128`) and
+    ///   emits an explicit stderr diagnostic.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan(
         spec: &'static v4_spec::V4Spec,
@@ -139,6 +158,19 @@ impl FlashVramBudget {
     ) -> Result<Self, Box<dyn Error>> {
         let requested_max_context =
             requested_max_context.clamp(v4_state::KV_WINDOW, MAX_V4_MAX_CONTEXT);
+        let (base_kv, base_scratch) = Self::kv_and_scratch_bytes(spec, v4_state::KV_WINDOW)?;
+        let base_total = base_kv.saturating_add(base_scratch);
+        let min_hard_required = base_total.saturating_add(runtime_scratch_bytes);
+        if available_vram_bytes < min_hard_required {
+            return Err(format!(
+                "insufficient VRAM for minimum Flash context (KV_WINDOW={}): requires at least \
+                 {min_hard_required} bytes (kv={base_kv}, attn_scratch={base_scratch}, \
+                 runtime_scratch={runtime_scratch_bytes}), available={available_vram_bytes}",
+                v4_state::KV_WINDOW
+            )
+            .into());
+        }
+
         let reserved_non_kv = fixed_resident_bytes
             .saturating_add(final_head_bytes)
             .saturating_add(runtime_scratch_bytes)
@@ -152,35 +184,42 @@ impl FlashVramBudget {
             <= kv_and_scratch_cap
         {
             (requested_max_context, req_kv, req_scratch)
+        } else if kv_and_scratch_cap < base_total {
+            eprintln!(
+                "VRAM_BUDGET_OVERCOMMIT requested_max_context={requested_max_context} \
+                 effective_max_context={} available_vram_bytes={available_vram_bytes} \
+                 kv_and_scratch_cap={kv_and_scratch_cap} base_required={base_total} \
+                 safety_headroom_bytes={safety_headroom_bytes}; clamping to KV_WINDOW and \
+                 relying on partial fixed residency / CPU final-head fallback \
+                 (lower COLIBRI_V4_FIXED_RESIDENT_GIB or COLIBRI_V4_VRAM_HEADROOM_MIB if OOM)",
+                v4_state::KV_WINDOW
+            );
+            (v4_state::KV_WINDOW, base_kv, base_scratch)
+        } else if kv_and_scratch_cap == base_total {
+            eprintln!(
+                "VRAM_BUDGET_CLAMP requested_max_context={requested_max_context} effective_max_context={} kv_and_scratch_cap={kv_and_scratch_cap} base_required={base_total}",
+                v4_state::KV_WINDOW
+            );
+            (v4_state::KV_WINDOW, base_kv, base_scratch)
         } else {
-            let (base_kv, base_scratch) = Self::kv_and_scratch_bytes(spec, v4_state::KV_WINDOW)?;
-            let base_total = base_kv.saturating_add(base_scratch);
-            if kv_and_scratch_cap <= base_total {
-                eprintln!(
-                    "VRAM_BUDGET_CLAMP requested_max_context={requested_max_context} effective_max_context={} kv_and_scratch_cap={kv_and_scratch_cap} base_required={base_total}",
-                    v4_state::KV_WINDOW
-                );
-                (v4_state::KV_WINDOW, base_kv, base_scratch)
-            } else {
-                let mut lo = v4_state::KV_WINDOW;
-                let mut hi = requested_max_context;
-                while lo < hi {
-                    let mid = lo + (hi - lo).div_ceil(2);
-                    let (kv_b, sc_b) = Self::kv_and_scratch_bytes(spec, mid)?;
-                    if kv_b.saturating_add(sc_b) <= kv_and_scratch_cap {
-                        lo = mid;
-                    } else {
-                        hi = mid - 1;
-                    }
+            let mut lo = v4_state::KV_WINDOW;
+            let mut hi = requested_max_context;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                let (kv_b, sc_b) = Self::kv_and_scratch_bytes(spec, mid)?;
+                if kv_b.saturating_add(sc_b) <= kv_and_scratch_cap {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
                 }
-                let clamped = (lo / 4 * 4).max(v4_state::KV_WINDOW);
-                let (kv_b, sc_b) = Self::kv_and_scratch_bytes(spec, clamped)?;
-                eprintln!(
-                    "VRAM_BUDGET_CLAMP requested_max_context={requested_max_context} effective_max_context={clamped} kv_and_scratch_cap={kv_and_scratch_cap} kv_bytes={kv_b} scratch_bytes={sc_b} kv_bytes_per_token={}",
-                    Self::kv_bytes_per_token(spec)
-                );
-                (clamped, kv_b, sc_b)
             }
+            let clamped = (lo / 4 * 4).max(v4_state::KV_WINDOW);
+            let (kv_b, sc_b) = Self::kv_and_scratch_bytes(spec, clamped)?;
+            eprintln!(
+                "VRAM_BUDGET_CLAMP requested_max_context={requested_max_context} effective_max_context={clamped} kv_and_scratch_cap={kv_and_scratch_cap} kv_bytes={kv_b} scratch_bytes={sc_b} kv_bytes_per_token={}",
+                Self::kv_bytes_per_token(spec)
+            );
+            (clamped, kv_b, sc_b)
         };
 
         let total_committed = reserved_non_kv
@@ -212,7 +251,7 @@ impl FlashVramBudget {
         runtime_scratch_bytes: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let available_vram_bytes = device_available_bytes()?;
-        let safety_headroom_bytes = v4_vram_headroom_mib().saturating_mul(1024 * 1024);
+        let safety_headroom_bytes = v4_vram_headroom_bytes();
         let requested_max_context = v4_max_context();
         let configured_expert_cache_slots = v4_vram_expert_cache_slots();
         Self::plan(
@@ -461,10 +500,11 @@ pub(crate) fn flash_b1_resident_enabled(
     }
 }
 
-pub(crate) fn clamp_resident_budget_with_existing(
+pub(crate) fn clamp_resident_budget_with_existing_and_headroom(
     requested: usize,
     existing_resident_bytes: usize,
     available_device_bytes: usize,
+    headroom_bytes: usize,
 ) -> usize {
     let remaining_requested = requested.saturating_sub(existing_resident_bytes);
     if remaining_requested == 0 {
@@ -473,19 +513,35 @@ pub(crate) fn clamp_resident_budget_with_existing(
     let additional = preflight_cache_budget(
         remaining_requested,
         available_device_bytes,
-        V4_DEVICE_CAPACITY_HEADROOM_BYTES,
+        headroom_bytes,
         "fixed_resident",
     );
     existing_resident_bytes.saturating_add(additional)
 }
 
+#[cfg(test)]
+pub(crate) fn clamp_resident_budget_with_existing(
+    requested: usize,
+    existing_resident_bytes: usize,
+    available_device_bytes: usize,
+) -> usize {
+    clamp_resident_budget_with_existing_and_headroom(
+        requested,
+        existing_resident_bytes,
+        available_device_bytes,
+        V4_DEVICE_CAPACITY_HEADROOM_BYTES,
+    )
+}
+
 /// Computes the total residency budget in bytes taking already-resident bytes
-/// into account so repeated serve requests never exceed `COLIBRI_V4_FIXED_RESIDENT_GIB`
-/// or repeatedly claim fresh VRAM headroom beyond the configured cap.
+/// and the unified `headroom_bytes` (`COLIBRI_V4_VRAM_HEADROOM_MIB`) into
+/// account so repeated serve requests never exceed `COLIBRI_V4_FIXED_RESIDENT_GIB`
+/// or claim VRAM below the configured safety headroom.
 pub(crate) fn flash_b1_resident_budget_bytes_with_existing(
     spec: &'static v4_spec::V4Spec,
     requests: usize,
     existing_resident_bytes: usize,
+    headroom_bytes: usize,
 ) -> Result<usize, Box<dyn Error>> {
     if !flash_b1_resident_enabled(spec, requests)? {
         return Ok(existing_resident_bytes);
@@ -504,10 +560,11 @@ pub(crate) fn flash_b1_resident_budget_bytes_with_existing(
             (gib * 1024.0 * 1024.0 * 1024.0) as usize
         }
     };
-    Ok(clamp_resident_budget_with_existing(
+    Ok(clamp_resident_budget_with_existing_and_headroom(
         requested,
         existing_resident_bytes,
         device_available_bytes()?,
+        headroom_bytes,
     ))
 }
 
@@ -567,74 +624,14 @@ pub(crate) fn b2_raw_runtime_ledger(
     ))
 }
 
-pub(crate) fn load_b2_raw_runtime(
-    model_dir: &std::path::Path,
-    layer: usize,
-    stream: &CudaStream,
-) -> Result<B2RawRuntime, Box<dyn Error>> {
-    load_b2_raw_runtime_for(&v4_spec::PRO, model_dir, layer, stream)
-}
-
-pub(crate) fn load_b2_raw_runtime_for(
-    spec: &'static v4_spec::V4Spec,
-    model_dir: &std::path::Path,
-    layer: usize,
-    stream: &CudaStream,
-) -> Result<B2RawRuntime, Box<dyn Error>> {
-    // Request-specific router metadata belongs to the request ledger, not the
-    // immutable layer runtime. `load_layer_state_weights` accepts this empty
-    // row set only to build the hash-router mode without reading a request row.
-    let (mut host, telemetry) = load_layer_host_inner_for(spec, model_dir, layer, &[], true)?;
-    let raw_wo_a = host
-        .tail
-        .wo_a_raw
-        .take()
-        .ok_or("B2 raw layer host omitted wo_a")?;
-    load_b2_raw_runtime_from_host_ref_for(
-        spec, model_dir, layer, &host, &raw_wo_a, telemetry, stream,
-    )
-}
-
-/// Uploads a layer from a host payload the caller keeps.
+/// Uploads a layer from a host payload the caller keeps, optionally restaging
+/// into an existing `LayerDeviceWeights` (the fixed-layer slot) instead of
+/// rebuilding device buffers per layer.
 ///
-/// The Flash B1 decode loop borrows the payload out of its retention cache here.
-/// Because the caller owns it, releasing it is the caller's step, and a retained
-/// payload outlives the layer instead of being rebuilt next token. Raw `wo_a`
-/// travels beside the host, never inside it: `new_layer` rejects a host that
-/// still carries it.
-pub(crate) fn load_b2_raw_runtime_from_host_ref_for(
-    spec: &'static v4_spec::V4Spec,
-    model_dir: &std::path::Path,
-    layer: usize,
-    host: &DecodedLayerHost,
-    raw_wo_a_host: &[u8],
-    telemetry: FixedLoadTelemetry,
-    stream: &CudaStream,
-) -> Result<B2RawRuntime, Box<dyn Error>> {
-    load_b2_raw_runtime_from_host_ref_with_weights(
-        spec,
-        model_dir,
-        layer,
-        host,
-        raw_wo_a_host,
-        telemetry,
-        stream,
-        None,
-    )
-}
-
-/// Same as [`load_b2_raw_runtime_from_host_ref_for`], but the caller may hand in
-/// an existing `LayerDeviceWeights` to restage into instead of building one.
-///
-/// This is the fixed-layer slot: the weights already carry the right buffers for
-/// this layer type, so the ~20 `cuMemAlloc`/`cuMemFree` pairs per layer go away.
-/// The byte ledger stays what it was — a restage copies the whole tensor set, and
-/// `num_bytes()` measures exactly that. The restage itself runs in the caller
-/// (`FixedLayerSlot::take_restaged`), which starts its own timer before handing
-/// the slot in and overwrites `fixed_h2d_ns` with the whole span, so a restaged
-/// layer's time-to-device covers the restage and not just the small wo_a upload.
-/// The honest witness for this change is still the `fixed` wall in the phase
-/// profile plus the output digests, not the byte account.
+/// Raw `wo_a` travels beside the host, never inside it: `new_layer` rejects a
+/// host that still carries it. The caller (`load_flash_b1_layer_from_host`)
+/// wraps both slot restage and `wo_a` upload into `fixed_h2d_ns`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_b2_raw_runtime_from_host_ref_with_weights(
     spec: &'static v4_spec::V4Spec,
     model_dir: &std::path::Path,
@@ -702,13 +699,13 @@ pub(crate) fn load_b2_raw_runtime_from_host_ref_with_weights(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_b2_layer<'module>(
     context: &std::sync::Arc<CudaContext>,
     module: &'module kernels::LoadedModule,
     stream: &std::sync::Arc<CudaStream>,
     flash_cublas: Option<&FlashCublasSession>,
     runtime: &LoadedLayerRuntime,
-    lanes: &mut [ExpertSlot<'_>],
     hash_ids: &[i64],
     hidden: &[u16],
     token_id: i64,
@@ -719,7 +716,6 @@ pub(crate) fn step_b2_layer<'module>(
     attention_scratch: Option<&mut AttentionDeviceScratch>,
 ) -> Result<(Vec<u16>, B2LayerDigest, LayerStageTelemetry), Box<dyn Error>> {
     let layer = runtime.weights.layer;
-    let spec = runtime.weights.spec;
     let mut result = None;
     persistent.transaction(layer, |state| {
         let run = step_real_layer_rows(
@@ -728,7 +724,7 @@ pub(crate) fn step_b2_layer<'module>(
             stream,
             flash_cublas,
             runtime,
-            (spec == &v4_spec::PRO).then_some(lanes),
+            None,
             None,
             None,
             hash_ids,
@@ -771,69 +767,6 @@ pub(crate) fn step_b2_layer<'module>(
     result.ok_or_else(|| "B2 layer transaction produced no result".into())
 }
 
-pub(crate) fn prepare_b2_prefix(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    model_dir: &std::path::Path,
-    token_id: i64,
-    lanes: &mut [ExpertSlot<'_>],
-) -> Result<Vec<u16>, Box<dyn Error>> {
-    let mut hidden = prepare_b2_initial_hidden(model_dir, token_id)?;
-    let mut persistent = v4_state::V4SerialPersistentState::new(1)?;
-    for layer in 0..3 {
-        let (runtime, _) = load_layer_runtime(model_dir, layer, &[token_id], stream)?;
-        let hash_ids = load_layer_hash_ids(model_dir, layer, &[token_id])?;
-        let mut next = None;
-        persistent.transaction(layer, |state| {
-            next = Some(
-                step_real_layer_rows(
-                    context,
-                    module,
-                    stream,
-                    None,
-                    &runtime,
-                    Some(lanes),
-                    None,
-                    None,
-                    &hash_ids,
-                    &hidden,
-                    &[token_id],
-                    0,
-                    Some(state),
-                    None,
-                    None,
-                    false,
-                    None,
-                    false,
-                    None,
-                    None,
-                    None,
-                    None, // attention device chain (not this path)
-                )?
-                .output,
-            );
-            Ok(())
-        })?;
-        hidden = next.ok_or("B2 prefix transaction produced no output")?;
-    }
-    Ok(hidden)
-}
-
-pub(crate) fn prepare_b2_initial_hidden(
-    model_dir: &std::path::Path,
-    token_id: i64,
-) -> Result<Vec<u16>, Box<dyn Error>> {
-    Ok(prepare_b2_initial_hidden_with_source_bytes(model_dir, token_id)?.0)
-}
-
-pub(crate) fn prepare_b2_initial_hidden_with_source_bytes(
-    model_dir: &std::path::Path,
-    token_id: i64,
-) -> Result<(Vec<u16>, usize), Box<dyn Error>> {
-    prepare_b2_initial_hidden_with_source_bytes_for(&v4_spec::PRO, model_dir, token_id)
-}
-
 pub(crate) fn prepare_b2_initial_hidden_with_source_bytes_for(
     spec: &'static v4_spec::V4Spec,
     model_dir: &std::path::Path,
@@ -847,74 +780,4 @@ pub(crate) fn prepare_b2_initial_hidden_with_source_bytes_for(
         hidden.extend_from_slice(&embedding);
     }
     Ok((hidden, initial_state_source_bytes))
-}
-
-pub(crate) fn prepare_two_token_prefix(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    model_dir: &std::path::Path,
-    token_ids: [i64; 2],
-    lanes: &mut [ExpertSlot<'_>],
-) -> Result<[Vec<u16>; 2], Box<dyn Error>> {
-    let mut hidden = token_ids
-        .map(|token_id| v4_state::load(model_dir, &[token_id]).map(|state| state.embedding))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|embedding| {
-            let mut row = Vec::with_capacity(v4_state::HC * v4_state::HIDDEN);
-            for _ in 0..v4_state::HC {
-                row.extend_from_slice(&embedding);
-            }
-            row
-        })
-        .collect::<Vec<_>>();
-    let mut persistent = v4_state::V4SerialPersistentState::new(2)?;
-    for layer in 0..3 {
-        let (runtime, _) = load_layer_runtime(model_dir, layer, &token_ids, stream)?;
-        let hash_ids = load_layer_hash_ids(model_dir, layer, &token_ids)?;
-        for position in 0..2 {
-            let row_hash_ids = if runtime.weights.hash_router {
-                &hash_ids[position * v4_router::V4_TOPK..(position + 1) * v4_router::V4_TOPK]
-            } else {
-                &[]
-            };
-            let mut next = None;
-            persistent.transaction(layer, |state| {
-                next = Some(
-                    step_real_layer_rows(
-                        context,
-                        module,
-                        stream,
-                        None,
-                        &runtime,
-                        Some(lanes),
-                        None,
-                        None,
-                        row_hash_ids,
-                        &hidden[position],
-                        &[token_ids[position]],
-                        position,
-                        Some(state),
-                        None,
-                        None,
-                        false,
-                        None,
-                        false,
-                        None,
-                        None,
-                        None,
-                        None, // attention device chain (not this path)
-                    )?
-                    .output,
-                );
-                Ok(())
-            })?;
-            hidden[position] = next.ok_or("two-token prefix produced no output")?;
-        }
-    }
-    hidden
-        .try_into()
-        .map_err(|_| "two-token prefix changed row count".into())
 }

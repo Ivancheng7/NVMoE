@@ -157,13 +157,17 @@ fn b2_generate_env_and_context_validation_require_two_bounded_prompts() {
     let prompts = parse_b2_generate_token_ids::<2>("0, 1; 2", "COLIBRI_V4_B2_TOKEN_IDS").unwrap();
     assert_eq!(prompts, [vec![0, 1], vec![2]]);
     assert_eq!(
-        validate_b2_generate_inputs::<2>(&prompts, 1).unwrap(),
+        validate_b2_generate_inputs_with_max_context::<2>(&prompts, 1, DEFAULT_V4_MAX_CONTEXT)
+            .unwrap(),
         [2, 1]
     );
     assert!(parse_b2_generate_token_ids::<2>("0;", "COLIBRI_V4_B2_TOKEN_IDS").is_err());
     assert!(parse_b2_generate_token_ids::<2>("0;1;2", "COLIBRI_V4_B2_TOKEN_IDS").is_err());
     assert!(parse_b2_generate_token_ids::<2>("0, nope;1", "COLIBRI_V4_B2_TOKEN_IDS").is_err());
-    assert!(validate_b2_generate_inputs::<2>(&prompts, 0).is_err());
+    assert!(
+        validate_b2_generate_inputs_with_max_context::<2>(&prompts, 0, DEFAULT_V4_MAX_CONTEXT)
+            .is_err()
+    );
     let at_window = [vec![0; v4_state::KV_WINDOW], vec![1]];
     assert!(
         validate_b2_generate_inputs_with_max_context::<2>(&at_window, 2, v4_state::KV_WINDOW)
@@ -191,7 +195,11 @@ fn flash_0731_base_input_is_one_bounded_profile_checked_prompt() {
     )
     .unwrap();
     assert_eq!(prompts, [vec![0, 128_799]]);
-    assert_eq!(validate_b2_generate_inputs::<1>(&prompts, 1).unwrap(), [2]);
+    assert_eq!(
+        validate_b2_generate_inputs_with_max_context::<1>(&prompts, 1, DEFAULT_V4_MAX_CONTEXT)
+            .unwrap(),
+        [2]
+    );
     assert!(
         parse_b2_generate_token_ids_for::<1>(
             &v4_spec::FLASH_0731,
@@ -1210,7 +1218,8 @@ fn b4_generate_survivors_keep_active_row_metadata_and_conserve_ledgers() {
     let prompts =
         parse_b2_generate_token_ids::<4>("10;20;30;40", "COLIBRI_V4_B4_TOKEN_IDS").unwrap();
     assert_eq!(
-        validate_b2_generate_inputs::<4>(&prompts, 1).unwrap(),
+        validate_b2_generate_inputs_with_max_context::<4>(&prompts, 1, DEFAULT_V4_MAX_CONTEXT)
+            .unwrap(),
         [1, 1, 1, 1]
     );
     let active = [false, true, false, true];
@@ -1270,56 +1279,9 @@ fn b4_generate_survivors_keep_active_row_metadata_and_conserve_ledgers() {
 }
 
 #[test]
-fn b4_greedy_abba_sequence_and_ledger_combine() {
+fn b2_raw_runtime_ledger_and_ordered_layer_digest_sensitivity() {
     let (source, h2d) = b2_raw_runtime_ledger(64, 128, 64).unwrap();
     assert_eq!((source, h2d), (64, 192));
-    assert_eq!(
-        (0..4).map(b2_serial_first).collect::<Vec<_>>(),
-        vec![true, false, false, true]
-    );
-    let mut first = B2Physical {
-        fixed_source_bytes: 10,
-        fixed_h2d_bytes: 20,
-        request_router_metadata_source_bytes: 3,
-        request_router_metadata_h2d_bytes: 3,
-        routed_source_bytes: 30,
-        routed_h2d_bytes: 30,
-        initial_state_source_bytes: 4,
-        final_head_source_bytes: 5,
-    };
-    first
-        .checked_add_assign(B2Physical {
-            fixed_source_bytes: 10,
-            fixed_h2d_bytes: 20,
-            request_router_metadata_source_bytes: 3,
-            request_router_metadata_h2d_bytes: 3,
-            routed_source_bytes: 30,
-            routed_h2d_bytes: 30,
-            initial_state_source_bytes: 4,
-            final_head_source_bytes: 5,
-        })
-        .unwrap();
-    assert_eq!(first.fixed_source_bytes, 20);
-    assert_eq!(first.routed_source_bytes, 60);
-    assert_eq!(first.initial_state_source_bytes, 8);
-    assert_eq!(first.final_head_source_bytes, 10);
-    let a: B2GenerateSummary<4> = B2GenerateSummary {
-        requests: std::array::from_fn(|_| serde_json::json!({"argmax": 7})),
-        physical: first,
-        duration_ns: b4_greedy_a_duration_ns(4, 6).unwrap(),
-        peak_device_bytes: 20,
-    };
-    let b: B2GenerateSummary<4> = B2GenerateSummary {
-        requests: std::array::from_fn(|_| serde_json::json!({"argmax": 7})),
-        physical: B2Physical::default(),
-        duration_ns: 5,
-        peak_device_bytes: 10,
-    };
-    assert_eq!(a.requests, b.requests);
-    assert_eq!(a.physical.fixed_source_bytes, 20);
-    assert_eq!(a.duration_ns, 10);
-    assert_eq!(b.duration_ns, 5);
-    assert!(b4_greedy_a_duration_ns(u64::MAX, 1).is_err());
 
     let digest = B2LayerDigest {
         layer: 0,
@@ -1425,7 +1387,7 @@ fn b2_generate_result_includes_final_digest_and_request_ledgers() {
         .unwrap();
     physical.record_initial_state_source_bytes(14).unwrap();
     physical.record_final_head_source_bytes(28).unwrap();
-    let ledger = physical.json();
+    let ledger = physical.json_with_prefetch(None);
     assert_eq!(ledger["fixed_source_bytes"], 101);
     assert_eq!(ledger["request_router_metadata_source_bytes"], 48);
     assert_eq!(ledger["routed_h2d_bytes"], 606);
@@ -2517,24 +2479,6 @@ fn qd4_supervisor_reaps_six_jobs_and_propagates_error_and_panic() {
 }
 
 #[test]
-fn b2_layer_stationary_plan_loads_each_fixed_layer_once() {
-    let steps = [(3, [0, 1]), (4, [0, 1])];
-    assert_eq!(
-        (0..8).map(b2_serial_first).collect::<Vec<_>>(),
-        [true, false, false, true, true, false, false, true]
-    );
-    assert_eq!((0..12).filter(|&repeat| b2_serial_first(repeat)).count(), 6);
-    assert_eq!(
-        steps
-            .iter()
-            .map(|(layer, _)| *layer)
-            .collect::<HashSet<_>>()
-            .len(),
-        2
-    );
-}
-
-#[test]
 fn e4m3fn_gpu_decode_matches_all_codepoints() {
     let context = CudaContext::new(0).expect("create CUDA context");
     let stream = context.default_stream();
@@ -3612,65 +3556,67 @@ fn sparse_attention_score_reuse_is_bit_exact_at_l3_l4_boundaries_and_faster_loca
     );
 }
 
+fn ref_decode_e4m3fn(bits: u8) -> f32 {
+    let sign = if (bits & 0x80) != 0 {
+        -1.0_f32
+    } else {
+        1.0_f32
+    };
+    let exp = (bits >> 3) & 0x0f;
+    let mant = bits & 0x07;
+    if exp == 0 {
+        sign * (mant as f32) * (1.0_f32 / 512.0_f32)
+    } else if exp == 15 && mant == 7 {
+        f32::NAN
+    } else {
+        let scale = f32::from_bits((exp as u32 + 120) << 23);
+        sign * (1.0_f32 + (mant as f32) * 0.125_f32) * scale
+    }
+}
+
+fn ref_quantize_e4m3fn_exhaustive(value: f32) -> u8 {
+    let sign = if value.to_bits() >> 31 != 0 {
+        0x80_u8
+    } else {
+        0_u8
+    };
+    if value.is_nan() {
+        // Matches original exhaustive 0..=126 loop: NaN distance never beats INFINITY.
+        return sign;
+    }
+    let magnitude = value.abs();
+    if magnitude == 0.0 {
+        return sign;
+    }
+    if magnitude >= 448.0 {
+        return sign | 0x7e;
+    }
+    let mut best_bits = 0_u8;
+    let mut best_diff = f32::INFINITY;
+    for bits in 0_u8..=126 {
+        let candidate = ref_decode_e4m3fn(bits);
+        let diff = (magnitude - candidate).abs();
+        if diff < best_diff || (diff == best_diff && (bits & 1) == 0 && (best_bits & 1) != 0) {
+            best_diff = diff;
+            best_bits = bits;
+        }
+    }
+    sign | best_bits
+}
+
+fn ref_pow2_ceil_scale(max_abs: f32) -> (u8, f32) {
+    let scaled = max_abs.max(1e-4_f32) / 448.0_f32;
+    let bits = scaled.to_bits();
+    let mut exp = (bits >> 23) & 0xff;
+    if (bits & 0x007f_ffff) != 0 && exp < 254 {
+        exp += 1;
+    }
+    let e8m0 = exp as u8;
+    (e8m0, f32::from_bits((e8m0 as u32) << 23))
+}
+
 #[test]
 fn boost_fp8_quantize_warp_parallel_matches_cpu_reference_bit_exact() {
-    fn ref_decode_e4m3fn(bits: u8) -> f32 {
-        let sign = if (bits & 0x80) != 0 {
-            -1.0_f32
-        } else {
-            1.0_f32
-        };
-        let exp = (bits >> 3) & 0x0f;
-        let mant = bits & 0x07;
-        if exp == 0 {
-            sign * (mant as f32) * (1.0_f32 / 512.0_f32)
-        } else if exp == 15 && mant == 7 {
-            f32::NAN
-        } else {
-            let scale = f32::from_bits((exp as u32 + 120) << 23);
-            sign * (1.0_f32 + (mant as f32) * 0.125_f32) * scale
-        }
-    }
-    fn ref_quantize_e4m3fn_exhaustive(value: f32) -> u8 {
-        let sign = if value.to_bits() >> 31 != 0 {
-            0x80_u8
-        } else {
-            0_u8
-        };
-        if value.is_nan() {
-            // Matches original exhaustive 0..=126 loop: NaN distance never beats INFINITY.
-            return sign;
-        }
-        let magnitude = value.abs();
-        if magnitude == 0.0 {
-            return sign;
-        }
-        if magnitude >= 448.0 {
-            return sign | 0x7e;
-        }
-        let mut best_bits = 0_u8;
-        let mut best_diff = f32::INFINITY;
-        for bits in 0_u8..=126 {
-            let candidate = ref_decode_e4m3fn(bits);
-            let diff = (magnitude - candidate).abs();
-            if diff < best_diff || (diff == best_diff && (bits & 1) == 0 && (best_bits & 1) != 0) {
-                best_diff = diff;
-                best_bits = bits;
-            }
-        }
-        sign | best_bits
-    }
-    fn ref_pow2_ceil_scale(max_abs: f32) -> (u8, f32) {
-        let scaled = max_abs.max(1e-4_f32) / 448.0_f32;
-        let bits = scaled.to_bits();
-        let mut exp = (bits >> 23) & 0xff;
-        if (bits & 0x007f_ffff) != 0 && exp < 254 {
-            exp += 1;
-        }
-        let e8m0 = exp as u8;
-        (e8m0, f32::from_bits((e8m0 as u32) << 23))
-    }
-
     let context = CudaContext::new(0).unwrap();
     let stream = context.default_stream();
     let module = kernels::load(&context).unwrap();
@@ -4409,44 +4355,6 @@ fn boost_prefix_kv_cache_and_expand_for_context_edge_cases() {
 
 #[test]
 fn boost_fp8_quantize_exhaustive_all_bf16_patterns_and_odd_final_head_matvec() {
-    fn ref_decode_e4m3fn(bits: u8) -> f32 {
-        let sign = if (bits & 0x80) != 0 {
-            -1.0_f32
-        } else {
-            1.0_f32
-        };
-        let exp = (bits >> 3) & 0x0f;
-        let mant = bits & 0x07;
-        if exp == 0 {
-            sign * (mant as f32) * (1.0_f32 / 512.0_f32)
-        } else if exp == 15 && mant == 7 {
-            f32::NAN
-        } else {
-            let scale = f32::from_bits((exp as u32 + 120) << 23);
-            sign * (1.0_f32 + (mant as f32) * 0.125_f32) * scale
-        }
-    }
-    fn ref_quantize(value: f32) -> u8 {
-        let sign = if value.to_bits() >> 31 != 0 { 0x80 } else { 0 };
-        if value.is_nan() {
-            return sign;
-        }
-        let mag = value.abs();
-        if mag >= 448.0 {
-            return sign | 0x7e;
-        }
-        let mut best_bits = 0_u8;
-        let mut best_diff = f32::INFINITY;
-        for bits in 0_u8..=126 {
-            let diff = (mag - ref_decode_e4m3fn(bits)).abs();
-            if diff < best_diff || (diff == best_diff && (bits & 1) == 0 && (best_bits & 1) != 0) {
-                best_diff = diff;
-                best_bits = bits;
-            }
-        }
-        sign | best_bits
-    }
-
     let context = CudaContext::new(0).unwrap();
     let stream = context.default_stream();
     let module = kernels::load(&context).unwrap();
@@ -4486,7 +4394,7 @@ fn boost_fp8_quantize_exhaustive_all_bf16_patterns_and_odd_final_head_matvec() {
         );
         for (i, &bf) in chunk.iter().enumerate() {
             let idx = blk * 128 + i;
-            let expected = ref_quantize(v4_router::bf16_to_f32(bf));
+            let expected = ref_quantize_e4m3fn_exhaustive(v4_router::bf16_to_f32(bf));
             assert_eq!(
                 unit_gpu_q[idx], expected,
                 "unit-scale exhaustive bf16 quant mismatch at bf16=0x{bf:04x}"
@@ -4506,14 +4414,7 @@ fn boost_fp8_quantize_exhaustive_all_bf16_patterns_and_odd_final_head_matvec() {
         let max_abs = chunk
             .iter()
             .fold(0.0_f32, |m, &b| m.max(v4_router::bf16_to_f32(b).abs()));
-        let scaled = max_abs.max(1e-4_f32) / 448.0_f32;
-        let bits = scaled.to_bits();
-        let mut exp = (bits >> 23) & 0xff;
-        if (bits & 0x007f_ffff) != 0 && exp < 254 {
-            exp += 1;
-        }
-        let exp_s = exp as u8;
-        let scale = f32::from_bits((exp_s as u32) << 23);
+        let (exp_s, scale) = ref_pow2_ceil_scale(max_abs);
         assert_eq!(
             gpu_s[blk], exp_s,
             "exhaustive bf16 scale mismatch at blk {blk}"
@@ -4530,7 +4431,7 @@ fn boost_fp8_quantize_exhaustive_all_bf16_patterns_and_odd_final_head_matvec() {
                     "NaN bf16=0x{bf:04x} scale={scale} produced non-zero magnitude"
                 );
             } else {
-                let expected = ref_quantize(quot);
+                let expected = ref_quantize_e4m3fn_exhaustive(quot);
                 assert_eq!(
                     gpu_q[idx], expected,
                     "exhaustive bf16 quant mismatch at bf16=0x{bf:04x} scale={scale}"
@@ -5658,288 +5559,251 @@ fn module_c_p2_mhc_sinkhorn_block_parallel_matches_scalar_bit_exact() {
 }
 
 #[test]
-fn module_c_gpu_cross_layer_predictor_matches_real_router_self_check() {
-    let context = CudaContext::new(0).unwrap();
-    let stream = context.default_stream();
-    let module = kernels::load(&context).unwrap();
-    let spec = &v4_spec::FLASH_0731;
-    let hidden = spec.hidden;
-    let experts = spec.routed_experts;
-    let full_in = v4_state::HC * hidden;
-
-    let mut seed = 0x1337_beef_cafe_4242_u64;
-    let mut next_f32 = |scale: f32| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (((seed >> 32) as i32) as f32) * (scale / (i32::MAX as f32))
-    };
-
-    let input_host: Vec<u16> = (0..full_in)
-        .map(|_| v4_router::f32_to_bf16_rne(next_f32(1.5)))
-        .collect();
-    let hc_fn_host: Vec<f32> = (0..v4_state::MIX * full_in)
-        .map(|_| next_f32(0.05))
-        .collect();
-    let hc_scale_host = vec![0.1_f32, 0.1, 0.1];
-    let hc_base_host: Vec<f32> = (0..v4_state::MIX)
-        .map(|i| (i as f32) * 0.02 - 0.1)
-        .collect();
-    let ffn_norm_host: Vec<u16> = (0..hidden)
-        .map(|_| v4_router::f32_to_bf16_rne(1.0 + next_f32(0.1)))
-        .collect();
-    let gate_host: Vec<u16> = (0..experts * hidden)
-        .map(|_| v4_router::f32_to_bf16_rne(next_f32(0.2)))
-        .collect();
-    // Give 6 distinct experts a clear bias margin so FP sum-order ULPs cannot tie-break differently.
-    let mut bias_host: Vec<f32> = (0..experts).map(|_| next_f32(0.05)).collect();
-    let expected_top6 = [199_u16, 42, 7, 250, 111, 3];
-    for (rank, &eid) in expected_top6.iter().enumerate() {
-        bias_host[usize::from(eid)] = 2.0 - (rank as f32) * 0.15;
-    }
-
-    let input_dev = DeviceBuffer::from_host(&stream, &input_host).unwrap();
-    let hc_fn_dev = DeviceBuffer::from_host(&stream, &hc_fn_host).unwrap();
-    let hc_scale_dev = DeviceBuffer::from_host(&stream, &hc_scale_host).unwrap();
-    let hc_base_dev = DeviceBuffer::from_host(&stream, &hc_base_host).unwrap();
-    let ffn_norm_dev = DeviceBuffer::from_host(&stream, &ffn_norm_host).unwrap();
-    let gate_dev = DeviceBuffer::from_host(&stream, &gate_host).unwrap();
-    let bias_dev = DeviceBuffer::from_host(&stream, &bias_host).unwrap();
-
-    // 1. Run real canonical router pipeline on the same inputs.
-    let mut mixes = DeviceBuffer::<f32>::zeroed(&stream, v4_state::MIX).unwrap();
-    let mut pre = DeviceBuffer::<f32>::zeroed(&stream, v4_state::HC).unwrap();
-    let mut post = DeviceBuffer::<f32>::zeroed(&stream, v4_state::HC).unwrap();
-    let mut comb = DeviceBuffer::<f32>::zeroed(&stream, v4_state::HC * v4_state::HC).unwrap();
-    let mut collapsed = DeviceBuffer::<u16>::zeroed(&stream, hidden).unwrap();
-    let mut trace = DeviceBuffer::<f32>::zeroed(&stream, 41 * v4_state::HC * v4_state::HC).unwrap();
-    let mut squares = DeviceBuffer::<f32>::zeroed(&stream, hidden).unwrap();
-    let mut ffn_in = DeviceBuffer::<u16>::zeroed(&stream, hidden).unwrap();
-    let mut logits = DeviceBuffer::<f32>::zeroed(&stream, experts).unwrap();
-    let mut real_ids = DeviceBuffer::<i32>::zeroed(&stream, 6).unwrap();
-    let mut real_weights = DeviceBuffer::<f32>::zeroed(&stream, 6).unwrap();
-    let empty_hash = DeviceBuffer::<i64>::zeroed(&stream, 0).unwrap();
-    let mut empty0 = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
-    let mut empty1 = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
-    let mut empty2 = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
-    let mut empty3 = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
-
-    unsafe {
-        module
-            .mhc_linear_v4_bf16(
-                &stream,
-                LaunchConfig::for_num_elems(32),
-                &input_dev,
-                &hc_fn_dev,
-                &mut mixes,
-            )
-            .unwrap();
-        module
-            .mhc_sinkhorn_block_v4_bf16(
-                &stream,
-                LaunchConfig {
-                    grid_dim: (1, 1, 1),
-                    block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
-                },
-                &input_dev,
-                &mixes,
-                &hc_scale_dev,
-                &hc_base_dev,
-                &mut pre,
-                &mut post,
-                &mut comb,
-                &mut collapsed,
-                &mut trace,
-            )
-            .unwrap();
-    }
-    step_flash_learned_rmsnorm_4096_device_with_scratch(
-        &module,
-        &stream,
-        &collapsed,
-        &ffn_norm_dev,
-        &mut squares,
-        &mut ffn_in,
-        &mut empty0,
-    )
-    .unwrap();
-    unsafe {
-        module
-            .gate_logits_v4_bf16(
-                &stream,
-                LaunchConfig::for_num_elems(experts as u32),
-                &ffn_in,
-                &gate_dev,
-                &mut logits,
-                hidden as u32,
-                experts as u32,
-            )
-            .unwrap();
-        module
-            .select_v4_router(
-                &stream,
-                LaunchConfig::for_num_elems(1),
-                &logits,
-                &bias_dev,
-                &empty_hash,
-                &mut real_ids,
-                &mut real_weights,
-                &mut empty0,
-                &mut empty1,
-                &mut empty2,
-                &mut empty3,
-                0,
-                experts as u32,
-                spec.route_scale(),
-                0,
-            )
-            .unwrap();
-    }
-    let real_top6: Vec<u16> = real_ids
-        .to_host_vec(&stream)
-        .unwrap()
-        .into_iter()
-        .map(|id| id as u16)
-        .collect();
-
-    // 2. Run Module C's 3-kernel lightweight predictor on its own stream.
-    let pred_stream = context.new_stream().unwrap();
-    let mut pred_ffn = DeviceBuffer::<f32>::zeroed(&pred_stream, hidden).unwrap();
-    let mut pred_scores = DeviceBuffer::<f32>::zeroed(&pred_stream, experts).unwrap();
-    let mut pred_top6_dev = DeviceBuffer::<u16>::zeroed(&pred_stream, 6).unwrap();
-    let mut pred_top6_host = PinnedHostBuffer::<u16>::zeroed(&context, 6).unwrap();
-
-    let run_predictor = |pred_ffn: &mut DeviceBuffer<f32>,
-                         pred_scores: &mut DeviceBuffer<f32>,
-                         pred_top6_dev: &mut DeviceBuffer<u16>,
-                         pred_top6_host: &mut PinnedHostBuffer<u16>| {
-        unsafe {
-            module
-                .predict_v4_mhc_pre_collapse_rmsnorm_4096(
-                    &pred_stream,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (512, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    &input_dev,
-                    &hc_fn_dev,
-                    &hc_scale_dev,
-                    &hc_base_dev,
-                    &ffn_norm_dev,
-                    pred_ffn,
-                )
-                .unwrap();
-            module
-                .predict_v4_router_scores_bf16_4096(
-                    &pred_stream,
-                    LaunchConfig {
-                        grid_dim: ((experts / 8) as u32, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    pred_ffn,
-                    &gate_dev,
-                    &bias_dev,
-                    pred_scores,
-                    experts as u32,
-                    0,
-                )
-                .unwrap();
-            module
-                .predict_v4_select_top6_u16(
-                    &pred_stream,
-                    LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (1, 1, 1),
-                        shared_mem_bytes: 0,
-                    },
-                    pred_scores,
-                    pred_top6_dev,
-                    experts as u32,
-                )
-                .unwrap();
-            pred_top6_dev
-                .copy_to_pinned_host_async(&pred_stream, pred_top6_host)
-                .unwrap();
+fn p0_incremental_token_decoder_multibyte_utf8_emoji_and_o1_window() {
+    // Byte-level BPE style mock tokenizer where tokens map to raw UTF-8 byte fragments.
+    let vocab: Vec<&[u8]> = vec![
+        b"Hello",             // 0
+        b" ",                 // 1
+        b"world",             // 2
+        b"!",                 // 3
+        &[0xE4],              // 4: byte 1/3 of '你' (E4 BD A0)
+        &[0xBD, 0xA0],        // 5: bytes 2..3 of '你'
+        &[0xE5, 0xA5],        // 6: bytes 1..2 of '好' (E5 A5 BD)
+        &[0xBD],              // 7: byte 3/3 of '好'
+        &[0xE4, 0xB8, 0x96],  // 8: full '世'
+        &[0xE7],              // 9: byte 1/3 of '界' (E7 95 8C)
+        &[0x95],              // 10: byte 2/3 of '界'
+        &[0x8C],              // 11: byte 3/3 of '界'
+        &[0xF0, 0x9F],        // 12: bytes 1..2 of '🚀' (F0 9F 9A 80)
+        &[0x9A],              // 13: byte 3/4 of '🚀'
+        &[0x80, 0xF0],        // 14: byte 4/4 of '🚀' + byte 1/4 of '🎉' (F0 9F 8E 89)
+        &[0x9F, 0x8E],        // 15: bytes 2..3 of '🎉'
+        &[0x89],              // 16: byte 4/4 of '🎉'
+        &[0xFF],              // 17: stray invalid UTF-8 byte
+    ];
+    let decode_bytes = |ids: &[i64]| -> Result<String, &'static str> {
+        let mut raw = Vec::new();
+        for &id in ids {
+            raw.extend_from_slice(vocab[id as usize]);
         }
-        pred_stream.synchronize().unwrap();
+        Ok(String::from_utf8_lossy(&raw).into_owned())
     };
 
-    // Warmup + verify exact Top-6 self-check.
-    run_predictor(
-        &mut pred_ffn,
-        &mut pred_scores,
-        &mut pred_top6_dev,
-        &mut pred_top6_host,
-    );
-    assert_eq!(pred_top6_host.as_slice(), real_top6.as_slice());
-
-    // Benchmark 100 iterations to confirm < 0.15 ms/layer latency target.
-    let iters = 100;
-    let started = std::time::Instant::now();
-    for _ in 0..iters {
-        run_predictor(
-            &mut pred_ffn,
-            &mut pred_scores,
-            &mut pred_top6_dev,
-            &mut pred_top6_host,
+    // 1. Multi-byte Chinese + 4-byte overlapping emoji split across 2..4 tokens.
+    let seq = [0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 3];
+    let mut dec = IncrementalTokenDecoder::new();
+    let mut chunks = Vec::new();
+    for &id in &seq {
+        let delta = dec.push(id, decode_bytes).unwrap();
+        assert!(
+            !delta.contains('\u{FFFD}'),
+            "incomplete UTF-8 must be held until valid codepoint completes; got {delta:?}"
         );
+        chunks.push(delta);
     }
-    let avg_us = started.elapsed().as_secs_f64() * 1e6 / iters as f64;
-    eprintln!(
-        "BENCH cross-layer predictor (3 micro-kernels + pinned D2H + sync): avg={avg_us:.2} us/layer"
+    let tail = dec.flush(decode_bytes).unwrap();
+    assert!(tail.is_empty());
+    let streamed: String = chunks.concat();
+    let full = decode_bytes(&seq).unwrap();
+    assert_eq!(streamed, "Hello 你好世界🚀🎉!");
+    assert_eq!(streamed, full);
+
+    // 2. Truncated multi-byte sequence flushed at EOS / max_tokens boundary.
+    let truncated = [0, 1, 4, 5, 6]; // "Hello 你" + incomplete first 2 bytes of '好'
+    let mut dec_trunc = IncrementalTokenDecoder::new();
+    let mut streamed_trunc = String::new();
+    for &id in &truncated {
+        streamed_trunc.push_str(&dec_trunc.push(id, decode_bytes).unwrap());
+    }
+    assert_eq!(streamed_trunc, "Hello 你");
+    streamed_trunc.push_str(&dec_trunc.flush(decode_bytes).unwrap());
+    assert_eq!(streamed_trunc, decode_bytes(&truncated).unwrap());
+
+    // 3. Stray invalid byte mid-stream does not duplicate history or stall subsequent text.
+    let with_stray = [0, 17, 3];
+    let mut dec_stray = IncrementalTokenDecoder::new();
+    let mut streamed_stray = String::new();
+    for &id in &with_stray {
+        streamed_stray.push_str(&dec_stray.push(id, decode_bytes).unwrap());
+    }
+    streamed_stray.push_str(&dec_stray.flush(decode_bytes).unwrap());
+    assert_eq!(streamed_stray, "Hello\u{FFFD}!");
+    assert_eq!(streamed_stray, decode_bytes(&with_stray).unwrap());
+
+    // 4. Context-sensitive SentencePiece-like tokenizer (strips leading space at index 0).
+    let sp_vocab = ["▁Hello", "▁world", "▁again"];
+    let decode_sp = |ids: &[i64]| -> Result<String, &'static str> {
+        let mut s = String::new();
+        for &id in ids {
+            s.push_str(sp_vocab[id as usize]);
+        }
+        let s = s.replace('▁', " ");
+        Ok(s.strip_prefix(' ').unwrap_or(&s).to_owned())
+    };
+    let mut dec_sp = IncrementalTokenDecoder::new();
+    let mut out_sp = String::new();
+    for id in [0, 1, 2] {
+        out_sp.push_str(&dec_sp.push(id, decode_sp).unwrap());
+    }
+    out_sp.push_str(&dec_sp.flush(decode_sp).unwrap());
+    assert_eq!(out_sp, "Hello world again");
+
+    // 5. O(1) bounded sliding window over 1,000 mixed ASCII + split-Chinese tokens.
+    let pattern = [0_i64, 1, 4, 5, 12, 13, 14, 15, 16, 2];
+    let mut long_ids = Vec::with_capacity(1_000);
+    let mut dec_long = IncrementalTokenDecoder::new();
+    let mut out_long = String::new();
+    let mut max_window = 0_usize;
+    for i in 0..1_000 {
+        let id = pattern[i % pattern.len()];
+        long_ids.push(id);
+        out_long.push_str(&dec_long.push(id, decode_bytes).unwrap());
+        max_window = max_window.max(dec_long.window_len());
+    }
+    out_long.push_str(&dec_long.flush(decode_bytes).unwrap());
+    assert_eq!(out_long, decode_bytes(&long_ids).unwrap());
+    assert!(
+        max_window <= 8,
+        "sliding window must remain O(1) bounded, saw max_window={max_window}"
     );
 }
 
 #[test]
-fn module_c_p2_rmsnorm_v4_vs_flash_learned_4096_ulp_check() {
-    let context = CudaContext::new(0).unwrap();
-    let stream = context.default_stream();
-    let module = kernels::load(&context).unwrap();
+fn p0_batched_ffn_scratch_reserve_accounts_for_small_chunks() {
+    let spec = &v4_spec::FLASH_0731;
+    let mib = 1024 * 1024;
 
-    let rows = 64_usize;
-    let width = 4_096_usize;
-    let mut seed = 0xfeed_face_dead_beef_u64;
-    let mut next_bf16 = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        v4_router::f32_to_bf16_rne((((seed >> 32) as i32) as f32) * (2.0 / i32::MAX as f32))
-    };
-    let input_host: Vec<u16> = (0..rows * width).map(|_| next_bf16()).collect();
-    let norm_host: Vec<u16> = (0..width).map(|_| next_bf16()).collect();
+    // When ineligible, no batched FFN reserve is required.
+    assert_eq!(batched_ffn_remaining_reserve_bytes(spec, None, false), 0);
+    assert_eq!(batched_ffn_remaining_reserve_bytes(spec, Some(2), false), 0);
 
-    let input_dev = DeviceBuffer::from_host(&stream, &input_host).unwrap();
-    let norm_dev = DeviceBuffer::from_host(&stream, &norm_host).unwrap();
-    let mut out_v4 = DeviceBuffer::<u16>::zeroed(&stream, rows * width).unwrap();
-    let mut out_flash = DeviceBuffer::<u16>::zeroed(&stream, rows * width).unwrap();
-    let mut squares = DeviceBuffer::<f32>::zeroed(&stream, rows * width).unwrap();
-    let mut trace = DeviceBuffer::<f32>::zeroed(&stream, 0).unwrap();
+    // Unallocated scratch reserves the full 80 MiB peak.
+    let unallocated = batched_ffn_remaining_reserve_bytes(spec, None, true);
+    assert_eq!(unallocated, BATCHED_FFN_RESERVE_BYTES);
 
-    step_l0_rmsnorm_device_into(&module, &stream, &input_dev, &norm_dev, &mut out_v4, width)
-        .unwrap();
-    step_flash_learned_rmsnorm_4096_device_with_scratch(
-        &module,
-        &stream,
-        &input_dev,
-        &norm_dev,
-        &mut squares,
-        &mut out_flash,
-        &mut trace,
+    // Regression: a small chunk (chunk = 2, ~5 MiB) MUST NOT zero out the reserve!
+    let after_chunk2 = batched_ffn_remaining_reserve_bytes(spec, Some(2), true);
+    assert!(
+        after_chunk2 > 70 * mib,
+        "chunk=2 must retain >70 MiB reserve for future chunk=128 growth, got {after_chunk2}"
+    );
+    let after_chunk32 = batched_ffn_remaining_reserve_bytes(spec, Some(32), true);
+    let after_chunk64 = batched_ffn_remaining_reserve_bytes(spec, Some(64), true);
+    let after_chunk128 =
+        batched_ffn_remaining_reserve_bytes(spec, Some(MAX_BATCHED_PREFILL_CHUNK), true);
+    assert!(unallocated > after_chunk2);
+    assert!(after_chunk2 > after_chunk32);
+    assert!(after_chunk32 > after_chunk64);
+    assert!(after_chunk64 > after_chunk128);
+    assert_eq!(after_chunk128, 0);
+}
+
+#[test]
+fn p0_flash_vram_budget_unifies_headroom_and_enforces_min_kv_window() {
+    use std::ffi::OsStr;
+
+    let spec = &v4_spec::FLASH_0731;
+    let mib = 1024 * 1024;
+    let gib = 1024 * mib;
+
+    // Runtime scratch estimate must reflect real post-plan GPU allocations (>= 384 MiB).
+    assert!(
+        FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES >= 384 * mib,
+        "FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES too small: {FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES}"
+    );
+
+    // Changing COLIBRI_V4_VRAM_HEADROOM_MIB consistently changes BOTH
+    // `FlashVramBudget::plan` and `clamp_resident_budget_with_existing_and_headroom`.
+    let h_512 = parse_v4_vram_headroom_mib(Some(OsStr::new("512"))) * mib;
+    let h_2048 = parse_v4_vram_headroom_mib(Some(OsStr::new("2048"))) * mib;
+    assert_eq!(h_512, 512 * mib);
+    assert_eq!(h_2048, 2 * gib);
+
+    let budget_512 = FlashVramBudget::plan(
+        spec,
+        16 * gib,
+        7 * gib,
+        gib,
+        FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES,
+        h_512,
+        8_192,
+        None,
     )
     .unwrap();
-
-    let a = out_v4.to_host_vec(&stream).unwrap();
-    let b = out_flash.to_host_vec(&stream).unwrap();
-    let diffs = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-    eprintln!(
-        "RMSNorm L0..2 bit-exactness check (64x4096): diffs={diffs}/{} ({:.4}%)",
-        a.len(),
-        diffs as f64 * 100.0 / a.len() as f64
+    let budget_2048 = FlashVramBudget::plan(
+        spec,
+        16 * gib,
+        7 * gib,
+        gib,
+        FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES,
+        h_2048,
+        8_192,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        budget_512.available_for_vram_expert_cache_bytes
+            - budget_2048.available_for_vram_expert_cache_bytes,
+        h_2048 - h_512
     );
-    // Documented check: `rmsnorm_v4_bf16` (pytorch_square_sum_bf16 tree) and
-    // `rmsnorm_flash_learned_4096_bf16` (512-thread binary tree) may differ by 1 ULP,
-    // which is why L0..2 keeps `rmsnorm_v4_bf16` whenever diffs > 0.
+
+    // Fixed-weight residency clamping honors the exact same headroom value.
+    let res_512 = clamp_resident_budget_with_existing_and_headroom(10 * gib, 0, 6 * gib, h_512);
+    let res_2048 = clamp_resident_budget_with_existing_and_headroom(10 * gib, 0, 6 * gib, h_2048);
+    assert_eq!(res_512, 6 * gib - h_512);
+    assert_eq!(res_2048, 6 * gib - h_2048);
+    assert_eq!(res_512 - res_2048, h_2048 - h_512);
+
+    // Hard floor: when raw available VRAM cannot even fit runtime_scratch + min KV_WINDOW=128,
+    // `FlashVramBudget::plan` returns a clear error instead of silently proceeding to OOM.
+    let oom_err = FlashVramBudget::plan(
+        spec,
+        128 * mib,
+        0,
+        0,
+        FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES,
+        0,
+        8_192,
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        oom_err.contains("insufficient VRAM") && oom_err.contains("KV_WINDOW=128"),
+        "expected clear KV_WINDOW VRAM error, got: {oom_err}"
+    );
+}
+
+#[test]
+fn p0_honest_physical_nvme_routed_read_accounting() {
+    let expert_bytes = 13_369_344_usize;
+    // 4 logical VRAM misses consumed: 2 from prefetch hits + 2 direct disk reads.
+    // Prefetcher physically read 3 experts (2 hits + 1 wasted).
+    let physical = B2Physical {
+        routed_source_bytes: 4 * expert_bytes,
+        ..B2Physical::default()
+    };
+    let prefetch_delta = ExpertPrefetchStats {
+        issued: 3,
+        completed: 3,
+        hits: 2,
+        wasted: 1,
+        bytes_saved: 2 * expert_bytes,
+        physical_read_bytes: (3 * expert_bytes) as u64,
+        ..ExpertPrefetchStats::default()
+    };
+    // True physical NVMe reads = 2 direct + 3 prefetch = 5 experts (no double-counting hits!).
+    assert_eq!(
+        physical.total_physical_routed_read_bytes(Some(prefetch_delta)),
+        (5 * expert_bytes) as u64
+    );
+    let json = physical.json_with_prefetch(Some(prefetch_delta));
+    assert_eq!(json["routed_source_bytes"], 4 * expert_bytes);
+    assert_eq!(json["prefetch_physical_read_bytes"], 3 * expert_bytes);
+    assert_eq!(json["total_physical_routed_read_bytes"], 5 * expert_bytes);
+    // With prefetch off (None), physical equals logical.
+    assert_eq!(
+        physical.total_physical_routed_read_bytes(None),
+        (4 * expert_bytes) as u64
+    );
 }

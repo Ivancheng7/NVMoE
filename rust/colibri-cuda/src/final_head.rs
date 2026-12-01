@@ -124,104 +124,6 @@ pub(crate) fn write_final_head_output(
     manifest.commit()
 }
 
-pub(crate) fn final_head_trace_float(value: f32) -> serde_json::Value {
-    serde_json::json!({"bits": format!("0x{:08x}", value.to_bits()), "value": value})
-}
-
-/// A head-only diagnostic sidecar.  It deliberately does not alter the capture
-/// schema or the production final-head call: fields marked `scalar_replay` are
-/// recomputed from the locked input with the same scalar Rust formula solely to
-/// make a reduction boundary inspectable.
-pub(crate) fn write_final_head_replay_trace(
-    directory: &std::path::Path,
-    hidden: &[u16],
-    weights: &v4_state::FinalHeadWeights,
-    cpu: &v4_state::FinalHeadCpuRun,
-) -> Result<(), Box<dyn Error>> {
-    pub(crate) const COLLAPSE_COLUMN: usize = 3661;
-    let width = v4_state::HC * v4_spec::FLASH_0731.hidden;
-    if hidden.len() != width || COLLAPSE_COLUMN >= v4_spec::FLASH_0731.hidden {
-        return Err("Flash final-head replay trace shape mismatch".into());
-    }
-    // This invokes the production gate once and makes the resulting pre4 bits
-    // explicit.  The individual dot/partial fields below cannot be recovered
-    // from that API and are therefore labelled scalar_replay.
-    let pre_actual = v4_state::final_hc_gate_cpu(
-        hidden,
-        1,
-        v4_state::HC,
-        v4_spec::FLASH_0731.hidden,
-        &weights.hc_fn_f32,
-        weights.hc_scale_f32,
-        &weights.hc_base_f32,
-    )?;
-    let square_sum = hidden
-        .iter()
-        .map(|&bits| {
-            let value = v4_router::bf16_to_f32(bits);
-            value * value
-        })
-        .sum::<f32>();
-    let mean_plus_eps = square_sum / width as f32 + 1e-6_f32;
-    let rsqrt = 1.0_f32 / mean_plus_eps.sqrt();
-    let mut gates = Vec::with_capacity(v4_state::HC);
-    for copy in 0..v4_state::HC {
-        let mut dot = 0.0_f32;
-        for column in 0..width {
-            dot +=
-                v4_router::bf16_to_f32(hidden[column]) * weights.hc_fn_f32[copy * width + column];
-        }
-        let scaled = dot * rsqrt;
-        let affine = scaled * weights.hc_scale_f32 + weights.hc_base_f32[copy];
-        let pre_replay = 1.0_f32 / (1.0_f32 + (-affine).exp()) + 1e-6_f32;
-        gates.push(serde_json::json!({
-            "copy": copy,
-            "raw_dot_scalar_replay": final_head_trace_float(dot),
-            "scaled_scalar_replay": final_head_trace_float(scaled),
-            "affine_scalar_replay": final_head_trace_float(affine),
-            "pre_scalar_replay": final_head_trace_float(pre_replay),
-            "pre_actual": final_head_trace_float(pre_actual[copy]),
-        }));
-    }
-    let mut partial = 0.0_f32;
-    let mut collapse_terms = Vec::with_capacity(v4_state::HC);
-    for copy in 0..v4_state::HC {
-        let input_bits = hidden[copy * v4_spec::FLASH_0731.hidden + COLLAPSE_COLUMN];
-        let input = v4_router::bf16_to_f32(input_bits);
-        let product = pre_actual[copy] * input;
-        partial += product;
-        collapse_terms.push(serde_json::json!({
-            "copy": copy,
-            "input_bf16_bits": format!("0x{input_bits:04x}"),
-            "input_f32": final_head_trace_float(input),
-            "pre_actual": final_head_trace_float(pre_actual[copy]),
-            "product_scalar_replay": final_head_trace_float(product),
-            "partial_scalar_replay": final_head_trace_float(partial),
-        }));
-    }
-    let trace = serde_json::json!({
-        "schema": "colibri-flash-0731-final-head-replay-trace-v1",
-        "scope": "head_only",
-        "gate": {
-            "square_sum_scalar_replay": final_head_trace_float(square_sum),
-            "mean_plus_eps_scalar_replay": final_head_trace_float(mean_plus_eps),
-            "rsqrt_scalar_replay": final_head_trace_float(rsqrt),
-            "pre4_actual": pre_actual.iter().map(|&value| final_head_trace_float(value)).collect::<Vec<_>>(),
-            "copies": gates,
-        },
-        "collapse_index_3661": {
-            "terms": collapse_terms,
-            "collapsed_bf16_actual": format!("0x{:04x}", cpu.output.collapsed_bf16[COLLAPSE_COLUMN]),
-            "partials": "scalar_replay; production final_hc_head_cpu does not expose internal partials",
-        },
-    });
-    let mut output =
-        PendingResultFile::reserve(directory.join("rust-head").join("head-trace.json"))?;
-    serde_json::to_writer_pretty(output.file_mut(), &trace)?;
-    output.file_mut().write_all(b"\n")?;
-    output.commit()
-}
-
 pub(crate) fn flash_final_head_candidate_sm120() -> Result<String, Box<dyn Error>> {
     let output = std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=compute_cap", "--format=csv,noheader,nounits"])
@@ -725,6 +627,66 @@ pub(crate) fn step_flash_final_head_gpu_exact(
     })
 }
 
+fn final_hc_collapse_and_norm_cpu(
+    hc_hidden_bf16: &[u16],
+    hc: usize,
+    dim: usize,
+    hc_pre_f32: &[f32],
+    norm_bf16: &[u16],
+) -> Result<(Vec<u16>, Vec<u16>), Box<dyn Error>> {
+    const EPS: f32 = 1e-6;
+    if hc == 0
+        || dim == 0
+        || hc_hidden_bf16.len() != hc * dim
+        || hc_pre_f32.len() != hc
+        || norm_bf16.len() != dim
+        || hc_hidden_bf16
+            .iter()
+            .chain(norm_bf16)
+            .any(|&bits| !v4_router::bf16_to_f32(bits).is_finite())
+        || hc_pre_f32.iter().any(|value| !value.is_finite())
+    {
+        return Err("V4 final HC/head contract mismatch".into());
+    }
+    let mut collapsed_bf16 = vec![0_u16; dim];
+    for column in 0..dim {
+        let mut value = 0.0_f32;
+        for copy in 0..hc {
+            value += hc_pre_f32[copy] * v4_router::bf16_to_f32(hc_hidden_bf16[copy * dim + column]);
+        }
+        collapsed_bf16[column] = v4_router::f32_to_bf16_rne(value);
+    }
+    let mean_square = collapsed_bf16
+        .iter()
+        .map(|&bits| {
+            let value = v4_router::bf16_to_f32(bits);
+            value * value
+        })
+        .sum::<f32>()
+        / dim as f32;
+    let inverse = 1.0 / (mean_square + EPS).sqrt();
+    let mut normalized_bf16 = vec![0_u16; dim];
+    for column in 0..dim {
+        normalized_bf16[column] = v4_router::f32_to_bf16_rne(
+            v4_router::bf16_to_f32(collapsed_bf16[column])
+                * inverse
+                * v4_router::bf16_to_f32(norm_bf16[column]),
+        );
+    }
+    Ok((collapsed_bf16, normalized_bf16))
+}
+
+fn argmax_finite_f32(logits: &[f32], context: &str) -> Result<usize, Box<dyn Error>> {
+    let mut best: Option<(usize, f32)> = None;
+    for (token, &logit) in logits.iter().enumerate() {
+        if logit.is_finite() && best.is_none_or(|(_, best_logit)| logit > best_logit) {
+            best = Some((token, logit));
+        }
+    }
+    best.map(|(token, _)| token)
+        .ok_or_else(|| format!("{context} logits contain no finite values").into())
+}
+
 /// Resident BF16 Final Head sharing the primary `CudaContext` (~1.01 GiB VRAM,
 /// half the footprint of the 2.12 GiB FP32 expansion) and executing the
 /// bit-exact `matvec_bf16_canonical_v4` kernel matching `canonical_final_head_row_dot`.
@@ -742,14 +704,17 @@ pub(crate) struct FlashBf16ResidentFinalHead<'a> {
 
 impl<'a> FlashBf16ResidentFinalHead<'a> {
     /// Loads `head.weight` directly in BF16 into VRAM if free memory satisfies
-    /// the payload + headroom budget; returns `Ok(None)` to allow CPU fallback
-    /// on memory-constrained devices.
-    pub(crate) fn try_new(
+    /// the payload + caller-specified `safety_headroom_bytes` budget; returns
+    /// `Ok(None)` to allow CPU fallback on memory-constrained devices.
+    pub(crate) fn try_new_with_headroom(
         context: &std::sync::Arc<CudaContext>,
         module: &'a kernels::LoadedModule,
         stream: &std::sync::Arc<CudaStream>,
         weights: &v4_state::FinalHeadWeights,
+        safety_headroom_bytes: u64,
     ) -> Result<Option<Self>, Box<dyn Error>> {
+        let headroom_bytes = usize::try_from(safety_headroom_bytes)
+            .map_err(|_| "Flash BF16 resident final-head headroom overflow")?;
         let vocab = weights.spec.vocab;
         let hidden = weights.spec.hidden;
         let head_elements = vocab
@@ -762,7 +727,7 @@ impl<'a> FlashBf16ResidentFinalHead<'a> {
         let required_device = head_source_bytes
             .checked_add(logits_bytes)
             .and_then(|b| b.checked_add(hidden * std::mem::size_of::<u16>()))
-            .and_then(|b| b.checked_add(FLASH_FINAL_HEAD_CANDIDATE_HEADROOM_BYTES))
+            .and_then(|b| b.checked_add(headroom_bytes))
             .ok_or("Flash BF16 resident final-head capacity overflow")?;
         let free_device = device_available_bytes()?;
         if free_device < required_device {
@@ -810,22 +775,15 @@ impl<'a> FlashBf16ResidentFinalHead<'a> {
             weights.hc_scale_f32,
             &weights.hc_base_f32,
         )?;
-        let mut base = v4_state::final_hc_head_cpu(
+        let (collapsed_bf16, normalized_bf16) = final_hc_collapse_and_norm_cpu(
             hc_hidden_bf16,
-            1,
             v4_state::HC,
             self.hidden,
             &pre,
-            &weights
-                .norm_bf16
-                .iter()
-                .map(|&bits| v4_router::bf16_to_f32(bits))
-                .collect::<Vec<_>>(),
-            &vec![0.0; self.hidden],
-            1,
+            &weights.norm_bf16,
         )?;
         self.input_bf16
-            .copy_from_host(&self.stream, &base.normalized_bf16)?;
+            .copy_from_host(&self.stream, &normalized_bf16)?;
         let grid_x = u32::try_from(self.vocab.div_ceil(128))?;
         // SAFETY: exact resident BF16 weight/input/output lengths validated at creation.
         unsafe {
@@ -847,16 +805,14 @@ impl<'a> FlashBf16ResidentFinalHead<'a> {
         }
         self.stream.synchronize()?;
         let logits = self.logits_host.as_slice().to_vec();
-        let mut best = 0_usize;
-        for token in 1..self.vocab {
-            if logits[token] > logits[best] {
-                best = token;
-            }
-        }
-        base.logits_f32 = logits;
-        base.argmax = vec![best];
+        let best = argmax_finite_f32(&logits, "Flash BF16 resident final-head")?;
         Ok(v4_state::FinalHeadCpuRun {
-            output: base,
+            output: v4_state::FinalHeadOutput {
+                collapsed_bf16,
+                normalized_bf16,
+                logits_f32: logits,
+                argmax: vec![best],
+            },
             read_ns: 0,
             streamed_source_bytes: 0,
             wall_ns: u64::try_from(wall_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
@@ -885,12 +841,6 @@ pub(crate) struct FlashDsparkFinalHeadGpuWorkspace {
 }
 
 impl FlashDsparkFinalHeadGpuWorkspace {
-    pub(crate) fn new(weights: &v4_state::FinalHeadWeights) -> Result<Self, Box<dyn Error>> {
-        let context = CudaContext::new(0)?;
-        let stream = context.default_stream();
-        Self::new_on_context(&context, &stream, weights)
-    }
-
     pub(crate) fn new_on_context(
         context: &std::sync::Arc<CudaContext>,
         stream: &std::sync::Arc<CudaStream>,
@@ -953,15 +903,6 @@ impl FlashDsparkFinalHeadGpuWorkspace {
             device_free_after_load: device_available_bytes()?,
             _context: context.clone(),
         })
-    }
-
-    pub(crate) fn run(
-        &self,
-        output_dir: &std::path::Path,
-        verification_manifest: Option<&serde_json::Value>,
-        hidden: &[u16],
-    ) -> Result<FlashFinalHeadGpuExactRun, Box<dyn Error>> {
-        self.run_inner(Some(output_dir), verification_manifest, hidden)
     }
 
     // The serving and DSpark paths need the same exact arithmetic, but no
@@ -1107,17 +1048,7 @@ impl FlashDsparkFinalHeadGpuWorkspace {
         final_head_candidate_observe_device_free(&mut free_min)?;
         let logits_ms = logits_started.elapsed().as_secs_f64() * 1_000.0;
         let logits = logits_device.to_host_vec(&self.stream)?;
-        let (&first_logit, tail) = logits
-            .split_first()
-            .ok_or("Flash DSpark final-head logits are empty")?;
-        let mut argmax = 0_usize;
-        let mut max_logit = first_logit;
-        for (offset, &logit) in tail.iter().enumerate() {
-            if logit > max_logit {
-                argmax = offset + 1;
-                max_logit = logit;
-            }
-        }
+        let argmax = argmax_finite_f32(&logits, "Flash DSpark final-head")?;
         if let Some((directory, manifest)) = official.as_ref() {
             let expected = final_head_candidate_official_tensor(
                 directory,
@@ -1222,74 +1153,4 @@ impl FlashDsparkFinalHeadGpuWorkspace {
             memory,
         })
     }
-}
-
-pub(crate) fn run_flash_final_head_replay() -> Result<(), Box<dyn Error>> {
-    let input_dir = std::env::var_os("COLIBRI_V4_FLASH_FINAL_HEAD_DUMP_DIR")
-        .map(std::path::PathBuf::from)
-        .ok_or("set COLIBRI_V4_FLASH_FINAL_HEAD_DUMP_DIR to a captured input")?;
-    let output_dir = std::env::var_os("COLIBRI_V4_FLASH_FINAL_HEAD_REPLAY_DIR")
-        .map(std::path::PathBuf::from)
-        .ok_or("set COLIBRI_V4_FLASH_FINAL_HEAD_REPLAY_DIR")?;
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(input_dir.join("manifest.json"))?)?;
-    if manifest["schema"] != FLASH_FINAL_HEAD_CAPTURE_SCHEMA
-        || manifest["model_revision"] != v4_spec::FLASH_0731.revision
-        || manifest["shape"] != serde_json::json!([1, v4_state::HC, v4_spec::FLASH_0731.hidden])
-    {
-        return Err("Flash final-head replay input manifest mismatch".into());
-    }
-    let bytes = std::fs::read(input_dir.join("final_hidden_bf16.bin"))?;
-    if bytes.len() != v4_state::HC * v4_spec::FLASH_0731.hidden * 2
-        || sha256_bytes(&bytes)? != manifest["hidden"]["sha256"].as_str().unwrap_or_default()
-    {
-        return Err("Flash final-head replay input bytes mismatch".into());
-    }
-    let hidden = bytes
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect::<Vec<_>>();
-    if format!("{:016x}", fnv1a_u16(&hidden))
-        != manifest["hidden"]["fnv1a64"].as_str().unwrap_or_default()
-    {
-        return Err("Flash final-head replay input digest mismatch".into());
-    }
-    let weights = v4_state::load_final_head_for(
-        &v4_spec::FLASH_0731,
-        &v4_model_dir_for(&v4_spec::FLASH_0731)?,
-    )?;
-    let replay_arm = match std::env::var_os("COLIBRI_V4_FLASH_FINAL_HEAD_REPLAY_ARM") {
-        None => None,
-        Some(value) => Some(
-            value
-                .into_string()
-                .map_err(|_| "COLIBRI_V4_FLASH_FINAL_HEAD_REPLAY_ARM must be valid UTF-8")?,
-        ),
-    };
-    match replay_arm.as_deref() {
-        None | Some("cpu") => {}
-        Some("gpu_exact_candidate") => {
-            FlashDsparkFinalHeadGpuWorkspace::new(&weights)?.run(
-                &output_dir,
-                Some(&manifest),
-                &hidden,
-            )?;
-            println!(
-                "{{\"status\":\"PASS\",\"mode\":\"flash-final-head-gpu-exact-candidate\",\"output\":{}}}",
-                serde_json::to_string(&output_dir)?
-            );
-            return Ok(());
-        }
-        Some(value) => {
-            return Err(format!("unknown COLIBRI_V4_FLASH_FINAL_HEAD_REPLAY_ARM={value}").into());
-        }
-    }
-    let cpu = v4_state::final_checkpoint_head_cpu_timed(&weights, &hidden, 1)?;
-    write_final_head_output(&output_dir, &hidden, &cpu, "head_only_replay")?;
-    write_final_head_replay_trace(&output_dir, &hidden, &weights, &cpu)?;
-    println!(
-        "{{\"status\":\"PASS\",\"mode\":\"flash-final-head-replay\",\"output\":{}}}",
-        serde_json::to_string(&output_dir)?
-    );
-    Ok(())
 }

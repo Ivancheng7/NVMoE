@@ -328,14 +328,6 @@ impl DeviceModelKvCache {
         })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn new(
-        stream: &CudaStream,
-        spec: &'static v4_spec::V4Spec,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::new_for_context(stream, spec, v4_state::KV_WINDOW)
-    }
-
     pub(crate) fn num_bytes(&self) -> usize {
         self.layers
             .iter()
@@ -423,13 +415,12 @@ pub(crate) struct AttentionDeviceScratch {
     pre: DeviceBuffer<f32>,
     post: DeviceBuffer<f32>,
     comb: DeviceBuffer<f32>,
-    trace: DeviceBuffer<f32>,
     mhc_input_f32: DeviceBuffer<f32>,
     mhc_squares: DeviceBuffer<f32>,
     mhc_raw_dot: DeviceBuffer<f32>,
     mhc_rsqrt: DeviceBuffer<f32>,
     mhc_empty_u32: DeviceBuffer<u32>,
-    attn_norm_trace: DeviceBuffer<f32>,
+    empty_f32: DeviceBuffer<f32>,
     collapsed: DeviceBuffer<u16>,
     attn_input: DeviceBuffer<u16>,
     fp8_in: DeviceBuffer<u8>,
@@ -546,7 +537,6 @@ impl AttentionDeviceScratch {
             rows * v4_state::HC * f32_b,                       // pre
             rows * v4_state::HC * f32_b,                       // post
             rows * v4_state::HC * v4_state::HC * f32_b,        // comb
-            rows * 41 * v4_state::HC * v4_state::HC * f32_b,   // trace
             rows * v4_state::HC * hidden * f32_b,              // mhc_input_f32
             rows * v4_state::HC * hidden * f32_b,              // mhc_squares
             rows * v4_state::MIX * f32_b,                      // mhc_raw_dot
@@ -650,13 +640,12 @@ impl AttentionDeviceScratch {
             pre: DeviceBuffer::zeroed(stream, rows * v4_state::HC)?,
             post: DeviceBuffer::zeroed(stream, rows * v4_state::HC)?,
             comb: DeviceBuffer::zeroed(stream, rows * v4_state::HC * v4_state::HC)?,
-            trace: DeviceBuffer::zeroed(stream, rows * 41 * v4_state::HC * v4_state::HC)?,
             mhc_input_f32: DeviceBuffer::zeroed(stream, rows * v4_state::HC * hidden)?,
             mhc_squares: DeviceBuffer::zeroed(stream, rows * v4_state::HC * hidden)?,
             mhc_raw_dot: DeviceBuffer::zeroed(stream, rows * v4_state::MIX)?,
             mhc_rsqrt: DeviceBuffer::zeroed(stream, rows)?,
             mhc_empty_u32: DeviceBuffer::zeroed(stream, 0)?,
-            attn_norm_trace: DeviceBuffer::zeroed(stream, 0)?,
+            empty_f32: DeviceBuffer::zeroed(stream, 0)?,
             collapsed: DeviceBuffer::zeroed(stream, rows * hidden)?,
             attn_input: DeviceBuffer::zeroed(stream, rows * hidden)?,
             fp8_in: DeviceBuffer::zeroed(stream, rows * hidden)?,
@@ -732,19 +721,6 @@ impl AttentionDeviceScratch {
         })
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn new(
-        stream: &CudaStream,
-        spec: &'static v4_spec::V4Spec,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::new_for_context(
-            stream,
-            spec,
-            ATTENTION_DEVICE_CHAIN_MAX_ROWS,
-            v4_state::KV_WINDOW,
-        )
-    }
-
     pub(crate) fn num_bytes(&self) -> usize {
         [
             self.hc_hidden.num_bytes(),
@@ -752,13 +728,12 @@ impl AttentionDeviceScratch {
             self.pre.num_bytes(),
             self.post.num_bytes(),
             self.comb.num_bytes(),
-            self.trace.num_bytes(),
             self.mhc_input_f32.num_bytes(),
             self.mhc_squares.num_bytes(),
             self.mhc_raw_dot.num_bytes(),
             self.mhc_rsqrt.num_bytes(),
             self.mhc_empty_u32.num_bytes(),
-            self.attn_norm_trace.num_bytes(),
+            self.empty_f32.num_bytes(),
             self.collapsed.num_bytes(),
             self.attn_input.num_bytes(),
             self.fp8_in.num_bytes(),
@@ -906,7 +881,7 @@ impl<'scratch, 'weights> AttentionDeviceChainRun<'scratch, 'weights> {
                 &mut scratch.post,
                 &mut scratch.comb,
                 &mut scratch.collapsed,
-                &mut scratch.trace,
+                &mut scratch.empty_f32,
             )?;
         }
         Ok(())
@@ -926,7 +901,7 @@ impl<'scratch, 'weights> AttentionDeviceChainRun<'scratch, 'weights> {
             &self.weights.attn_norm,
             &mut scratch.attention_f32,
             &mut scratch.attn_input,
-            &mut scratch.attn_norm_trace,
+            &mut scratch.empty_f32,
         )?;
         // q_a projection: quantize attn_input then fp8 matvec, device-resident.
         step_l0_fp8_linear_device_into(
@@ -2183,7 +2158,6 @@ pub(crate) struct FfnDeviceScratch {
     pub(crate) mhc_pre: DeviceBuffer<f32>,
     pub(crate) mhc_post: DeviceBuffer<f32>,
     pub(crate) mhc_comb: DeviceBuffer<f32>,
-    pub(crate) mhc_trace: DeviceBuffer<f32>,
     pub(crate) mhc_collapsed: DeviceBuffer<u16>,
     pub(crate) mhc_input_f32: DeviceBuffer<f32>,
     pub(crate) mhc_squares: DeviceBuffer<f32>,
@@ -2247,7 +2221,6 @@ impl FfnDeviceScratch {
             mhc_pre: DeviceBuffer::zeroed(stream, rows * v4_state::HC)?,
             mhc_post: DeviceBuffer::zeroed(stream, rows * v4_state::HC)?,
             mhc_comb: DeviceBuffer::zeroed(stream, rows * v4_state::HC * v4_state::HC)?,
-            mhc_trace: DeviceBuffer::zeroed(stream, rows * 41 * v4_state::HC * v4_state::HC)?,
             mhc_collapsed: DeviceBuffer::zeroed(stream, rows * hidden)?,
             mhc_input_f32: DeviceBuffer::zeroed(stream, rows * v4_state::HC * hidden)?,
             mhc_squares: DeviceBuffer::zeroed(stream, rows * v4_state::HC * hidden)?,
@@ -2351,7 +2324,7 @@ impl FfnDeviceScratch {
                 &mut self.mhc_post,
                 &mut self.mhc_comb,
                 &mut self.mhc_collapsed,
-                &mut self.mhc_trace,
+                &mut self.empty_f32_0,
             )?;
         }
         if spec == &v4_spec::FLASH_0731
@@ -2514,25 +2487,6 @@ impl FfnDeviceScratch {
     ) -> Result<Vec<u16>, Box<dyn Error>> {
         stream.synchronize()?;
         Ok(self.layer_output_host.as_slice().to_vec())
-    }
-
-    /// Runs canonical GPU MoE reduction (6 sorted routed FP32 outputs + shared BF16)
-    /// and FFN `hc_post`, downloading only the final `[rows, HC, hidden]` BF16 output.
-    #[allow(dead_code)]
-    pub(crate) fn run_moe_reduce_and_hc_post(
-        &mut self,
-        module: &kernels::LoadedModule,
-        stream: &CudaStream,
-        sorted_routed: [&DeviceBuffer<f32>; 6],
-        residual_after_attention: &DeviceBuffer<u16>,
-    ) -> Result<Vec<u16>, Box<dyn Error>> {
-        self.enqueue_moe_reduce_and_hc_post(
-            module,
-            stream,
-            sorted_routed,
-            residual_after_attention,
-        )?;
-        self.finish_moe_reduce_and_hc_post(stream)
     }
 
     /// Runs batched GPU canonical MoE reduction across all `self.rows` prefill

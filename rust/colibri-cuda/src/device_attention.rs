@@ -1114,7 +1114,7 @@ pub(crate) fn prepare_generic_device_attention_row(
                 u32::try_from(compressed_after)?,
             )?;
         }
-        let selected = compressed_after.min(v4_state::INDEX_TOPK);
+        let selected = compressed_after.min(weights.spec.index_topk.min(v4_state::INDEX_TOPK));
         unsafe {
             module.indexer_topk_v4_f32(
                 stream,
@@ -2698,6 +2698,8 @@ pub(crate) fn step_device_attention_after_commit(
                 128,
                 u32::try_from(csa_compressed_rows)?,
             )?;
+            let indexer_topk =
+                csa_compressed_rows.min(weights.spec.index_topk.min(v4_state::INDEX_TOPK));
             module.indexer_topk_v4_f32(
                 stream,
                 indexer_topk_launch_config(1)?,
@@ -2706,7 +2708,7 @@ pub(crate) fn step_device_attention_after_commit(
                 &mut state.indexer_selected,
                 1,
                 u32::try_from(csa_compressed_rows)?,
-                u32::try_from(csa_compressed_rows)?,
+                u32::try_from(indexer_topk)?,
                 u32::try_from(v4_state::KV_WINDOW)?,
             )?;
             let topk = state
@@ -2717,7 +2719,6 @@ pub(crate) fn step_device_attention_after_commit(
                         .ok_or("device CSA top-k position underflow")?,
                 )
                 .ok_or("device CSA top-k position is outside short-decode gate")?;
-            let indexer_topk = csa_compressed_rows.min(v4_state::INDEX_TOPK);
             copy_device_range(
                 stream,
                 topk,

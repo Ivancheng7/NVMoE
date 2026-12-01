@@ -11,8 +11,10 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from pathlib import Path
 
-from openai_server import (APIError, APIHandler, APIServer, ClientCancelled, END, GenerationScheduler,
-                           READY, Engine, _engine_error, generation_options, parse_tool_calls,
+from openai_server import (APIError, APIHandler, APIServer, ClientCancelled,
+                           DEFAULT_FIRST_TOKEN_TIMEOUT_S, END, GenerationScheduler,
+                           READY, Engine, _engine_error, first_token_timeout_s,
+                           generation_options, parse_tool_calls,
                            read_engine_turn, render_chat, serve)
 
 
@@ -561,6 +563,32 @@ class DispatcherTest(unittest.TestCase):
         self.assertEqual(stats["completion_tokens"], 1)
         self.assertEqual([frame.split()[0] for frame in process.writes],
                          [b"SUBMIT", b"CANCEL", b"SUBMIT"])
+
+    def test_first_token_timeout_reads_env_and_defaults_to_600s(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("COLIBRI_FIRST_TOKEN_TIMEOUT_S", None)
+            self.assertEqual(first_token_timeout_s(), DEFAULT_FIRST_TOKEN_TIMEOUT_S)
+            self.assertEqual(first_token_timeout_s(), 600.0)
+        with patch.dict(os.environ, {"COLIBRI_FIRST_TOKEN_TIMEOUT_S": "900.5"}):
+            self.assertEqual(first_token_timeout_s(), 900.5)
+        for bad in ("", "0", "-5", "nan", "inf", "not-a-number"):
+            with patch.dict(os.environ, {"COLIBRI_FIRST_TOKEN_TIMEOUT_S": bad}):
+                self.assertEqual(first_token_timeout_s(), 600.0)
+
+        # Verify Engine.generate honors COLIBRI_FIRST_TOKEN_TIMEOUT_S when timeout is omitted.
+        def respond(process, frame):
+            fields = frame.split()
+            if fields[0] == b"CANCEL":
+                process.stdout.feed(b"ERROR " + fields[1] + b" CANCELLED\n")
+
+        process = FakeProcess(respond)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("glm", "model")
+        with patch.dict(os.environ, {"COLIBRI_FIRST_TOKEN_TIMEOUT_S": "0.01"}):
+            with self.assertRaises(ClientCancelled):
+                engine.generate("hello", 8, 0, 1, lambda _: None)
+        engine.close()
+        self.assertEqual([frame.split()[0] for frame in process.writes], [b"SUBMIT", b"CANCEL"])
 
 
 class HTTPTest(unittest.TestCase):

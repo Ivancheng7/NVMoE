@@ -52,11 +52,6 @@ pub fn validate_submit_with_max_context(
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn validate_submit(submit: &Submit, prompt_tokens: usize) -> Result<(), String> {
-    validate_submit_with_max_context(submit, prompt_tokens, crate::env_flags::v4_max_context())
-}
-
 pub fn read_command(reader: &mut impl BufRead) -> Result<Option<Command>, Box<dyn Error>> {
     let mut header = String::new();
     if reader.read_line(&mut header)? == 0 {

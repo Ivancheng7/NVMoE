@@ -49,16 +49,6 @@ pub(crate) fn greedy_forward_tokens(
         .ok_or_else(|| "greedy decoding token count overflow".into())
 }
 
-pub(crate) fn process_peak_rss_bytes() -> Result<usize, Box<dyn Error>> {
-    let kib = std::fs::read_to_string("/proc/self/status")?
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .and_then(|value| value.split_whitespace().next())
-        .ok_or("VmHWM is missing from /proc/self/status")?
-        .parse::<usize>()?;
-    Ok(kib.saturating_mul(1024))
-}
-
 pub(crate) fn device_used_bytes() -> Result<usize, Box<dyn Error>> {
     let (mut free, mut total) = (0_usize, 0_usize);
     let result = unsafe { sys::cuMemGetInfo_v2(&mut free, &mut total) };
@@ -68,290 +58,128 @@ pub(crate) fn device_used_bytes() -> Result<usize, Box<dyn Error>> {
     Ok(total.saturating_sub(free))
 }
 
-pub(crate) fn run_b2_serial_request(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    model_dir: &std::path::Path,
-    token_id: i64,
-    layers: &[usize],
-    initial_hidden: &[u16],
-    lanes: &mut [ExpertSlot<'_>],
-    scratch: &mut DeviceBuffer<u16>,
-    physical: &mut B2Physical,
-    peak_device_bytes: &mut usize,
-) -> Result<B2RequestResult, Box<dyn Error>> {
-    let mut hidden = initial_hidden.to_vec();
-    let mut persistent = v4_state::V4SerialPersistentState::new(1)?;
-    let mut digests = Vec::with_capacity(layers.len());
-    for &layer in layers {
-        let mut loaded = load_b2_raw_runtime(model_dir, layer, stream)?;
-        let hash_ids = load_layer_hash_ids(model_dir, layer, &[token_id])?;
-        let row_hash_ids =
-            b2_router_metadata_row(loaded.raw.runtime.weights.hash_router, &hash_ids, 0, 1)?;
-        physical.fixed_source_bytes += loaded.fixed_source_bytes;
-        physical.fixed_h2d_bytes += loaded.fixed_h2d_bytes;
-        physical
-            .record_request_router_metadata(loaded.raw.runtime.weights.hash_router, row_hash_ids)?;
-        *peak_device_bytes = (*peak_device_bytes).max(device_used_bytes()?);
-        launch_e4m3fn_to_bf16(module, stream, &loaded.raw.wo_a_raw, scratch)?;
-        stream.synchronize()?;
-        std::mem::swap(&mut loaded.raw.runtime.weights.wo_a, scratch);
-        let run = step_b2_layer(
-            context,
-            module,
-            stream,
-            None,
-            &loaded.raw.runtime,
-            lanes,
-            row_hash_ids,
-            &hidden,
-            token_id,
-            0,
-            &mut persistent,
-            None,
-            None,
-            None, // attention device chain (not this path)
-        );
-        std::mem::swap(&mut loaded.raw.runtime.weights.wo_a, scratch);
-        let (next, digest, stage) = run?;
-        physical.routed_source_bytes += stage.routed_source_bytes;
-        physical.routed_h2d_bytes += stage.routed_h2d_bytes;
-        hidden = next;
-        digests.push(digest);
+/// Returns the newly appended suffix of `candidate` relative to `emitted`,
+/// guaranteed never to re-emit already-sent history even if a tokenizer
+/// normalizes across token boundaries.
+fn safe_suffix<'a>(emitted: &str, candidate: &'a str) -> &'a str {
+    if let Some(delta) = candidate.strip_prefix(emitted) {
+        return delta;
     }
-    Ok(B2RequestResult {
-        layers: digests,
-        output_digest: fnv1a_u16(&hidden),
-    })
+    let common = emitted
+        .chars()
+        .zip(candidate.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum::<usize>();
+    let start = if common > 0 {
+        common
+    } else {
+        candidate
+            .char_indices()
+            .find_map(|(idx, _)| (idx >= emitted.len()).then_some(idx))
+            .unwrap_or(candidate.len())
+    };
+    &candidate[start..]
 }
 
-pub(crate) struct B2ArmRun<const REQUESTS: usize> {
-    pub(crate) results: [B2RequestResult; REQUESTS],
-    pub(crate) physical: B2Physical,
-    pub(crate) total_ns: u64,
-    pub(crate) completion_ns: [u64; REQUESTS],
-    pub(crate) service_latency_ns: [u64; REQUESTS],
+/// O(1)-per-token incremental streaming token decoder.
+///
+/// Maintains a bounded sliding window of anchor + pending tokens instead of
+/// re-decoding the entire generated history on every step (eliminating O(N^2)
+/// decoding) and holds trailing `\u{FFFD}` UTF-8 fragments until subsequent
+/// tokens complete valid multi-byte characters (Chinese, 4-byte emoji, etc.),
+/// guaranteeing already-emitted text is never duplicated.
+pub(crate) struct IncrementalTokenDecoder {
+    window: Vec<i64>,
+    emitted: String,
 }
 
-pub(crate) fn run_b2_serial_requests<const REQUESTS: usize>(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    model_dir: &std::path::Path,
-    token_ids: [i64; REQUESTS],
-    initial_hidden: &[Vec<u16>; REQUESTS],
-    layers: &[usize],
-    lanes: &mut [ExpertSlot<'_>],
-    scratch: &mut DeviceBuffer<u16>,
-    peak_device_bytes: &mut usize,
-) -> Result<B2ArmRun<REQUESTS>, Box<dyn Error>> {
-    let mut physical = B2Physical::default();
-    let started = std::time::Instant::now();
-    let mut results = Vec::with_capacity(REQUESTS);
-    let mut completion_ns = [0_u64; REQUESTS];
-    let mut service_latency_ns = [0_u64; REQUESTS];
-    for request in 0..REQUESTS {
-        let service_started = std::time::Instant::now();
-        results.push(run_b2_serial_request(
-            context,
-            module,
-            stream,
-            model_dir,
-            token_ids[request],
-            layers,
-            &initial_hidden[request],
-            lanes,
-            scratch,
-            &mut physical,
-            peak_device_bytes,
-        )?);
-        completion_ns[request] = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        service_latency_ns[request] =
-            u64::try_from(service_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    }
-    let total_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    Ok(B2ArmRun {
-        results: results
-            .try_into()
-            .map_err(|_| "layer-stationary serial request count changed")?,
-        physical,
-        total_ns,
-        completion_ns,
-        service_latency_ns,
-    })
-}
+impl IncrementalTokenDecoder {
+    const ANCHOR_TOKENS: usize = 2;
+    const FALLBACK_COMPACT_THRESHOLD: usize = 32;
+    const FALLBACK_KEEP_TOKENS: usize = 8;
 
-pub(crate) fn run_b2_serial_pair(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    model_dir: &std::path::Path,
-    token_ids: [i64; 2],
-    initial_hidden: &[Vec<u16>; 2],
-    lanes: &mut [ExpertSlot<'_>],
-    scratch: &mut DeviceBuffer<u16>,
-    peak_device_bytes: &mut usize,
-) -> Result<B2ArmRun<2>, Box<dyn Error>> {
-    run_b2_serial_requests(
-        context,
-        module,
-        stream,
-        model_dir,
-        token_ids,
-        initial_hidden,
-        &[3, 4],
-        lanes,
-        scratch,
-        peak_device_bytes,
-    )
-}
-
-pub(crate) fn run_b2_layer_stationary_requests<const REQUESTS: usize>(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    model_dir: &std::path::Path,
-    token_ids: [i64; REQUESTS],
-    initial_hidden: &[Vec<u16>; REQUESTS],
-    layers: &[usize],
-    lanes: &mut [ExpertSlot<'_>],
-    scratch: &mut DeviceBuffer<u16>,
-    peak_device_bytes: &mut usize,
-) -> Result<B2ArmRun<REQUESTS>, Box<dyn Error>> {
-    let mut hidden: [Vec<u16>; REQUESTS] =
-        std::array::from_fn(|request| initial_hidden[request].clone());
-    let mut state = (0..REQUESTS)
-        .map(|_| v4_state::V4SerialPersistentState::new(1))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut digests = (0..REQUESTS)
-        .map(|_| Vec::with_capacity(layers.len()))
-        .collect::<Vec<Vec<B2LayerDigest>>>();
-    let mut physical = B2Physical::default();
-    let mut completion_ns = [0_u64; REQUESTS];
-    let mut service_started_ns = [None; REQUESTS];
-    let mut service_latency_ns = [0_u64; REQUESTS];
-    let started = std::time::Instant::now();
-    let first_layer = *layers
-        .first()
-        .ok_or("layer-stationary layers must be non-empty")?;
-    let last_layer = *layers
-        .last()
-        .ok_or("layer-stationary layers must be non-empty")?;
-    if layers.windows(2).any(|pair| pair[1] != pair[0] + 1) {
-        return Err("layer-stationary layers must be contiguous".into());
-    }
-    for &layer in layers {
-        let mut loaded = load_b2_raw_runtime(model_dir, layer, stream)?;
-        let hash_ids = load_layer_hash_ids(model_dir, layer, &token_ids)?;
-        physical.fixed_source_bytes += loaded.fixed_source_bytes;
-        physical.fixed_h2d_bytes += loaded.fixed_h2d_bytes;
-        for request in 0..REQUESTS {
-            let row = b2_router_metadata_row(
-                loaded.raw.runtime.weights.hash_router,
-                &hash_ids,
-                request,
-                REQUESTS,
-            )?;
-            physical.record_request_router_metadata(loaded.raw.runtime.weights.hash_router, row)?;
+    pub(crate) fn new() -> Self {
+        Self {
+            window: Vec::with_capacity(Self::FALLBACK_KEEP_TOKENS),
+            emitted: String::new(),
         }
-        *peak_device_bytes = (*peak_device_bytes).max(device_used_bytes()?);
-        launch_e4m3fn_to_bf16(module, stream, &loaded.raw.wo_a_raw, scratch)?;
-        stream.synchronize()?;
-        std::mem::swap(&mut loaded.raw.runtime.weights.wo_a, scratch);
-        let mut layer_error = None;
-        for request in 0..REQUESTS {
-            if layer == first_layer {
-                service_started_ns[request] =
-                    Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-            }
-            match step_b2_layer(
-                context,
-                module,
-                stream,
-                None,
-                &loaded.raw.runtime,
-                lanes,
-                b2_router_metadata_row(
-                    loaded.raw.runtime.weights.hash_router,
-                    &hash_ids,
-                    request,
-                    REQUESTS,
-                )?,
-                &hidden[request],
-                token_ids[request],
-                0,
-                &mut state[request],
-                None,
-                None,
-                None, // attention device chain (not this path)
-            ) {
-                Ok((next, digest, stage)) => {
-                    physical.routed_source_bytes += stage.routed_source_bytes;
-                    physical.routed_h2d_bytes += stage.routed_h2d_bytes;
-                    hidden[request] = next;
-                    digests[request].push(digest);
-                    if layer == last_layer {
-                        completion_ns[request] =
-                            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        service_latency_ns[request] = completion_ns[request].saturating_sub(
-                            service_started_ns[request].ok_or(
-                                "layer-stationary request completed before service started",
-                            )?,
-                        );
-                    }
-                }
-                Err(error) => {
-                    layer_error = Some(error);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn window_len(&self) -> usize {
+        self.window.len()
+    }
+
+    pub(crate) fn push<F, E>(&mut self, token_id: i64, mut decode: F) -> Result<String, E>
+    where
+        F: FnMut(&[i64]) -> Result<String, E>,
+    {
+        self.window.push(token_id);
+        let full = decode(&self.window)?;
+        let stable_len = full.trim_end_matches('\u{FFFD}').len();
+        let stable = &full[..stable_len];
+        let delta = safe_suffix(&self.emitted, stable).to_owned();
+        if !delta.is_empty() {
+            self.emitted = stable.to_owned();
+        }
+
+        if stable_len == full.len() && self.window.len() > Self::ANCHOR_TOKENS {
+            let preferred_cut = self.window.len() - Self::ANCHOR_TOKENS;
+            let last_cut = self.window.len() - 1;
+            let mut compacted = false;
+            // Prefer keeping ANCHOR_TOKENS for tokenizer spacing context, then
+            // try 1-token anchor (e.g. clean ASCII right after split UTF-8),
+            // then scan backward for the smallest clean multi-token UTF-8 tail.
+            for cut in [preferred_cut, last_cut]
+                .into_iter()
+                .chain((1..preferred_cut).rev())
+            {
+                let tail = decode(&self.window[cut..])?;
+                if !tail.is_empty() && !tail.contains('\u{FFFD}') && full.ends_with(&tail) {
+                    self.window.drain(..cut);
+                    self.emitted = tail;
+                    compacted = true;
                     break;
                 }
             }
+            if !compacted && self.window.len() >= Self::FALLBACK_COMPACT_THRESHOLD {
+                let cut = self.window.len() - Self::FALLBACK_KEEP_TOKENS;
+                let tail = decode(&self.window[cut..])?;
+                if !tail.is_empty() {
+                    self.window.drain(..cut);
+                    self.emitted = tail;
+                }
+            }
+        } else if self.window.len() >= Self::FALLBACK_COMPACT_THRESHOLD {
+            // Sustained overlapping partial UTF-8 tokens: drop old prefix tokens
+            // once a valid-character barrier separates leading broken bytes from
+            // trailing pending bytes.
+            let cut = self.window.len() - Self::FALLBACK_KEEP_TOKENS;
+            let tail = decode(&self.window[cut..])?;
+            let tail_stable = tail.trim_end_matches('\u{FFFD}');
+            if !tail_stable.is_empty() {
+                self.window.drain(..cut);
+                self.emitted = tail_stable.to_owned();
+            }
         }
-        std::mem::swap(&mut loaded.raw.runtime.weights.wo_a, scratch);
-        if let Some(error) = layer_error {
-            return Err(error);
-        }
-    }
-    let total_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    Ok(B2ArmRun {
-        results: (0..REQUESTS)
-            .map(|request| B2RequestResult {
-                layers: std::mem::take(&mut digests[request]),
-                output_digest: fnv1a_u16(&hidden[request]),
-            })
-            .collect::<Vec<_>>()
-            .try_into()
-            .map_err(|_| "layer-stationary batch request count changed")?,
-        physical,
-        total_ns,
-        completion_ns,
-        service_latency_ns,
-    })
-}
 
-pub(crate) fn run_b2_batch_pair(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    model_dir: &std::path::Path,
-    token_ids: [i64; 2],
-    initial_hidden: &[Vec<u16>; 2],
-    lanes: &mut [ExpertSlot<'_>],
-    scratch: &mut DeviceBuffer<u16>,
-    peak_device_bytes: &mut usize,
-) -> Result<B2ArmRun<2>, Box<dyn Error>> {
-    run_b2_layer_stationary_requests(
-        context,
-        module,
-        stream,
-        model_dir,
-        token_ids,
-        initial_hidden,
-        &[3, 4],
-        lanes,
-        scratch,
-        peak_device_bytes,
-    )
+        Ok(delta)
+    }
+
+    pub(crate) fn flush<F, E>(&mut self, mut decode: F) -> Result<String, E>
+    where
+        F: FnMut(&[i64]) -> Result<String, E>,
+    {
+        if self.window.is_empty() {
+            return Ok(String::new());
+        }
+        let full = decode(&self.window)?;
+        let delta = safe_suffix(&self.emitted, &full).to_owned();
+        self.window.clear();
+        self.emitted.clear();
+        Ok(delta)
+    }
 }
 
 /// Uploads one fixed layer out of a host payload the caller owns.
@@ -370,14 +198,6 @@ fn load_flash_b1_layer_from_host(
     request_started: std::time::Instant,
     slot: Option<&mut fixed_layer_slot::FixedLayerSlot>,
 ) -> Result<B2RawRuntime, Box<dyn Error>> {
-    // The slot restage copies the whole fixed tensor set into the reused device
-    // buffers, but it runs *before* the loader starts its own H2D timer, so that
-    // timer only ever sees the small wo_a upload. Span both here: `fixed_h2d_ns`
-    // is meant to be time-to-device for the layer's fixed weights, and without
-    // the restage in it the restage time hides in the window residual while
-    // `h2d_ns` reads several times faster than the PCIe link can carry the
-    // bytes. `take_restaged` is a no-op (and this span then equals the loader's
-    // own value) whenever the slot has nothing to hand back.
     let h2d_started = std::time::Instant::now();
     let restaged = match slot {
         Some(slot) => slot.take_restaged(stream, &host.host)?,
@@ -407,17 +227,10 @@ fn load_flash_b1_layer_from_host(
     Ok(loaded)
 }
 
-/// Positions one layer pass executes for this request.
-///
-/// With the opt-in prompt chunk a request that is still inside its prompt hands
-/// its whole remaining prompt to a single layer pass, so one layer load serves
-/// every one of those positions. Without it — and for every generated token,
-/// which cannot start before its predecessor's argmax exists — this is 1 and
-/// the pass is exactly the pre-existing single-position one.
 /// Maximum number of prompt tokens grouped into one Phase 2.1 batched prefill
 /// chunk. At 128 tokens (768 route visits across 128 Flash experts), intra-layer
 /// expert deduplication is already saturated while batched FFN scratch stays
-/// bounded (~80 MiB VRAM).
+/// bounded (~53 MiB VRAM, 80 MiB reserve).
 pub(crate) const MAX_BATCHED_PREFILL_CHUNK: usize = 128;
 
 /// Safety upper bound on the number of entries retained by `PrefixKvCache`
@@ -466,9 +279,6 @@ impl PrefixKvEntry {
 ///
 /// Eviction is governed by a host RAM byte budget (`max_bytes`, from
 /// `COLIBRI_V4_PREFIX_CACHE_MIB`) with a secondary entry-count cap (`max_entries`).
-/// Storing exact snapshots at prompt-end and turn-end avoids corrupting CSA4's
-/// overlapping rolling compressor windows while skipping full prior-turn prefill
-/// bit-identically across multi-turn conversations and repeated prompts.
 pub(crate) struct PrefixKvCache {
     max_entries: usize,
     max_bytes: usize,
@@ -610,9 +420,92 @@ const FIXED_LAYER_MAX_RESERVE_BYTES: usize = 192 * 1024 * 1024;
 /// so streaming non-resident fixed layers never OOMs.
 const FIXED_SWAP_RESERVE_BYTES: usize = 256 * 1024 * 1024;
 /// Lazy batched-prefill FFN scratch VRAM reserve (`MAX_BATCHED_PREFILL_CHUNK = 128`).
-const BATCHED_FFN_RESERVE_BYTES: usize = 80 * 1024 * 1024;
+pub(crate) const BATCHED_FFN_RESERVE_BYTES: usize = 80 * 1024 * 1024;
 /// Lazy 6-lane routed fan-out execution slot VRAM reserve (`6 * ~13.5 MiB`).
 const FANOUT_LANES_RESERVE_BYTES: usize = 96 * 1024 * 1024;
+
+/// Estimates device bytes allocated by `FfnDeviceScratch::new(..., spec, rows)`
+/// (including `SharedMlpScratch` and chunk routed contribution buffers).
+pub(crate) fn estimate_batched_ffn_scratch_bytes(spec: &v4_spec::V4Spec, rows: usize) -> usize {
+    if rows == 0 {
+        return 0;
+    }
+    let hidden = spec.hidden;
+    let inter = spec.moe_intermediate;
+    let routed_experts = spec.routed_experts;
+    let ept = spec.experts_per_token;
+
+    // Fixed `router_gate_f32` buffer (independent of `rows`).
+    let fixed_bytes = routed_experts
+        .saturating_mul(hidden)
+        .saturating_mul(std::mem::size_of::<f32>());
+
+    // Per-row device buffers in `FfnDeviceScratch` + `SharedMlpScratch`.
+    let per_row_u16 = (v4_state::HC * hidden) // hc_input
+        + hidden // mhc_collapsed
+        + hidden // ffn_input
+        + hidden // moe_bf16
+        + (v4_state::HC * hidden) // layer_output
+        + (3 * inter) // shared_mlp: gate_bf16, up_bf16, activated
+        + hidden; // shared_mlp: out_bf16
+    let per_row_f32 = v4_state::MIX // mhc_mixes
+        + v4_state::HC // mhc_pre
+        + v4_state::HC // mhc_post
+        + (v4_state::HC * v4_state::HC) // mhc_comb
+        + (v4_state::HC * hidden) // mhc_input_f32
+        + (v4_state::HC * hidden) // mhc_squares
+        + v4_state::MIX // mhc_raw_dot
+        + 1 // mhc_rsqrt
+        + hidden // router_input_f32
+        + routed_experts // router_logits
+        + ept // router_weights
+        + (2 * inter) // shared_mlp: gate_f32, up_f32
+        + hidden // shared_mlp: out_f32
+        + if rows > 1 { ept * hidden } else { 0 }; // chunk_routed_contrib
+    let per_row_i32 = ept // router_ids
+        + if rows > 1 { ept } else { 0 }; // chunk_sorted_slots_dev
+    let per_row_i64 = ept; // router_hash_ids
+    let per_row_u8 = hidden // ffn_fp8
+        + (hidden / v4_state::FP8_BLOCK) // ffn_fp8_scales
+        + inter // shared_mlp: act_fp8
+        + (inter / v4_state::FP8_BLOCK); // shared_mlp: act_scales
+
+    let per_row_bytes = per_row_u16
+        .saturating_mul(std::mem::size_of::<u16>())
+        .saturating_add(per_row_f32.saturating_mul(std::mem::size_of::<f32>()))
+        .saturating_add(per_row_i32.saturating_mul(std::mem::size_of::<i32>()))
+        .saturating_add(per_row_i64.saturating_mul(std::mem::size_of::<i64>()))
+        .saturating_add(per_row_u8);
+
+    fixed_bytes.saturating_add(rows.saturating_mul(per_row_bytes))
+}
+
+/// Remaining VRAM reserve needed so a future `MAX_BATCHED_PREFILL_CHUNK` (128-row)
+/// batched prefill scratch allocation cannot OOM after a smaller prompt (e.g.
+/// `chunk = 2`) has already populated `batched_ffn_scratch`.
+pub(crate) fn batched_ffn_remaining_reserve_bytes(
+    spec: &v4_spec::V4Spec,
+    allocated_rows: Option<usize>,
+    batched_prefill_eligible: bool,
+) -> usize {
+    if !batched_prefill_eligible {
+        return 0;
+    }
+    let current_rows = allocated_rows.unwrap_or(0);
+    if current_rows >= MAX_BATCHED_PREFILL_CHUNK {
+        return 0;
+    }
+    let peak_bytes = BATCHED_FFN_RESERVE_BYTES.max(estimate_batched_ffn_scratch_bytes(
+        spec,
+        MAX_BATCHED_PREFILL_CHUNK,
+    ));
+    let current_bytes = estimate_batched_ffn_scratch_bytes(spec, current_rows);
+    peak_bytes.saturating_sub(current_bytes)
+}
+
+pub(crate) fn cross_layer_prefetch_mode_name(enabled: bool) -> &'static str {
+    if enabled { "hash_only" } else { "off" }
+}
 
 fn disabled_vram_expert_cache_json() -> serde_json::Value {
     serde_json::json!({
@@ -631,8 +524,16 @@ fn disabled_vram_expert_cache_json() -> serde_json::Value {
     })
 }
 
-fn disabled_cross_layer_prefetch_json() -> serde_json::Value {
-    ExpertPrefetchStats::default().summary_json(false, 0, 0)
+fn cross_layer_prefetch_summary_json(
+    pool: Option<&ExpertPrefetchPool>,
+    delta: Option<ExpertPrefetchStats>,
+) -> serde_json::Value {
+    match (pool, delta) {
+        (Some(pool), Some(delta)) => {
+            delta.summary_json(true, pool.ring_slots(), pool.prefetch_cap())
+        }
+        _ => ExpertPrefetchStats::default().summary_json(false, 0, 0),
+    }
 }
 
 /// Process-scoped reusable resources hoisted outside the serve request loop
@@ -649,7 +550,6 @@ pub(crate) struct FlashRunResources<'module> {
     pub(crate) prefix_cache: PrefixKvCache,
     pub(crate) vram_expert_cache: Option<VramRoutedExpertCache>,
     pub(crate) expert_prefetch_pool: Option<ExpertPrefetchPool>,
-    pub(crate) cross_layer_predictor: Option<CrossLayerRouterPredictor>,
 }
 
 impl<'module> FlashRunResources<'module> {
@@ -665,6 +565,7 @@ impl<'module> FlashRunResources<'module> {
         final_head_arm: FlashFinalHeadArm,
         enable_prefix_cache: bool,
         max_context: usize,
+        safety_headroom_bytes: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let max_context = max_context.max(v4_state::KV_WINDOW);
         let compressor_scratch = (flash_b1_compressor_arena_enabled(spec, 1)?
@@ -697,7 +598,13 @@ impl<'module> FlashRunResources<'module> {
         let embed_reader = Some(v4_state::EmbedShardReader::open(spec, model_dir)?);
         let bf16_final_head = match (final_head_arm, final_weights) {
             (FlashFinalHeadArm::GpuBf16, Some(weights)) => {
-                FlashBf16ResidentFinalHead::try_new(context, module, stream, weights)?
+                FlashBf16ResidentFinalHead::try_new_with_headroom(
+                    context,
+                    module,
+                    stream,
+                    weights,
+                    u64::try_from(safety_headroom_bytes)?,
+                )?
             }
             _ => None,
         };
@@ -707,21 +614,20 @@ impl<'module> FlashRunResources<'module> {
         } else {
             PrefixKvCache::new_with_budget(0, 0)
         };
-        let cross_layer_prefetch_on =
-            spec == &v4_spec::FLASH_0731 && device_chain_on && v4_cross_layer_prefetch();
-        let (expert_prefetch_pool, cross_layer_predictor) = if cross_layer_prefetch_on {
-            let cap = v4_prefetch_cap();
-            (
-                Some(ExpertPrefetchPool::new(
-                    context,
-                    spec,
-                    DEFAULT_PREFETCH_RING_SLOTS,
-                    cap,
-                )?),
-                Some(CrossLayerRouterPredictor::new(context, spec)?),
-            )
+        let prefetch_cap = v4_prefetch_cap();
+        let expert_prefetch_pool = if spec == &v4_spec::FLASH_0731
+            && device_chain_on
+            && v4_cross_layer_prefetch()
+            && prefetch_cap > 0
+        {
+            Some(ExpertPrefetchPool::new(
+                context,
+                spec,
+                DEFAULT_PREFETCH_RING_SLOTS,
+                prefetch_cap,
+            )?)
         } else {
-            (None, None)
+            None
         };
         Ok(Self {
             compressor_scratch,
@@ -734,7 +640,6 @@ impl<'module> FlashRunResources<'module> {
             prefix_cache,
             vram_expert_cache: None,
             expert_prefetch_pool,
-            cross_layer_predictor,
         })
     }
 
@@ -761,32 +666,6 @@ impl<'module> FlashRunResources<'module> {
         }
     }
 
-    #[allow(clippy::too_many_arguments, dead_code)]
-    pub(crate) fn new(
-        spec: &'static v4_spec::V4Spec,
-        context: &std::sync::Arc<CudaContext>,
-        module: &'module kernels::LoadedModule,
-        stream: &std::sync::Arc<CudaStream>,
-        flash_cublas: Option<&FlashCublasSession>,
-        model_dir: &std::path::Path,
-        final_weights: Option<&v4_state::FinalHeadWeights>,
-        final_head_arm: FlashFinalHeadArm,
-        enable_prefix_cache: bool,
-    ) -> Result<Self, Box<dyn Error>> {
-        Self::new_for_context(
-            spec,
-            context,
-            module,
-            stream,
-            flash_cublas,
-            model_dir,
-            final_weights,
-            final_head_arm,
-            enable_prefix_cache,
-            v4_state::KV_WINDOW,
-        )
-    }
-
     pub(crate) fn final_head_label(&self, arm: FlashFinalHeadArm) -> &'static str {
         match arm {
             FlashFinalHeadArm::Cpu => "canonical_cpu_streamed_bf16",
@@ -799,6 +678,10 @@ impl<'module> FlashRunResources<'module> {
             }
             FlashFinalHeadArm::GpuExact => "gpu_exact",
         }
+    }
+
+    pub(crate) fn prefetch_mode_name(&self) -> &'static str {
+        cross_layer_prefetch_mode_name(self.expert_prefetch_pool.is_some())
     }
 }
 
@@ -849,6 +732,7 @@ fn warmup_flash_serve_resident<'module>(
     model_dir: &std::path::Path,
     resident: &mut Vec<Option<B2RawRuntime>>,
     routed_slot_scratch: &mut RoutedSlotScratch<'module>,
+    vram_headroom_bytes: usize,
 ) -> Result<(), Box<dyn Error>> {
     let warmup_started = std::time::Instant::now();
     let router_linear_arm = flash_router_linear_arm(spec)?;
@@ -860,8 +744,12 @@ fn warmup_flash_serve_resident<'module>(
         .flatten()
         .map(|entry| entry.raw.resident_bytes)
         .sum();
-    let resident_budget_bytes =
-        flash_b1_resident_budget_bytes_with_existing(spec, 1, resident_bytes)?;
+    let resident_budget_bytes = flash_b1_resident_budget_bytes_with_existing(
+        spec,
+        1,
+        resident_bytes,
+        vram_headroom_bytes,
+    )?;
     if resident_budget_bytes > resident_bytes {
         let host_cache = std::sync::Arc::new(std::sync::Mutex::new(
             fixed_host_cache::FixedHostCache::from_env(spec.layers)?,
@@ -986,10 +874,9 @@ fn warmup_flash_serve_resident<'module>(
 
 /// Runs the final head for one decision point (`state.position`), updating
 /// telemetry, physical ledger, `state.finals`, `generated_ids`/`input_ids`, and
-/// `active[request]`, and invoking `on_generated`.
+/// `active`, and invoking `on_generated`.
 #[allow(clippy::too_many_arguments)]
 fn run_flash_final_head_decision(
-    request: usize,
     token_id: i64,
     input_kind: &str,
     greedy_steps: usize,
@@ -1000,12 +887,8 @@ fn run_flash_final_head_decision(
     bf16_final_head: Option<&mut FlashBf16ResidentFinalHead<'_>>,
     state: &mut B2GenerateRequest,
     physical: &mut B2Physical,
-    active_slot: &mut bool,
-    on_generated: &mut dyn FnMut(
-        usize,
-        i64,
-        Option<GreedyStopReason>,
-    ) -> Result<(), Box<dyn Error>>,
+    active: &mut bool,
+    on_generated: &mut dyn FnMut(i64, Option<GreedyStopReason>) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let final_head_started = std::time::Instant::now();
     let final_weights = final_weights.ok_or("row-set generation needs final head weights")?;
@@ -1130,8 +1013,8 @@ fn run_flash_final_head_decision(
     }));
     match decision {
         GreedyDecision::IgnorePrompt => {}
-        GreedyDecision::EmitAndContinue => on_generated(request, next_id, None)?,
-        GreedyDecision::EmitAndStop(reason) => on_generated(request, next_id, Some(reason))?,
+        GreedyDecision::EmitAndContinue => on_generated(next_id, None)?,
+        GreedyDecision::EmitAndStop(reason) => on_generated(next_id, Some(reason))?,
     }
     match decision {
         GreedyDecision::IgnorePrompt => {}
@@ -1143,7 +1026,7 @@ fn run_flash_final_head_decision(
             state.generated_ids.push(next_id);
             state.input_ids.push(next_id);
             state.stop_reason = Some(reason);
-            *active_slot = false;
+            *active = false;
         }
     }
     Ok(())
@@ -1161,7 +1044,400 @@ fn b2_prompt_chunk_span(
     }
 }
 
-pub(crate) fn run_v4_b2_generate_arm<'module, const REQUESTS: usize>(
+/// RAII guard owning an active layer's `B2RawRuntime` while it executes.
+///
+/// Guarantees that:
+/// 1. A resident layer taken from `resident[layer]` is ALWAYS returned to
+///    `resident[layer]` on any `?` early exit or panic (never permanently lost);
+/// 2. The swapped `wo_a` scratch buffer is ALWAYS restored (after synchronizing
+///    `stream` on abnormal exits) so subsequent layers never see a swapped-out scratch.
+struct ActiveLayerGuard<'a> {
+    resident_slot: &'a mut Option<B2RawRuntime>,
+    scratch: &'a mut DeviceBuffer<u16>,
+    stream: &'a CudaStream,
+    loaded: Option<B2RawRuntime>,
+    from_resident: bool,
+    wo_a_swapped: bool,
+}
+
+impl<'a> ActiveLayerGuard<'a> {
+    fn new(
+        resident_slot: &'a mut Option<B2RawRuntime>,
+        scratch: &'a mut DeviceBuffer<u16>,
+        stream: &'a CudaStream,
+        loaded: B2RawRuntime,
+        from_resident: bool,
+    ) -> Self {
+        Self {
+            resident_slot,
+            scratch,
+            stream,
+            loaded: Some(loaded),
+            from_resident,
+            wo_a_swapped: false,
+        }
+    }
+
+    fn loaded(&self) -> &B2RawRuntime {
+        self.loaded.as_ref().expect("active layer must be loaded")
+    }
+
+    fn loaded_mut(&mut self) -> &mut B2RawRuntime {
+        self.loaded.as_mut().expect("active layer must be loaded")
+    }
+
+    /// Launches async E4M3FN->BF16 decode into `scratch` (no host sync) and
+    /// swaps `scratch` into `loaded.raw.runtime.weights.wo_a`.
+    fn decode_and_swap_wo_a(
+        &mut self,
+        module: &kernels::LoadedModule,
+    ) -> Result<u64, Box<dyn Error>> {
+        let loaded = self.loaded.as_mut().expect("active layer must be loaded");
+        let started = std::time::Instant::now();
+        launch_e4m3fn_to_bf16(module, self.stream, &loaded.raw.wo_a_raw, self.scratch)?;
+        let launch_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        std::mem::swap(&mut loaded.raw.runtime.weights.wo_a, self.scratch);
+        self.wo_a_swapped = true;
+        Ok(launch_ns)
+    }
+
+    fn unswap_wo_a(&mut self) {
+        if self.wo_a_swapped {
+            if let Some(loaded) = self.loaded.as_mut() {
+                std::mem::swap(&mut loaded.raw.runtime.weights.wo_a, self.scratch);
+            }
+            self.wo_a_swapped = false;
+        }
+    }
+
+    /// Commits the layer back to residency (or releases to `fixed_layer_slot`)
+    /// with zero fallible operations, ensuring no resident slot can ever be lost.
+    fn finish(
+        mut self,
+        resident_enabled: bool,
+        resident_budget_bytes: usize,
+        resident_bytes: &mut usize,
+        resident_layer_count: &mut usize,
+        flash_b1_fixed_slot: bool,
+        fixed_layer_slot: &mut fixed_layer_slot::FixedLayerSlot,
+    ) {
+        self.unswap_wo_a();
+        let loaded = self.loaded.take().expect("active layer must be loaded");
+        if resident_enabled {
+            if self.from_resident {
+                *self.resident_slot = Some(loaded);
+            } else {
+                let bytes = loaded.raw.resident_bytes;
+                if resident_bytes.saturating_add(bytes) <= resident_budget_bytes {
+                    *resident_bytes += bytes;
+                    *resident_layer_count += 1;
+                    *self.resident_slot = Some(loaded);
+                }
+            }
+        } else if flash_b1_fixed_slot {
+            fixed_layer_slot.release(loaded.raw.runtime.weights);
+        }
+    }
+}
+
+impl Drop for ActiveLayerGuard<'_> {
+    fn drop(&mut self) {
+        if self.wo_a_swapped {
+            let _ = self.stream.synchronize();
+            self.unswap_wo_a();
+        }
+        if self.from_resident
+            && let Some(loaded) = self.loaded.take()
+        {
+            *self.resident_slot = Some(loaded);
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring background speculative prefetch IO is always
+/// drained on every exit (success, cancellation, error, or panic) and GPU KV
+/// is marked dirty on abnormal exits.
+struct RunCleanupGuard<'a, 'module> {
+    res: &'a mut FlashRunResources<'module>,
+    succeeded: bool,
+    drained: bool,
+}
+
+impl<'a, 'module> RunCleanupGuard<'a, 'module> {
+    fn new(res: &'a mut FlashRunResources<'module>) -> Self {
+        Self {
+            res,
+            succeeded: false,
+            drained: false,
+        }
+    }
+
+    fn drain_prefetch(&mut self) {
+        if !self.drained {
+            if let Some(pool) = self.res.expert_prefetch_pool.as_ref() {
+                pool.cancel_and_drain();
+            }
+            self.drained = true;
+        }
+    }
+}
+
+impl Drop for RunCleanupGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.drain_prefetch();
+        if !self.succeeded
+            && let Some(dkv) = self.res.device_model_kv.as_mut()
+        {
+            dkv.mark_dirty();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_vram_cache_reserve(
+    spec: &v4_spec::V4Spec,
+    resident_enabled: bool,
+    fixed_residency_stabilized: bool,
+    resident_budget_bytes: usize,
+    effective_resident_layers: usize,
+    effective_resident_bytes: usize,
+    batched_ffn_rows: Option<usize>,
+    batched_prefill_fast_eligible: bool,
+    has_fanout_lanes: bool,
+) -> usize {
+    let all_fixed_loaded = effective_resident_layers >= spec.layers;
+    let unloaded_layers = spec.layers.saturating_sub(effective_resident_layers);
+    let unloaded_fixed_reserve =
+        if resident_enabled && !all_fixed_loaded && !fixed_residency_stabilized {
+            resident_budget_bytes
+                .saturating_sub(effective_resident_bytes)
+                .min(unloaded_layers.saturating_mul(FIXED_LAYER_MAX_RESERVE_BYTES))
+        } else {
+            0
+        };
+    let fixed_swap_reserve = if all_fixed_loaded {
+        0
+    } else {
+        FIXED_SWAP_RESERVE_BYTES
+    };
+    let batched_ffn_reserve =
+        batched_ffn_remaining_reserve_bytes(spec, batched_ffn_rows, batched_prefill_fast_eligible);
+    let fanout_reserve = if has_fanout_lanes {
+        0
+    } else {
+        FANOUT_LANES_RESERVE_BYTES
+    };
+    unloaded_fixed_reserve
+        .saturating_add(fixed_swap_reserve)
+        .saturating_add(batched_ffn_reserve)
+        .saturating_add(fanout_reserve)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_prefix_kv_cache_lookup(
+    spec: &'static v4_spec::V4Spec,
+    res: &mut FlashRunResources<'_>,
+    request: &mut B2GenerateRequest,
+    physical: &mut B2Physical,
+    active: &mut bool,
+    forward_tokens: usize,
+    greedy_steps: usize,
+    flash_b1_profile: bool,
+    single_row_fast_eligible: bool,
+    final_head_arm: FlashFinalHeadArm,
+    final_weights: Option<&v4_state::FinalHeadWeights>,
+    flash_final_head_gpu: Option<&FlashDsparkFinalHeadGpuWorkspace>,
+    parity_stop_after_layer: Option<&FlashParityStopAfterLayer>,
+    on_generated: &mut dyn FnMut(i64, Option<GreedyStopReason>) -> Result<(), Box<dyn Error>>,
+) -> Result<bool, Box<dyn Error>> {
+    if spec == &v4_spec::FLASH_0731
+        && parity_stop_after_layer.is_none()
+        && let Some(hit) = res.prefix_cache.lookup(&request.prompt_ids)
+    {
+        let mut cached_persistent = hit.persistent;
+        cached_persistent.expand_for_context(forward_tokens)?;
+        let gpu_kv_prefix_reused = single_row_fast_eligible
+            && res
+                .device_model_kv
+                .as_ref()
+                .is_some_and(|dkv| dkv.matches_resident_prefix(&hit.token_ids, &cached_persistent));
+        if !gpu_kv_prefix_reused
+            && let Some(dkv) = res.device_model_kv.as_mut()
+        {
+            dkv.reset();
+        }
+        request.persistent = cached_persistent;
+        eprintln!(
+            "prefix kv cache hit: skipped {}/{} prompt tokens{}",
+            hit.prefix_len,
+            request.prompt_ids.len(),
+            if gpu_kv_prefix_reused {
+                " (GPU KV resident reuse)"
+            } else {
+                ""
+            }
+        );
+        if hit.prefix_len == request.prompt_ids.len() {
+            let last_pos = hit.prefix_len - 1;
+            let last_token_id = request.prompt_ids[last_pos];
+            request.hidden = hit.last_hidden;
+            request.position = last_pos;
+            run_flash_final_head_decision(
+                last_token_id,
+                "prompt",
+                greedy_steps,
+                flash_b1_profile,
+                final_head_arm,
+                final_weights,
+                flash_final_head_gpu,
+                res.bf16_final_head.as_mut(),
+                request,
+                physical,
+                active,
+                on_generated,
+            )?;
+            request.position = request
+                .position
+                .checked_add(1)
+                .ok_or("B2 token position overflow")?;
+            return Ok(true);
+        }
+        request.position = hit.prefix_len;
+        return Ok(false);
+    }
+    if let Some(dkv) = res.device_model_kv.as_mut() {
+        dkv.reset();
+    }
+    Ok(false)
+}
+
+fn prefetch_initial_hash_layers(
+    spec: &'static v4_spec::V4Spec,
+    layer_count: usize,
+    resident: &[Option<B2RawRuntime>],
+    res: &FlashRunResources<'_>,
+    flat_ids: &[i64],
+    cancel_token: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<[Option<Vec<i64>>; 3], Box<dyn Error>> {
+    let mut pre_hash_ids: [Option<Vec<i64>>; 3] = [None, None, None];
+    let Some(pool) = res.expert_prefetch_pool.as_ref() else {
+        return Ok(pre_hash_ids);
+    };
+    for (h, slot) in pre_hash_ids
+        .iter_mut()
+        .enumerate()
+        .take(spec.hash_layers.min(layer_count).min(3))
+    {
+        if let Some(entry) = resident[h].as_ref() {
+            *slot = Some(read_v4_hash_rows_for(
+                spec,
+                &entry.raw.runtime.expert_shard,
+                &format!("layers.{h}.ffn.gate.tid2eid"),
+                flat_ids,
+            )?);
+        }
+    }
+    if let (Some(entry0), Some(ids0)) = (resident[0].as_ref(), pre_hash_ids[0].as_deref()) {
+        let candidates = hash_ids_to_u16_candidates(spec, ids0);
+        let missing = plan_prefetch_targets(
+            0,
+            &candidates,
+            res.vram_expert_cache.as_ref(),
+            pool.prefetch_cap(),
+        );
+        if !missing.is_empty() {
+            pool.submit_layer_prefetch(
+                0,
+                std::sync::Arc::clone(&entry0.raw.runtime.expert_shard),
+                &missing,
+                cancel_token,
+            );
+        }
+    }
+    Ok(pre_hash_ids)
+}
+
+fn build_next_layer_prefetch_target<'a>(
+    spec: &v4_spec::V4Spec,
+    layer: usize,
+    layer_count: usize,
+    next_resident: Option<&'a B2RawRuntime>,
+    pre_hash_ids: &'a [Option<Vec<i64>>; 3],
+) -> Option<NextLayerPrefetchTarget<'a>> {
+    let next_layer = layer + 1;
+    if next_layer >= layer_count || next_layer >= spec.hash_layers {
+        return None;
+    }
+    let entry = next_resident?;
+    let ids = pre_hash_ids.get(next_layer)?.as_deref()?;
+    Some(NextLayerPrefetchTarget {
+        next_layer,
+        shard: std::sync::Arc::clone(&entry.raw.runtime.expert_shard),
+        hash_ids: ids,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_run_telemetry_summary(
+    resident_enabled: bool,
+    resident: &[Option<B2RawRuntime>],
+    resident_hits: usize,
+    res: &FlashRunResources<'_>,
+    physical: &B2Physical,
+    vram_stats_before: Option<VramCacheStats>,
+    prefetch_stats_before: Option<ExpertPrefetchStats>,
+) {
+    if resident_enabled {
+        let layers_resident = resident.iter().filter(|slot| slot.is_some()).count();
+        let pool_bytes: usize = resident
+            .iter()
+            .flatten()
+            .map(|entry| entry.raw.resident_bytes)
+            .sum();
+        eprintln!(
+            "fixed residency: {layers_resident} layers resident ({pool_bytes} bytes), \
+             {resident_hits} layer-visits served from VRAM"
+        );
+    }
+    if let (Some(cache), Some(before)) = (res.vram_expert_cache.as_ref(), vram_stats_before) {
+        let delta = cache.stats().delta_since(before);
+        eprintln!(
+            "vram expert cache: slots={}/{} ({} bytes), vram_hits={} vram_misses={} vram_hit_rate={:.1}% fills={} evictions={} bypasses={}",
+            cache.allocated_slots(),
+            cache.max_slots(),
+            cache.vram_bytes(),
+            delta.hits,
+            delta.misses,
+            delta.hit_rate() * 100.0,
+            delta.fills,
+            delta.evictions,
+            delta.bypasses,
+        );
+    }
+    if let (Some(pool), Some(before)) = (res.expert_prefetch_pool.as_ref(), prefetch_stats_before) {
+        let delta = pool.stats().delta_since(before);
+        let total_physical_routed = physical.total_physical_routed_read_bytes(Some(delta));
+        eprintln!(
+            "cross-layer prefetch: mode={} issued={} completed={} hits={} in_flight_hits={} wasted={} errors={} hit_rate={:.1}% bytes_saved={} prefetch_physical_read_bytes={} logical_routed_bytes={} total_physical_routed_read_bytes={} canceled={}",
+            cross_layer_prefetch_mode_name(true),
+            delta.issued,
+            delta.completed,
+            delta.hits,
+            delta.in_flight_hits,
+            delta.wasted,
+            delta.errors,
+            delta.hit_rate() * 100.0,
+            delta.bytes_saved,
+            delta.physical_read_bytes,
+            physical.routed_source_bytes,
+            total_physical_routed,
+            delta.canceled,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_v4_b2_generate_arm<'module>(
     spec: &'static v4_spec::V4Spec,
     context: &std::sync::Arc<CudaContext>,
     module: &'module kernels::LoadedModule,
@@ -1170,1171 +1446,740 @@ pub(crate) fn run_v4_b2_generate_arm<'module, const REQUESTS: usize>(
     model_dir: &std::path::Path,
     final_weights: Option<&v4_state::FinalHeadWeights>,
     flash_final_head_gpu: Option<&FlashDsparkFinalHeadGpuWorkspace>,
-    lanes: &mut [ExpertSlot<'_>],
     scratch: &mut DeviceBuffer<u16>,
     resident: &mut Vec<Option<B2RawRuntime>>,
     routed_slot_scratch: &mut RoutedSlotScratch<'module>,
-    mut flash_resources: Option<&mut FlashRunResources<'module>>,
-    prompts: [Vec<i64>; REQUESTS],
+    flash_resources: &mut FlashRunResources<'module>,
+    vram_headroom_bytes: usize,
+    prompt_ids: Vec<i64>,
     greedy_steps: usize,
-    forward_tokens: [usize; REQUESTS],
+    forward_tokens: usize,
     record_final_head_loader: bool,
     capture_layer_trace: bool,
     parity_stop_after_layer: Option<&FlashParityStopAfterLayer>,
     cancel_token: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-    on_generated: &mut dyn FnMut(
-        usize,
-        i64,
-        Option<GreedyStopReason>,
-    ) -> Result<(), Box<dyn Error>>,
-) -> Result<B2GenerateArm<REQUESTS>, Box<dyn Error>> {
-    let body_res = (|| -> Result<B2GenerateArm<REQUESTS>, Box<dyn Error>> {
-        let wo_a_elements = spec
-            .q_heads
-            .checked_mul(spec.q_head_dim)
-            .and_then(|value| value.checked_mul(spec.o_lora_rank))
-            .ok_or("row-set wo_a scratch size overflow")?;
-        if scratch.len() != wo_a_elements {
-            return Err(format!(
-                "{} row-set wo_a scratch has {} elements, expected {wo_a_elements}",
-                spec.name,
-                scratch.len()
-            )
-            .into());
-        }
-        let mut requests = prompts
-            .into_iter()
-            .enumerate()
-            .map(|(request, prompt_ids)| {
-                Ok(B2GenerateRequest {
-                    input_ids: prompt_ids.clone(),
-                    prompt_ids,
-                    position: 0,
-                    persistent: v4_state::V4SerialPersistentState::new_for_spec(
-                        spec,
-                        forward_tokens[request],
-                        1,
-                    )?,
-                    hidden: Vec::new(),
-                    generated_ids: Vec::with_capacity(greedy_steps),
-                    stop_reason: None,
-                    tokens: Vec::with_capacity(forward_tokens[request]),
-                    finals: Vec::with_capacity(greedy_steps),
-                    physical: B2RequestPhysical::default(),
-                    flash_b1_phase: FlashB1PhaseTiming::default(),
-                })
-            })
-            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-        let mut active = [true; REQUESTS];
-        let mut physical = B2Physical::default();
-        // The final-head fixed tensors are shared by this row-set run. Attribute their
-        // one real loader read to the first request so request ledgers sum exactly
-        // to the global physical ledger; streamed head rows stay per decision.
-        if record_final_head_loader {
-            let final_weights =
-                final_weights.ok_or("row-set generation needs final head weights")?;
-            requests[0]
+    on_generated: &mut dyn FnMut(i64, Option<GreedyStopReason>) -> Result<(), Box<dyn Error>>,
+) -> Result<B2GenerateArm, Box<dyn Error>> {
+    let mut cleanup = RunCleanupGuard::new(flash_resources);
+
+    let wo_a_elements = spec
+        .q_heads
+        .checked_mul(spec.q_head_dim)
+        .and_then(|value| value.checked_mul(spec.o_lora_rank))
+        .ok_or("row-set wo_a scratch size overflow")?;
+    if scratch.len() != wo_a_elements {
+        return Err(format!(
+            "{} row-set wo_a scratch has {} elements, expected {wo_a_elements}",
+            spec.name,
+            scratch.len()
+        )
+        .into());
+    }
+    let mut request = B2GenerateRequest {
+        input_ids: prompt_ids.clone(),
+        prompt_ids,
+        position: 0,
+        persistent: v4_state::V4SerialPersistentState::new_for_spec(spec, forward_tokens, 1)?,
+        hidden: Vec::new(),
+        generated_ids: Vec::with_capacity(greedy_steps),
+        stop_reason: None,
+        tokens: Vec::with_capacity(forward_tokens),
+        finals: Vec::with_capacity(greedy_steps),
+        physical: B2RequestPhysical::default(),
+        flash_b1_phase: FlashB1PhaseTiming::default(),
+    };
+    let mut active = true;
+    let mut physical = B2Physical::default();
+    if record_final_head_loader {
+        let final_weights = final_weights.ok_or("row-set generation needs final head weights")?;
+        request
+            .physical
+            .record_final_head_source_bytes(final_weights.loader_source_bytes)?;
+        physical.record_final_head_source_bytes(final_weights.loader_source_bytes)?;
+        if let Some(bf16_head) = cleanup.res.bf16_final_head.as_ref() {
+            request
                 .physical
-                .record_final_head_source_bytes(final_weights.loader_source_bytes)?;
-            physical.record_final_head_source_bytes(final_weights.loader_source_bytes)?;
-            if let Some(bf16_head) = flash_resources
-                .as_ref()
-                .and_then(|res| res.bf16_final_head.as_ref())
-            {
-                requests[0]
-                    .physical
-                    .record_final_head_source_bytes(bf16_head.head_source_bytes)?;
-                physical.record_final_head_source_bytes(bf16_head.head_source_bytes)?;
-            }
-        }
-        let mut peak_device_bytes = device_used_bytes()?;
-        let request_started = std::time::Instant::now();
-        let flash_b1_profile = spec == &v4_spec::FLASH_0731 && REQUESTS == 1;
-        let final_head_arm = flash_final_head_arm(spec)?;
-        let router_linear_arm = flash_router_linear_arm(spec)?;
-        let fp4_accum_arm = flash_fp4_accum_arm(spec)?;
-        if resident.len() != spec.layers {
-            *resident = (0..spec.layers).map(|_| None).collect();
-        }
-        let already_resident_bytes: usize = resident
-            .iter()
-            .flatten()
-            .map(|entry| entry.raw.resident_bytes)
-            .sum();
-        let all_layers_resident = resident.iter().all(Option::is_some);
-        let resident_budget_bytes = if all_layers_resident {
-            already_resident_bytes
-        } else {
-            flash_b1_resident_budget_bytes_with_existing(spec, REQUESTS, already_resident_bytes)?
-        };
-        let resident_enabled = resident_budget_bytes > 0 || resident.iter().any(Option::is_some);
-        let mut resident_bytes = already_resident_bytes;
-        let mut resident_layer_count = resident.iter().filter(|slot| slot.is_some()).count();
-        let mut fixed_residency_stabilized = resident_layer_count == spec.layers;
-        let mut resident_hits = 0usize;
-        let vram_stats_before = flash_resources
-            .as_deref()
-            .and_then(|res| res.vram_expert_cache.as_ref())
-            .map(VramRoutedExpertCache::stats);
-        let prefetch_stats_before = flash_resources
-            .as_deref()
-            .and_then(|res| res.expert_prefetch_pool.as_ref())
-            .map(ExpertPrefetchPool::stats);
-        let flash_b1_prefetch = flash_b1_prefetch_enabled(spec, REQUESTS)?;
-        let flash_b1_prompt_chunk = flash_b1_prompt_chunk_enabled(spec, REQUESTS)?;
-        let flash_b1_fixed_slot = !resident_enabled && flash_b1_fixed_slot_enabled(spec, REQUESTS)?;
-        let routed_fanout = routed_fanout_enabled()?;
-        let batched_prefill_on = flash_batched_prefill_enabled()?;
-        let diagnostics_disabled = parity_stop_after_layer.is_none()
-            && std::env::var_os("COLIBRI_V4_FLASH_PARITY_DUMP_DIR").is_none()
-            && std::env::var_os("COLIBRI_V4_FLASH_ROUTER_TRACE_DUMP_DIR").is_none()
-            && std::env::var_os("COLIBRI_V4_AUDIT_LAYER").is_none()
-            && std::env::var_os("COLIBRI_V4_WAVEFRONT_ATTENTION_BENCH").is_none();
-        let single_row_fast_eligible = spec == &v4_spec::FLASH_0731
-            && REQUESTS == 1
-            && flash_b1_prefetch
-            && routed_fanout
-            && fp4_accum_arm.uses_raw_fp8()
-            && diagnostics_disabled
-            && flash_resources.as_ref().is_some_and(|r| {
-                r.attention_device_scratch.is_some() && r.ffn_device_scratch.is_some()
-            });
-        let batched_prefill_fast_eligible = single_row_fast_eligible
-            && batched_prefill_on
-            && fp4_accum_arm == FlashFp4AccumArm::Block32;
-        let layer_count = parity_stop_after_layer
-            .map(|stop| {
-                stop.layer
-                    .checked_add(1)
-                    .ok_or("Flash parity stop layer overflow")
-            })
-            .transpose()?
-            .unwrap_or(spec.layers);
-        if layer_count == 0 || layer_count > spec.layers {
-            return Err("Flash parity stop layer is outside the model depth".into());
-        }
-        let host_cache = std::sync::Arc::new(std::sync::Mutex::new(
-            fixed_host_cache::FixedHostCache::from_env(spec.layers)?,
-        ));
-        let mut fixed_layer_slot = fixed_layer_slot::FixedLayerSlot::new();
-        let mut local_compressor_scratch = if flash_resources.is_none() {
-            (flash_b1_compressor_arena_enabled(spec, REQUESTS)? && strict_compressor_enabled())
-                .then(|| {
-                    StrictCompressorScratch::new_with_shared_cublas(
-                        stream,
-                        spec.hidden,
-                        flash_cublas.is_some(),
-                    )
-                })
-                .transpose()?
-        } else {
-            None
-        };
-        let compute_state_digests =
-            capture_layer_trace || std::env::var_os("COLIBRI_V4_FLASH_SERVE_PHASE_JSONL").is_some();
-        let max_forward_context = forward_tokens
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(v4_state::KV_WINDOW)
-            .max(v4_state::KV_WINDOW);
-        let mut local_attention_scratch = if flash_resources.is_none() {
-            attention_device_chain_enabled()?
-                .then(|| {
-                    AttentionDeviceScratch::new_for_context(
-                        stream,
-                        spec,
-                        ATTENTION_DEVICE_CHAIN_MAX_ROWS,
-                        max_forward_context,
-                    )
-                })
-                .transpose()?
-        } else {
-            None
-        };
-
-        // Prefix KV Cache lookup & GPU-resident KV cache reuse check:
-        // only skip `dkv.reset()` when GPU KV is clean AND matches the exact cached
-        // prefix token sequence across all 43 layers' sync counters.
-        let mut exact_prefix_hit = false;
-        let mut ran_any_layer = false;
-        let mut gpu_kv_touched_all_layers = true;
-        if let Some(res) = flash_resources.as_deref_mut() {
-            // Phase 2.2: Multi-turn Prefix KV Caching lookup.
-            if REQUESTS == 1
-                && spec == &v4_spec::FLASH_0731
-                && parity_stop_after_layer.is_none()
-                && let Some(hit) = res.prefix_cache.lookup(&requests[0].prompt_ids)
-            {
-                let mut cached_persistent = hit.persistent;
-                cached_persistent.expand_for_context(forward_tokens[0])?;
-                let gpu_kv_prefix_reused = single_row_fast_eligible
-                    && res.device_model_kv.as_ref().is_some_and(|dkv| {
-                        dkv.matches_resident_prefix(&hit.token_ids, &cached_persistent)
-                    });
-                if !gpu_kv_prefix_reused && let Some(dkv) = res.device_model_kv.as_mut() {
-                    dkv.reset();
-                }
-                requests[0].persistent = cached_persistent;
-                eprintln!(
-                    "prefix kv cache hit: skipped {}/{} prompt tokens{}",
-                    hit.prefix_len,
-                    requests[0].prompt_ids.len(),
-                    if gpu_kv_prefix_reused {
-                        " (GPU KV resident reuse)"
-                    } else {
-                        ""
-                    }
-                );
-                if hit.prefix_len == requests[0].prompt_ids.len() {
-                    exact_prefix_hit = true;
-                    let last_pos = hit.prefix_len - 1;
-                    let last_token_id = requests[0].prompt_ids[last_pos];
-                    requests[0].hidden = hit.last_hidden;
-                    requests[0].position = last_pos;
-                    run_flash_final_head_decision(
-                        0,
-                        last_token_id,
-                        "prompt",
-                        greedy_steps,
-                        flash_b1_profile,
-                        final_head_arm,
-                        final_weights,
-                        flash_final_head_gpu,
-                        res.bf16_final_head.as_mut(),
-                        &mut requests[0],
-                        &mut physical,
-                        &mut active[0],
-                        on_generated,
-                    )?;
-                    requests[0].position = requests[0]
-                        .position
-                        .checked_add(1)
-                        .ok_or("B2 token position overflow")?;
-                } else {
-                    requests[0].position = hit.prefix_len;
-                }
-            } else if let Some(dkv) = res.device_model_kv.as_mut() {
-                dkv.reset();
-            }
-        }
-
-        while !b2_generate_active_indices::<REQUESTS>(&active).is_empty() {
-            if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(Box::new(FlashServeCancelled));
-            }
-            ran_any_layer = true;
-            if let Some(dkv) = flash_resources
-                .as_deref_mut()
-                .and_then(|res| res.device_model_kv.as_mut())
-            {
-                // Mark GPU KV dirty before mutating layers so any error/cancellation
-                // forces a clean reset on the next request (preserving per-layer sync
-                // counters for the current request's suffix continuation).
-                dkv.mark_dirty();
-            }
-            let active_requests = b2_generate_active_indices::<REQUESTS>(&active);
-            let rows = active_requests.len();
-            let max_chunk_span = MAX_BATCHED_PREFILL_CHUNK;
-            let spans = active_requests
-                .iter()
-                .map(|&request| {
-                    b2_prompt_chunk_span(flash_b1_prompt_chunk, max_chunk_span, &requests[request])
-                })
-                .collect::<Vec<_>>();
-            let chunk = *spans
-                .first()
-                .ok_or("B2 generation pass has no active request")?;
-            if spans.iter().any(|&span| span != chunk) {
-                return Err("B2 prompt chunk spans differ across active requests".into());
-            }
-            if parity_stop_after_layer.is_some() && chunk != 1 {
-                return Err("Flash parity stop requires one position per layer pass".into());
-            }
-            let token_ids = (0..rows)
-                .map(|row| {
-                    let state = &requests[active_requests[row]];
-                    (0..chunk)
-                        .map(|offset| {
-                            let absolute = state
-                                .position
-                                .checked_add(offset)
-                                .ok_or("B2 token position overflow")?;
-                            state.input_ids.get(absolute).copied().ok_or_else(|| {
-                                "B2 request has no input token at its active position".into()
-                            })
-                        })
-                        .collect::<Result<Vec<i64>, Box<dyn Error>>>()
-                })
-                .collect::<Result<Vec<Vec<i64>>, Box<dyn Error>>>()?;
-            let mut hidden_rows: Vec<Vec<Vec<u16>>> = Vec::with_capacity(rows);
-            for row in 0..rows {
-                let request = active_requests[row];
-                let mut per_offset = Vec::with_capacity(chunk);
-                for &token_id in &token_ids[row] {
-                    let (hidden, initial_state_source_bytes) = if let Some(reader) = flash_resources
-                        .as_ref()
-                        .and_then(|res| res.embed_reader.as_ref())
-                    {
-                        reader.read_initial_hidden(token_id)?
-                    } else {
-                        prepare_b2_initial_hidden_with_source_bytes_for(spec, model_dir, token_id)?
-                    };
-                    requests[request]
-                        .physical
-                        .record_initial_state_source_bytes(initial_state_source_bytes)?;
-                    physical.record_initial_state_source_bytes(initial_state_source_bytes)?;
-                    per_offset.push(hidden);
-                }
-                hidden_rows.push(per_offset);
-            }
-            if chunk > 1
-                && rows == 1
-                && batched_prefill_fast_eligible
-                && let Some(res) = flash_resources.as_deref_mut()
-                && res
-                    .batched_ffn_scratch
-                    .as_ref()
-                    .is_none_or(|scratch| scratch.rows != chunk)
-            {
-                if res.batched_ffn_scratch.is_some() {
-                    // SAFETY: drain stream readers before replacing the batched FFN scratch.
-                    stream.synchronize()?;
-                }
-                res.batched_ffn_scratch = Some(FfnDeviceScratch::new(stream, spec, chunk)?);
-                peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
-            }
-            // Flat position-major input order keeps one index space for the hash
-            // router metadata rows and the digests: row = offset * rows + row.
-            let mut flat_ids = Vec::with_capacity(rows * chunk);
-            for offset in 0..chunk {
-                for row_ids in &token_ids {
-                    flat_ids.push(row_ids[offset]);
-                }
-            }
-            // Module C: pre-read deterministic L0..2 hash routes before L0 begins
-            // and immediately prefetch L0's VRAM-missing experts in the background
-            // (overlapping L0 Attention + Router with 0% waste).
-            let mut pre_hash_ids: [Option<Vec<i64>>; 3] = [None, None, None];
-            if chunk == 1
-                && rows == 1
-                && single_row_fast_eligible
-                && let Some(res) = flash_resources.as_deref()
-                && let Some(pool) = res.expert_prefetch_pool.as_ref()
-            {
-                for (h, slot) in pre_hash_ids
-                    .iter_mut()
-                    .enumerate()
-                    .take(spec.hash_layers.min(layer_count).min(3))
-                {
-                    if let Some(entry) = resident[h].as_ref() {
-                        *slot = Some(read_v4_hash_rows_for(
-                            spec,
-                            &entry.raw.runtime.expert_shard,
-                            &format!("layers.{h}.ffn.gate.tid2eid"),
-                            &flat_ids,
-                        )?);
-                    }
-                }
-                if let (Some(entry0), Some(ids0)) =
-                    (resident[0].as_ref(), pre_hash_ids[0].as_deref())
-                {
-                    let candidates = hash_ids_to_u16_candidates(spec, ids0);
-                    let missing = plan_prefetch_targets(
-                        0,
-                        &candidates,
-                        res.vram_expert_cache.as_ref(),
-                        pool.prefetch_cap(),
-                    );
-                    if !missing.is_empty() {
-                        pool.submit_layer_prefetch(
-                            0,
-                            std::sync::Arc::clone(&entry0.raw.runtime.expert_shard),
-                            &missing,
-                            cancel_token,
-                        );
-                    }
-                }
-            }
-            let mut digests: Vec<Vec<Vec<B2LayerDigest>>> = (0..rows)
-                .map(|_| {
-                    (0..chunk)
-                        .map(|_| Vec::with_capacity(spec.layers))
-                        .collect::<Vec<Vec<B2LayerDigest>>>()
-                })
-                .collect();
-            let token_started = std::time::Instant::now();
-            std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
-                let mut prefetched_next: Option<fixed_host_cache::ResidentPrefetch<'_>> = None;
-                for layer in 0..layer_count {
-                    if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
-                        if let Some(task) = prefetched_next.take() {
-                            let _ = task.worker.join();
-                        }
-                        return Err(Box::new(FlashServeCancelled));
-                    }
-                    let layer_started = std::time::Instant::now();
-                    let mut from_prefetch = false;
-                    let mut from_resident = false;
-                    let mut loaded = if resident_enabled && resident[layer].is_some() {
-                        from_resident = true;
-                        resident_hits += 1;
-                        let mut entry = resident[layer]
-                            .take()
-                            .ok_or("resident fixed layer disappeared")?;
-                        // Nothing was read or copied on this visit; the fill pass
-                        // already charged those bytes to the ledger.
-                        entry.fixed_source_bytes = 0;
-                        entry.fixed_h2d_bytes = 0;
-                        entry.fixed = FixedLoadTelemetry {
-                            cache_status: "resident_hit",
-                            ..FixedLoadTelemetry::default()
-                        };
-                        entry
-                    } else if let Some(task) = prefetched_next.take() {
-                        from_prefetch = true;
-                        let scheduled_layer = task.layer;
-                        let join_entered_ns = timeline_elapsed_ns(request_started);
-                        let prefetched = task
-                            .worker
-                            .join()
-                            .map_err(|_| "Flash B1 fixed prefetch worker panicked")?;
-                        let window_join_ns =
-                            timeline_elapsed_ns(request_started).saturating_sub(join_entered_ns);
-                        let prefetched =
-                            flash_b1_prefetch_worker_result(layer, scheduled_layer, prefetched)?;
-                        if prefetched.layer != layer {
-                            return Err(
-                                "Flash B1 fixed prefetch worker returned the wrong layer".into()
-                            );
-                        }
-                        let window_worker_ns = prefetched
-                            .worker_end_ns
-                            .saturating_sub(prefetched.worker_start_ns);
-                        let window_worker_ready = prefetched.worker_end_ns <= join_entered_ns;
-                        let mut loaded = load_flash_b1_layer_from_host(
-                            spec,
-                            model_dir,
-                            layer,
-                            prefetched.host,
-                            prefetched.telemetry,
-                            stream,
-                            request_started,
-                            if flash_b1_fixed_slot {
-                                Some(&mut fixed_layer_slot)
-                            } else {
-                                None
-                            },
-                        )?;
-                        if loaded.fixed.cache_status != "host_resident_hit" {
-                            loaded.fixed.cache_status = "prefetched_host";
-                        }
-                        loaded.fixed.window_join_ns = window_join_ns;
-                        loaded.fixed.window_worker_ns = window_worker_ns;
-                        loaded.fixed.window_worker_ready = window_worker_ready;
-                        loaded
-                    } else {
-                        let (host, telemetry) = fixed_host_cache::resolve_host_layer(
-                            spec,
-                            model_dir,
-                            layer,
-                            host_cache.as_ref(),
-                        )?;
-                        load_flash_b1_layer_from_host(
-                            spec,
-                            model_dir,
-                            layer,
-                            host,
-                            telemetry,
-                            stream,
-                            request_started,
-                            if flash_b1_fixed_slot {
-                                Some(&mut fixed_layer_slot)
-                            } else {
-                                None
-                            },
-                        )?
-                    };
-                    if flash_b1_prefetch
-                        && let Some(next_layer) = flash_b1_prefetch_next_layer(layer, layer_count)?
-                    {
-                        // Residency already holds the next layer, so there is
-                        // nothing to read and no host slot to hand back; a
-                        // worker here would never be joined and would trip the
-                        // unconsumed-slot check at the end of the pass.
-                        let next_is_resident = resident_enabled && resident[next_layer].is_some();
-                        if !next_is_resident {
-                            let worker_root = model_dir.to_owned();
-                            let worker_cache = host_cache.clone();
-                            let worker_started = timeline_elapsed_ns(request_started);
-                            let spawn_started_ns = timeline_elapsed_ns(request_started);
-                            let worker = scope.spawn(move || {
-                                let (host, telemetry) = fixed_host_cache::resolve_host_layer(
-                                    spec,
-                                    &worker_root,
-                                    next_layer,
-                                    worker_cache.as_ref(),
-                                )
-                                .map_err(|error| error.to_string())?;
-                                let worker_ended = timeline_elapsed_ns(request_started);
-                                Ok(fixed_host_cache::ResidentPrefetched {
-                                    layer: next_layer,
-                                    host,
-                                    telemetry,
-                                    worker_start_ns: worker_started,
-                                    worker_end_ns: worker_ended,
-                                })
-                            });
-                            prefetched_next = Some(fixed_host_cache::ResidentPrefetch {
-                                layer: next_layer,
-                                worker,
-                            });
-                            loaded.fixed.window_spawn_ns = timeline_elapsed_ns(request_started)
-                                .saturating_sub(spawn_started_ns);
-                        }
-                    }
-                    let fixed_prepare_ns =
-                        u64::try_from(layer_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    if from_prefetch {
-                        loaded.fixed.window_residual_ns = fixed_prepare_ns
-                            .saturating_sub(loaded.fixed.window_join_ns)
-                            .saturating_sub(loaded.fixed.fixed_h2d_ns)
-                            .saturating_sub(loaded.fixed.window_spawn_ns);
-                    }
-                    let will_be_resident = from_resident
-                        || (resident_enabled
-                            && resident_bytes
-                                .saturating_add(loaded.raw.resident_bytes)
-                                .saturating_add(layer_gate_f32_extra_bytes(
-                                    spec,
-                                    router_linear_arm,
-                                    &loaded.raw,
-                                ))
-                                <= resident_budget_bytes);
-                    if will_be_resident {
-                        ensure_layer_gate_f32(
-                            spec,
-                            router_linear_arm,
-                            module,
-                            stream,
-                            &mut loaded.raw,
-                        )?;
-                    }
-                    let metadata_rows = rows * chunk;
-                    let hash_ids = if layer < spec.hash_layers {
-                        if let Some(cached_ids) =
-                            pre_hash_ids.get(layer).and_then(|opt| opt.as_ref())
-                        {
-                            cached_ids.clone()
-                        } else {
-                            read_v4_hash_rows_for(
-                                spec,
-                                &loaded.raw.runtime.expert_shard,
-                                &format!("layers.{layer}.ffn.gate.tid2eid"),
-                                &flat_ids,
-                            )?
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    let router_rows = (0..metadata_rows)
-                        .map(|row| {
-                            b2_router_metadata_row(
-                                loaded.raw.runtime.weights.hash_router,
-                                &hash_ids,
-                                row,
-                                metadata_rows,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-                    physical.fixed_source_bytes += loaded.fixed_source_bytes;
-                    physical.fixed_h2d_bytes += loaded.fixed_h2d_bytes;
-                    for row in &router_rows {
-                        physical.record_request_router_metadata(
-                            loaded.raw.runtime.weights.hash_router,
-                            row,
-                        )?;
-                    }
-                    let vram_alloc_before = flash_resources
-                        .as_deref()
-                        .and_then(|res| res.vram_expert_cache.as_ref())
-                        .map_or(0, VramRoutedExpertCache::allocated_slots);
-                    if !from_resident {
-                        peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
-                    }
-                    let wo_a_decode_started = std::time::Instant::now();
-                    launch_e4m3fn_to_bf16(module, stream, &loaded.raw.wo_a_raw, scratch)?;
-                    let wo_a_decode_sync_ns =
-                        u64::try_from(wo_a_decode_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    std::mem::swap(&mut loaded.raw.runtime.weights.wo_a, scratch);
-                    let mut flash_stage = None;
-                    let layer_run = (|| -> Result<(), Box<dyn Error>> {
-                        if let Some(res) = flash_resources.as_deref_mut()
-                            && let Some(vram_cache) = res.vram_expert_cache.as_mut()
-                        {
-                            let effective_resident_layers = resident_layer_count
-                                + usize::from(!from_resident && will_be_resident);
-                            let effective_resident_bytes = resident_bytes.saturating_add(
-                                if !from_resident && will_be_resident {
-                                    loaded.raw.resident_bytes
-                                } else {
-                                    0
-                                },
-                            );
-                            let all_fixed_loaded = effective_resident_layers >= spec.layers;
-                            let unloaded_layers =
-                                spec.layers.saturating_sub(effective_resident_layers);
-                            let unloaded_fixed_reserve = if resident_enabled
-                                && !all_fixed_loaded
-                                && !fixed_residency_stabilized
-                            {
-                                resident_budget_bytes
-                                    .saturating_sub(effective_resident_bytes)
-                                    .min(
-                                        unloaded_layers
-                                            .saturating_mul(FIXED_LAYER_MAX_RESERVE_BYTES),
-                                    )
-                            } else {
-                                0
-                            };
-                            let fixed_swap_reserve = if all_fixed_loaded {
-                                0
-                            } else {
-                                FIXED_SWAP_RESERVE_BYTES
-                            };
-                            let batched_ffn_reserve = if res.batched_ffn_scratch.is_some()
-                                || !batched_prefill_fast_eligible
-                            {
-                                0
-                            } else {
-                                BATCHED_FFN_RESERVE_BYTES
-                            };
-                            let fanout_reserve =
-                                if routed_slot_scratch.has_fanout_lanes(spec.experts_per_token) {
-                                    0
-                                } else {
-                                    FANOUT_LANES_RESERVE_BYTES
-                                };
-                            vram_cache.set_reserve_bytes(
-                                unloaded_fixed_reserve
-                                    .saturating_add(fixed_swap_reserve)
-                                    .saturating_add(batched_ffn_reserve)
-                                    .saturating_add(fanout_reserve),
-                            );
-                        }
-                        if chunk > 1
-                            && rows == 1
-                            && batched_prefill_fast_eligible
-                            && flash_resources.as_ref().is_some_and(|res| {
-                                res.attention_device_scratch.is_some()
-                                    && res.batched_ffn_scratch.is_some()
-                            })
-                        {
-                            let res = flash_resources.as_deref_mut().expect("checked");
-                            let request = active_requests[0];
-                            let state = &mut requests[request];
-                            let (next_rows, layer_digests, stage) = step_flash_chunk_layer_batched(
-                                context,
-                                module,
-                                stream,
-                                flash_cublas,
-                                &loaded.raw.runtime,
-                                loaded.raw.gate_f32.as_ref(),
-                                &hash_ids,
-                                &hidden_rows[0],
-                                state.position,
-                                &mut state.persistent,
-                                res.compressor_scratch.as_mut(),
-                                &mut *routed_slot_scratch,
-                                res.attention_device_scratch.as_mut().expect("checked"),
-                                res.device_model_kv
-                                    .as_mut()
-                                    .and_then(|kv| kv.layer_mut(layer)),
-                                res.batched_ffn_scratch.as_mut().expect("checked"),
-                                res.vram_expert_cache.as_mut(),
-                                compute_state_digests,
-                                cancel_token,
-                            )?;
-                            physical.routed_source_bytes += stage.routed_source_bytes;
-                            physical.routed_h2d_bytes += stage.routed_h2d_bytes;
-                            hidden_rows[0] = next_rows;
-                            for (offset, digest) in layer_digests.into_iter().enumerate() {
-                                digests[0][offset].push(digest);
-                            }
-                            if flash_b1_profile {
-                                flash_stage = Some(stage);
-                            }
-                            return Ok(());
-                        }
-                        if chunk == 1
-                            && rows == 1
-                            && single_row_fast_eligible
-                            && flash_resources.as_ref().is_some_and(|res| {
-                                res.attention_device_scratch.is_some()
-                                    && res.ffn_device_scratch.is_some()
-                            })
-                        {
-                            let res = flash_resources.as_deref_mut().expect("checked");
-                            let request = active_requests[0];
-                            let state = &mut requests[request];
-                            let next_layer_prefetch = if layer + 1 < layer_count {
-                                let next_layer = layer + 1;
-                                if next_layer < spec.hash_layers {
-                                    match (
-                                        resident[next_layer].as_ref(),
-                                        pre_hash_ids.get(next_layer).and_then(|opt| opt.as_deref()),
-                                    ) {
-                                        (Some(entry), Some(ids)) => {
-                                            Some(NextLayerPrefetchTarget::Hash {
-                                                next_layer,
-                                                shard: std::sync::Arc::clone(
-                                                    &entry.raw.runtime.expert_shard,
-                                                ),
-                                                hash_ids: ids,
-                                            })
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    resident[next_layer]
-                                        .as_ref()
-                                        .filter(|entry| !entry.raw.runtime.weights.hash_router)
-                                        .map(|entry| NextLayerPrefetchTarget::Learned {
-                                            next_layer,
-                                            weights: &entry.raw.runtime.weights,
-                                            shard: std::sync::Arc::clone(
-                                                &entry.raw.runtime.expert_shard,
-                                            ),
-                                        })
-                                }
-                            } else {
-                                None
-                            };
-                            let (next, digest, stage) = step_flash_layer_device_fast(
-                                context,
-                                module,
-                                stream,
-                                flash_cublas,
-                                &loaded.raw.runtime,
-                                loaded.raw.gate_f32.as_ref(),
-                                router_rows[0],
-                                &hidden_rows[0][0],
-                                state.position,
-                                &mut state.persistent,
-                                res.compressor_scratch.as_mut(),
-                                &mut *routed_slot_scratch,
-                                res.attention_device_scratch.as_mut().expect("checked"),
-                                res.device_model_kv
-                                    .as_mut()
-                                    .and_then(|kv| kv.layer_mut(layer)),
-                                res.ffn_device_scratch.as_mut().expect("checked"),
-                                res.vram_expert_cache.as_mut(),
-                                compute_state_digests,
-                                next_layer_prefetch,
-                                res.expert_prefetch_pool.as_ref(),
-                                res.cross_layer_predictor.as_mut(),
-                                cancel_token,
-                            )?;
-                            physical.routed_source_bytes += stage.routed_source_bytes;
-                            physical.routed_h2d_bytes += stage.routed_h2d_bytes;
-                            hidden_rows[0][0] = next;
-                            digests[0][0].push(digest);
-                            if flash_b1_profile {
-                                flash_stage = Some(stage);
-                            }
-                            return Ok(());
-                        }
-                        // Fallback / Pro / parity / non-fanout path does not update `device_model_kv`.
-                        gpu_kv_touched_all_layers = false;
-                        for offset in 0..chunk {
-                            for row in 0..rows {
-                                let request = active_requests[row];
-                                let state = &mut requests[request];
-                                let absolute = state
-                                    .position
-                                    .checked_add(offset)
-                                    .ok_or("B2 token position overflow")?;
-                                let (comp_scratch, attn_scratch) =
-                                    if let Some(res) = flash_resources.as_deref_mut() {
-                                        (
-                                            res.compressor_scratch.as_mut(),
-                                            res.attention_device_scratch.as_mut(),
-                                        )
-                                    } else {
-                                        (
-                                            local_compressor_scratch.as_mut(),
-                                            local_attention_scratch.as_mut(),
-                                        )
-                                    };
-                                let (next, digest, stage) = step_b2_layer(
-                                    context,
-                                    module,
-                                    stream,
-                                    flash_cublas,
-                                    &loaded.raw.runtime,
-                                    lanes,
-                                    router_rows[offset * rows + row],
-                                    &hidden_rows[row][offset],
-                                    token_ids[row][offset],
-                                    absolute,
-                                    &mut state.persistent,
-                                    comp_scratch,
-                                    Some(&mut *routed_slot_scratch),
-                                    attn_scratch,
-                                )?;
-                                physical.routed_source_bytes += stage.routed_source_bytes;
-                                physical.routed_h2d_bytes += stage.routed_h2d_bytes;
-                                hidden_rows[row][offset] = next;
-                                digests[row][offset].push(digest);
-                                if flash_b1_profile {
-                                    match flash_stage.as_mut() {
-                                        Some(accumulated) => *accumulated += stage,
-                                        None => flash_stage = Some(stage),
-                                    }
-                                }
-                            }
-                        }
-                        Ok(())
-                    })();
-                    std::mem::swap(&mut loaded.raw.runtime.weights.wo_a, scratch);
-                    if let Err(error) = layer_run {
-                        let _ = stream.synchronize();
-                        if resident_enabled && from_resident {
-                            resident[layer] = Some(loaded);
-                        }
-                        return Err(error);
-                    }
-                    if let Some(stage) = flash_stage.as_ref() {
-                        let layer_outer_ns =
-                            u64::try_from(layer_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        let profile = flash_b1_layer_phase_profile_json(
-                            layer,
-                            layer_outer_ns,
-                            fixed_prepare_ns,
-                            &loaded.fixed,
-                            wo_a_decode_sync_ns,
-                            stage,
-                            chunk,
-                        )?;
-                        let timing = &mut requests[0].flash_b1_phase;
-                        timing.layer_outer_ns = timing
-                            .layer_outer_ns
-                            .checked_add(layer_outer_ns)
-                            .ok_or("Flash B1 layer outer timing overflow")?;
-                        timing.layers.push(profile);
-                    }
-                    let vram_alloc_after = flash_resources
-                        .as_deref()
-                        .and_then(|res| res.vram_expert_cache.as_ref())
-                        .map_or(0, VramRoutedExpertCache::allocated_slots);
-                    if !from_resident || vram_alloc_after > vram_alloc_before {
-                        peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
-                    }
-                    if resident_enabled {
-                        // Put the layer back after serving it, whether it came from
-                        // residency or was just captured — otherwise the first hit
-                        // would empty the slot while its bytes stayed counted.
-                        if from_resident {
-                            resident[layer] = Some(loaded);
-                        } else {
-                            let bytes = loaded.raw.resident_bytes;
-                            if resident_bytes.saturating_add(bytes) <= resident_budget_bytes {
-                                resident_bytes += bytes;
-                                resident_layer_count += 1;
-                                resident[layer] = Some(loaded);
-                            }
-                        }
-                    } else if flash_b1_fixed_slot {
-                        fixed_layer_slot.release(loaded.raw.runtime.weights);
-                    }
-                }
-                if prefetched_next.is_some() {
-                    return Err("Flash B1 fixed prefetch left an unconsumed host slot".into());
-                }
-                Ok(())
-            })?;
-            peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
-            if !fixed_residency_stabilized && layer_count == spec.layers {
-                fixed_residency_stabilized = true;
-                if let Some(res) = flash_resources.as_deref_mut()
-                    && let Some(vram_cache) = res.vram_expert_cache.as_mut()
-                {
-                    let all_fixed_loaded = resident_layer_count >= spec.layers;
-                    let post_reserve = (if all_fixed_loaded {
-                        0
-                    } else {
-                        FIXED_SWAP_RESERVE_BYTES
-                    })
-                    .saturating_add(
-                        if res.batched_ffn_scratch.is_some() || !batched_prefill_fast_eligible {
-                            0
-                        } else {
-                            BATCHED_FFN_RESERVE_BYTES
-                        },
-                    )
-                    .saturating_add(
-                        if routed_slot_scratch.has_fanout_lanes(spec.experts_per_token) {
-                            0
-                        } else {
-                            FANOUT_LANES_RESERVE_BYTES
-                        },
-                    );
-                    vram_cache
-                        .refresh_max_slots_from_live_vram(device_available_bytes()?, post_reserve);
-                }
-            }
-            if let Some(stop) = parity_stop_after_layer {
-                if REQUESTS != 1 || active_requests.len() != 1 {
-                    return Err("Flash parity stop requires one active B1 request".into());
-                }
-                let elapsed_ns =
-                    u64::try_from(token_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                let phase_profile = flash_b1_profile
-                    .then(|| {
-                        flash_b1_request_phase_profile_json(&requests[0].flash_b1_phase, elapsed_ns)
-                    })
-                    .transpose()?;
-                let path =
-                    write_flash_parity_stop(stop, spec, &digests[0][0], phase_profile.as_ref())?;
-                return Err(Box::new(FlashParityStopped { path }));
-            }
-            let elapsed_ns = u64::try_from(token_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            for row in 0..rows {
-                let request = active_requests[row];
-                for offset in 0..chunk {
-                    let state = &mut requests[request];
-                    let token_id = token_ids[row][offset];
-                    if digests[row][offset].len() != spec.layers {
-                        return Err(format!(
-                            "{} row-set request committed fewer than {} layers",
-                            spec.name, spec.layers
-                        )
-                        .into());
-                    }
-                    let input_kind = if state.position < state.prompt_ids.len() {
-                        "prompt"
-                    } else {
-                        "generated"
-                    };
-                    let ordered_layer_digest_sha256 =
-                        B2LayerDigest::ordered_chain_sha256(&digests[row][offset])?;
-                    state.hidden = std::mem::take(&mut hidden_rows[row][offset]);
-                    state.tokens.push(serde_json::json!({
-                    "token_position": state.position,
-                    "input_id": token_id,
-                    "input_kind": input_kind,
-                    "e2e_ns": elapsed_ns,
-                    "hidden_bf16_digest": format!("{:016x}", fnv1a_u16(&state.hidden)),
-                    "ordered_layer_digest_sha256": ordered_layer_digest_sha256,
-                    "layers": if capture_layer_trace { digests[row][offset].iter().map(B2LayerDigest::json).collect::<Vec<_>>() } else { Vec::new() },
-                }));
-                    if REQUESTS == 1
-                        && spec == &v4_spec::FLASH_0731
-                        && !exact_prefix_hit
-                        && state.position + 1 == state.prompt_ids.len()
-                        && let Some(res) = flash_resources
-                            .as_deref_mut()
-                            .filter(|res| res.prefix_cache.is_enabled())
-                    {
-                        res.prefix_cache.insert(
-                            state.prompt_ids.clone(),
-                            state.persistent.clone(),
-                            state.hidden.clone(),
-                        );
-                    }
-                    if b1_needs_final_head(state.prompt_ids.len(), state.position) {
-                        run_flash_final_head_decision(
-                            request,
-                            token_id,
-                            input_kind,
-                            greedy_steps,
-                            flash_b1_profile,
-                            final_head_arm,
-                            final_weights,
-                            flash_final_head_gpu,
-                            flash_resources
-                                .as_deref_mut()
-                                .and_then(|res| res.bf16_final_head.as_mut()),
-                            state,
-                            &mut physical,
-                            &mut active[request],
-                            on_generated,
-                        )?;
-                    }
-                    state.position = state
-                        .position
-                        .checked_add(1)
-                        .ok_or("B2 token position overflow")?;
-                }
-            }
-        }
-        if requests.iter().any(|request| request.stop_reason.is_none()) {
-            return Err("B2 greedy generation ended without a stop reason".into());
-        }
-        if REQUESTS == 1
-            && spec == &v4_spec::FLASH_0731
-            && requests[0].position > 0
-            && requests[0].position <= requests[0].input_ids.len()
-            && let Some(res) = flash_resources.as_deref_mut()
-        {
-            if ran_any_layer
-                && gpu_kv_touched_all_layers
-                && let Some(dkv) = res.device_model_kv.as_mut()
-            {
-                dkv.mark_resident_clean(requests[0].input_ids[..requests[0].position].to_vec());
-            }
-            if requests[0].position > requests[0].prompt_ids.len() && res.prefix_cache.is_enabled()
-            {
-                res.prefix_cache.insert(
-                    requests[0].input_ids[..requests[0].position].to_vec(),
-                    requests[0].persistent.clone(),
-                    requests[0].hidden.clone(),
-                );
-            }
-        }
-        let duration_ns = u64::try_from(request_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if resident_enabled {
-            let layers_resident = resident.iter().filter(|slot| slot.is_some()).count();
-            let pool_bytes: usize = resident
-                .iter()
-                .flatten()
-                .map(|entry| entry.raw.resident_bytes)
-                .sum();
-            eprintln!(
-                "fixed residency: {layers_resident} layers resident ({pool_bytes} bytes), \
-             {resident_hits} layer-visits served from VRAM"
-            );
-        }
-        if let (Some(res), Some(before)) = (flash_resources.as_deref(), vram_stats_before)
-            && let Some(cache) = res.vram_expert_cache.as_ref()
-        {
-            let delta = cache.stats().delta_since(before);
-            eprintln!(
-                "vram expert cache: slots={}/{} ({} bytes), vram_hits={} vram_misses={} vram_hit_rate={:.1}% fills={} evictions={} bypasses={}",
-                cache.allocated_slots(),
-                cache.max_slots(),
-                cache.vram_bytes(),
-                delta.hits,
-                delta.misses,
-                delta.hit_rate() * 100.0,
-                delta.fills,
-                delta.evictions,
-                delta.bypasses,
-            );
-        }
-        if let (Some(res), Some(before)) = (flash_resources.as_deref(), prefetch_stats_before)
-            && let Some(pool) = res.expert_prefetch_pool.as_ref()
-        {
-            pool.cancel_and_drain();
-            let delta = pool.stats().delta_since(before);
-            eprintln!(
-                "cross-layer prefetch: issued={} completed={} hits={} in_flight_hits={} wasted={} hit_rate={:.1}% bytes_saved={} canceled={}",
-                delta.issued,
-                delta.completed,
-                delta.hits,
-                delta.in_flight_hits,
-                delta.wasted,
-                delta.hit_rate() * 100.0,
-                delta.bytes_saved,
-                delta.canceled,
-            );
-        }
-        peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
-        Ok(B2GenerateArm {
-            requests: requests
-                .try_into()
-                .map_err(|_| "row-set request count changed")?,
-            physical,
-            duration_ns,
-            peak_device_bytes,
-        })
-    })();
-    // Unconditionally drain any in-flight speculative prefetch IO on every exit
-    // (success, cancel, or error) and mark GPU KV dirty on abnormal exit.
-    if let Some(res) = flash_resources {
-        if let Some(pool) = res.expert_prefetch_pool.as_ref() {
-            pool.cancel_and_drain();
-        }
-        if body_res.is_err()
-            && let Some(dkv) = res.device_model_kv.as_mut()
-        {
-            dkv.mark_dirty();
+                .record_final_head_source_bytes(bf16_head.head_source_bytes)?;
+            physical.record_final_head_source_bytes(bf16_head.head_source_bytes)?;
         }
     }
-    body_res
-}
+    let mut peak_device_bytes = device_used_bytes()?;
+    let request_started = std::time::Instant::now();
+    let flash_b1_profile = spec == &v4_spec::FLASH_0731;
+    let final_head_arm = flash_final_head_arm(spec)?;
+    let router_linear_arm = flash_router_linear_arm(spec)?;
+    let fp4_accum_arm = flash_fp4_accum_arm(spec)?;
+    if resident.len() != spec.layers {
+        *resident = (0..spec.layers).map(|_| None).collect();
+    }
+    let already_resident_bytes: usize = resident
+        .iter()
+        .flatten()
+        .map(|entry| entry.raw.resident_bytes)
+        .sum();
+    let all_layers_resident = resident.iter().all(Option::is_some);
+    let resident_budget_bytes = if all_layers_resident {
+        already_resident_bytes
+    } else {
+        flash_b1_resident_budget_bytes_with_existing(
+            spec,
+            1,
+            already_resident_bytes,
+            vram_headroom_bytes,
+        )?
+    };
+    let resident_enabled = resident_budget_bytes > 0 || resident.iter().any(Option::is_some);
+    let mut resident_bytes = already_resident_bytes;
+    let mut resident_layer_count = resident.iter().filter(|slot| slot.is_some()).count();
+    let mut fixed_residency_stabilized = resident_layer_count == spec.layers;
+    let mut resident_hits = 0usize;
+    let vram_stats_before = cleanup
+        .res
+        .vram_expert_cache
+        .as_ref()
+        .map(VramRoutedExpertCache::stats);
+    let prefetch_stats_before = cleanup
+        .res
+        .expert_prefetch_pool
+        .as_ref()
+        .map(ExpertPrefetchPool::stats);
+    let flash_b1_prefetch = flash_b1_prefetch_enabled(spec, 1)?;
+    let flash_b1_prompt_chunk = flash_b1_prompt_chunk_enabled(spec, 1)?;
+    let flash_b1_fixed_slot = !resident_enabled && flash_b1_fixed_slot_enabled(spec, 1)?;
+    let routed_fanout = routed_fanout_enabled()?;
+    let batched_prefill_on = flash_batched_prefill_enabled()?;
+    let diagnostics_disabled = parity_stop_after_layer.is_none()
+        && std::env::var_os("COLIBRI_V4_FLASH_PARITY_DUMP_DIR").is_none()
+        && std::env::var_os("COLIBRI_V4_FLASH_ROUTER_TRACE_DUMP_DIR").is_none()
+        && std::env::var_os("COLIBRI_V4_AUDIT_LAYER").is_none()
+        && std::env::var_os("COLIBRI_V4_WAVEFRONT_ATTENTION_BENCH").is_none();
+    let single_row_fast_eligible = spec == &v4_spec::FLASH_0731
+        && flash_b1_prefetch
+        && routed_fanout
+        && fp4_accum_arm.uses_raw_fp8()
+        && diagnostics_disabled
+        && cleanup.res.attention_device_scratch.is_some()
+        && cleanup.res.ffn_device_scratch.is_some();
+    let batched_prefill_fast_eligible = single_row_fast_eligible
+        && batched_prefill_on
+        && fp4_accum_arm == FlashFp4AccumArm::Block32;
+    let layer_count = parity_stop_after_layer
+        .map(|stop| {
+            stop.layer
+                .checked_add(1)
+                .ok_or("Flash parity stop layer overflow")
+        })
+        .transpose()?
+        .unwrap_or(spec.layers);
+    if layer_count == 0 || layer_count > spec.layers {
+        return Err("Flash parity stop layer is outside the model depth".into());
+    }
+    let host_cache = std::sync::Arc::new(std::sync::Mutex::new(
+        fixed_host_cache::FixedHostCache::from_env(spec.layers)?,
+    ));
+    let mut fixed_layer_slot = fixed_layer_slot::FixedLayerSlot::new();
+    let compute_state_digests =
+        capture_layer_trace || std::env::var_os("COLIBRI_V4_FLASH_SERVE_PHASE_JSONL").is_some();
 
-pub(crate) fn run_real_v4_b2_generate<const REQUESTS: usize>(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    token_ids_env: &str,
-    mode: &str,
-    schema: &str,
-) -> Result<(), Box<dyn Error>> {
-    let (prompts, greedy_steps, forward_tokens) =
-        b2_generate_inputs_from_env::<REQUESTS>(token_ids_env)?;
-    let result_path = std::env::var_os("COLIBRI_V4_RESULT_JSONL")
-        .map(std::path::PathBuf::from)
-        .ok_or("set COLIBRI_V4_RESULT_JSONL")?;
-    let mut result = PendingResultFile::reserve(result_path)?;
-    let model_dir = v4_model_dir()?;
-    let final_weights = v4_state::load_final_head(&model_dir)?;
-    let mut lanes = (0..V4_QD4_LANES)
-        .map(|_| {
-            let lane_stream = context.new_stream()?;
-            ExpertSlot::new_empty(context, module, &lane_stream)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let mut scratch =
-        DeviceBuffer::<u16>::zeroed(stream, (128 * 1024 * 1024) / std::mem::size_of::<u16>())?;
-    let mut resident = Vec::new();
-    let mut routed_slot_scratch = RoutedSlotScratch::new();
-    let cancel_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let arm = run_v4_b2_generate_arm(
-        &v4_spec::PRO,
-        context,
-        module,
-        stream,
-        None,
-        &model_dir,
-        Some(&final_weights),
-        None,
-        &mut lanes,
-        &mut scratch,
-        &mut resident,
-        &mut routed_slot_scratch,
-        None,
-        prompts,
-        greedy_steps,
+    let exact_prefix_hit = apply_prefix_kv_cache_lookup(
+        spec,
+        cleanup.res,
+        &mut request,
+        &mut physical,
+        &mut active,
         forward_tokens,
-        true,
-        true,
-        None,
-        &cancel_token,
-        &mut |_, _, _| Ok(()),
+        greedy_steps,
+        flash_b1_profile,
+        single_row_fast_eligible,
+        final_head_arm,
+        final_weights,
+        flash_final_head_gpu,
+        parity_stop_after_layer,
+        on_generated,
     )?;
-    writeln!(
-        result.file_mut(),
-        "{}",
-        serde_json::json!({
-            "event": "run", "schema": schema, "implementation": "rust-cuda",
-            "generation_mode": "id_only_greedy_argmax", "model_revision": v4_state::REVISION,
-            "model_dir": model_dir, "layers": v4_state::V4_LAYER_COUNT, "greedy_steps": greedy_steps,
-            "eos_token_id": V4_EOS_TOKEN_ID, "final_head": "canonical_cpu_streamed_bf16",
-            "qd4_lanes": V4_QD4_LANES, "raw_scratch_bytes": scratch.num_bytes(),
-            "request_e2e_ns": arm.duration_ns, "physical": arm.physical.json(),
-            "requests": arm.requests.iter().enumerate().map(|(request, state)| b2_generate_request_json(request, state)).collect::<Vec<_>>(),
-            "peak_device_used_bytes": arm.peak_device_bytes,
-        })
-    )?;
-    result.commit()?;
-    println!(
-        "{{\"status\":\"PASS\",\"mode\":{},\"requests\":{REQUESTS},\"result_jsonl\":{}}}",
-        serde_json::to_string(mode)?,
-        serde_json::to_string(result.path())?
+    let mut ran_any_layer = false;
+    let mut gpu_kv_touched_all_layers = true;
+
+    while active {
+        if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Box::new(FlashServeCancelled));
+        }
+        ran_any_layer = true;
+        if let Some(dkv) = cleanup.res.device_model_kv.as_mut() {
+            // Mark GPU KV dirty before mutating layers so any error/cancellation
+            // forces a clean reset on the next request.
+            dkv.mark_dirty();
+        }
+        let chunk = b2_prompt_chunk_span(flash_b1_prompt_chunk, MAX_BATCHED_PREFILL_CHUNK, &request);
+        if parity_stop_after_layer.is_some() && chunk != 1 {
+            return Err("Flash parity stop requires one position per layer pass".into());
+        }
+        let token_ids = (0..chunk)
+            .map(|offset| {
+                let absolute = request
+                    .position
+                    .checked_add(offset)
+                    .ok_or("B2 token position overflow")?;
+                request.input_ids.get(absolute).copied().ok_or_else(|| {
+                    "B2 request has no input token at its active position".into()
+                })
+            })
+            .collect::<Result<Vec<i64>, Box<dyn Error>>>()?;
+        let mut hidden_rows: Vec<Vec<u16>> = Vec::with_capacity(chunk);
+        for &token_id in &token_ids {
+            let (hidden, initial_state_source_bytes) =
+                if let Some(reader) = cleanup.res.embed_reader.as_ref() {
+                    reader.read_initial_hidden(token_id)?
+                } else {
+                    prepare_b2_initial_hidden_with_source_bytes_for(spec, model_dir, token_id)?
+                };
+            request
+                .physical
+                .record_initial_state_source_bytes(initial_state_source_bytes)?;
+            physical.record_initial_state_source_bytes(initial_state_source_bytes)?;
+            hidden_rows.push(hidden);
+        }
+        if chunk > 1
+            && batched_prefill_fast_eligible
+            && cleanup
+                .res
+                .batched_ffn_scratch
+                .as_ref()
+                .is_none_or(|s| s.rows != chunk)
+        {
+            if cleanup.res.batched_ffn_scratch.is_some() {
+                // Drain stream and free old batched scratch BEFORE allocating
+                // the new chunk size so we never pay a 2x transient VRAM peak.
+                stream.synchronize()?;
+                cleanup.res.batched_ffn_scratch = None;
+            }
+            cleanup.res.batched_ffn_scratch = Some(FfnDeviceScratch::new(stream, spec, chunk)?);
+            peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
+        }
+        let pre_hash_ids = if chunk == 1 && single_row_fast_eligible {
+            prefetch_initial_hash_layers(
+                spec,
+                layer_count,
+                resident,
+                cleanup.res,
+                &token_ids,
+                cancel_token,
+            )?
+        } else {
+            [None, None, None]
+        };
+        let mut digests: Vec<Vec<B2LayerDigest>> = (0..chunk)
+            .map(|_| Vec::with_capacity(spec.layers))
+            .collect();
+        let token_started = std::time::Instant::now();
+        std::thread::scope(|scope| -> Result<(), Box<dyn Error>> {
+            let mut prefetched_next: Option<fixed_host_cache::ResidentPrefetch<'_>> = None;
+            for layer in 0..layer_count {
+                if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Some(task) = prefetched_next.take() {
+                        let _ = task.worker.join();
+                    }
+                    return Err(Box::new(FlashServeCancelled));
+                }
+                let layer_started = std::time::Instant::now();
+                let (before_and_cur, after_cur) = resident.split_at_mut(layer + 1);
+                let resident_slot = &mut before_and_cur[layer];
+                let next_resident = after_cur.first().and_then(Option::as_ref);
+
+                let mut from_prefetch = false;
+                let mut from_resident = false;
+                let loaded = if resident_enabled && resident_slot.is_some() {
+                    from_resident = true;
+                    resident_hits += 1;
+                    let mut entry = resident_slot
+                        .take()
+                        .ok_or("resident fixed layer disappeared")?;
+                    // Nothing was read or copied on this visit; the fill pass
+                    // already charged those bytes to the ledger.
+                    entry.fixed_source_bytes = 0;
+                    entry.fixed_h2d_bytes = 0;
+                    entry.fixed = FixedLoadTelemetry {
+                        cache_status: "resident_hit",
+                        ..FixedLoadTelemetry::default()
+                    };
+                    entry
+                } else if let Some(task) = prefetched_next.take() {
+                    from_prefetch = true;
+                    let scheduled_layer = task.layer;
+                    let join_entered_ns = timeline_elapsed_ns(request_started);
+                    let prefetched = task
+                        .worker
+                        .join()
+                        .map_err(|_| "Flash B1 fixed prefetch worker panicked")?;
+                    let window_join_ns =
+                        timeline_elapsed_ns(request_started).saturating_sub(join_entered_ns);
+                    let prefetched =
+                        flash_b1_prefetch_worker_result(layer, scheduled_layer, prefetched)?;
+                    if prefetched.layer != layer {
+                        return Err("Flash B1 fixed prefetch worker returned the wrong layer".into());
+                    }
+                    let window_worker_ns = prefetched
+                        .worker_end_ns
+                        .saturating_sub(prefetched.worker_start_ns);
+                    let window_worker_ready = prefetched.worker_end_ns <= join_entered_ns;
+                    let mut loaded = load_flash_b1_layer_from_host(
+                        spec,
+                        model_dir,
+                        layer,
+                        prefetched.host,
+                        prefetched.telemetry,
+                        stream,
+                        request_started,
+                        flash_b1_fixed_slot.then_some(&mut fixed_layer_slot),
+                    )?;
+                    if loaded.fixed.cache_status != "host_resident_hit" {
+                        loaded.fixed.cache_status = "prefetched_host";
+                    }
+                    loaded.fixed.window_join_ns = window_join_ns;
+                    loaded.fixed.window_worker_ns = window_worker_ns;
+                    loaded.fixed.window_worker_ready = window_worker_ready;
+                    loaded
+                } else {
+                    let (host, telemetry) = fixed_host_cache::resolve_host_layer(
+                        spec,
+                        model_dir,
+                        layer,
+                        host_cache.as_ref(),
+                    )?;
+                    load_flash_b1_layer_from_host(
+                        spec,
+                        model_dir,
+                        layer,
+                        host,
+                        telemetry,
+                        stream,
+                        request_started,
+                        flash_b1_fixed_slot.then_some(&mut fixed_layer_slot),
+                    )?
+                };
+
+                // Immediately wrap `loaded` in `ActiveLayerGuard` so EVERY `?`
+                // below (and any unwind) restores `resident[layer]` and `scratch`.
+                let mut layer_guard =
+                    ActiveLayerGuard::new(resident_slot, scratch, stream, loaded, from_resident);
+
+                if flash_b1_prefetch
+                    && let Some(next_layer) = flash_b1_prefetch_next_layer(layer, layer_count)?
+                {
+                    let next_is_resident = resident_enabled && next_resident.is_some();
+                    if !next_is_resident {
+                        let worker_root = model_dir.to_owned();
+                        let worker_cache = host_cache.clone();
+                        let worker_started = timeline_elapsed_ns(request_started);
+                        let spawn_started_ns = timeline_elapsed_ns(request_started);
+                        let worker = scope.spawn(move || {
+                            let (host, telemetry) = fixed_host_cache::resolve_host_layer(
+                                spec,
+                                &worker_root,
+                                next_layer,
+                                worker_cache.as_ref(),
+                            )
+                            .map_err(|error| error.to_string())?;
+                            let worker_ended = timeline_elapsed_ns(request_started);
+                            Ok(fixed_host_cache::ResidentPrefetched {
+                                layer: next_layer,
+                                host,
+                                telemetry,
+                                worker_start_ns: worker_started,
+                                worker_end_ns: worker_ended,
+                            })
+                        });
+                        prefetched_next = Some(fixed_host_cache::ResidentPrefetch {
+                            layer: next_layer,
+                            worker,
+                        });
+                        layer_guard.loaded_mut().fixed.window_spawn_ns =
+                            timeline_elapsed_ns(request_started).saturating_sub(spawn_started_ns);
+                    }
+                }
+                let fixed_prepare_ns =
+                    u64::try_from(layer_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                if from_prefetch {
+                    let fixed = &mut layer_guard.loaded_mut().fixed;
+                    fixed.window_residual_ns = fixed_prepare_ns
+                        .saturating_sub(fixed.window_join_ns)
+                        .saturating_sub(fixed.fixed_h2d_ns)
+                        .saturating_sub(fixed.window_spawn_ns);
+                }
+                let will_be_resident = from_resident
+                    || (resident_enabled
+                        && resident_bytes
+                            .saturating_add(layer_guard.loaded().raw.resident_bytes)
+                            .saturating_add(layer_gate_f32_extra_bytes(
+                                spec,
+                                router_linear_arm,
+                                &layer_guard.loaded().raw,
+                            ))
+                            <= resident_budget_bytes);
+                if will_be_resident {
+                    ensure_layer_gate_f32(
+                        spec,
+                        router_linear_arm,
+                        module,
+                        stream,
+                        &mut layer_guard.loaded_mut().raw,
+                    )?;
+                }
+                let hash_ids = if layer < spec.hash_layers {
+                    if let Some(cached_ids) = pre_hash_ids.get(layer).and_then(|opt| opt.as_ref()) {
+                        cached_ids.clone()
+                    } else {
+                        read_v4_hash_rows_for(
+                            spec,
+                            &layer_guard.loaded().raw.runtime.expert_shard,
+                            &format!("layers.{layer}.ffn.gate.tid2eid"),
+                            &token_ids,
+                        )?
+                    }
+                } else {
+                    Vec::new()
+                };
+                let hash_router = layer_guard.loaded().raw.runtime.weights.hash_router;
+                let router_rows = (0..chunk)
+                    .map(|row| b2_router_metadata_row(hash_router, &hash_ids, row, chunk))
+                    .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+                physical.fixed_source_bytes += layer_guard.loaded().fixed_source_bytes;
+                physical.fixed_h2d_bytes += layer_guard.loaded().fixed_h2d_bytes;
+                for row in &router_rows {
+                    physical.record_request_router_metadata(hash_router, row)?;
+                }
+                let vram_alloc_before = cleanup
+                    .res
+                    .vram_expert_cache
+                    .as_ref()
+                    .map_or(0, VramRoutedExpertCache::allocated_slots);
+                if !from_resident {
+                    peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
+                }
+                let wo_a_decode_launch_ns = layer_guard.decode_and_swap_wo_a(module)?;
+
+                if let Some(vram_cache) = cleanup.res.vram_expert_cache.as_mut() {
+                    let effective_resident_layers =
+                        resident_layer_count + usize::from(!from_resident && will_be_resident);
+                    let effective_resident_bytes = resident_bytes.saturating_add(
+                        if !from_resident && will_be_resident {
+                            layer_guard.loaded().raw.resident_bytes
+                        } else {
+                            0
+                        },
+                    );
+                    let reserve = compute_vram_cache_reserve(
+                        spec,
+                        resident_enabled,
+                        fixed_residency_stabilized,
+                        resident_budget_bytes,
+                        effective_resident_layers,
+                        effective_resident_bytes,
+                        cleanup.res.batched_ffn_scratch.as_ref().map(|s| s.rows),
+                        batched_prefill_fast_eligible,
+                        routed_slot_scratch.has_fanout_lanes(spec.experts_per_token),
+                    );
+                    vram_cache.set_reserve_bytes(reserve);
+                }
+
+                let mut flash_stage = None;
+                let raw_runtime = &layer_guard.loaded().raw;
+                if chunk > 1
+                    && batched_prefill_fast_eligible
+                    && cleanup.res.attention_device_scratch.is_some()
+                    && cleanup.res.batched_ffn_scratch.is_some()
+                {
+                    let (next_rows, layer_digests, stage) = step_flash_chunk_layer_batched(
+                        context,
+                        module,
+                        stream,
+                        flash_cublas,
+                        &raw_runtime.runtime,
+                        raw_runtime.gate_f32.as_ref(),
+                        &hash_ids,
+                        &hidden_rows,
+                        request.position,
+                        &mut request.persistent,
+                        cleanup.res.compressor_scratch.as_mut(),
+                        routed_slot_scratch,
+                        cleanup.res.attention_device_scratch.as_mut().expect("checked"),
+                        cleanup
+                            .res
+                            .device_model_kv
+                            .as_mut()
+                            .and_then(|kv| kv.layer_mut(layer)),
+                        cleanup.res.batched_ffn_scratch.as_mut().expect("checked"),
+                        cleanup.res.vram_expert_cache.as_mut(),
+                        compute_state_digests,
+                        cancel_token,
+                    )?;
+                    physical.routed_source_bytes += stage.routed_source_bytes;
+                    physical.routed_h2d_bytes += stage.routed_h2d_bytes;
+                    hidden_rows = next_rows;
+                    for (offset, digest) in layer_digests.into_iter().enumerate() {
+                        digests[offset].push(digest);
+                    }
+                    if flash_b1_profile {
+                        flash_stage = Some(stage);
+                    }
+                } else if chunk == 1
+                    && single_row_fast_eligible
+                    && cleanup.res.attention_device_scratch.is_some()
+                    && cleanup.res.ffn_device_scratch.is_some()
+                {
+                    let next_layer_prefetch = build_next_layer_prefetch_target(
+                        spec,
+                        layer,
+                        layer_count,
+                        next_resident,
+                        &pre_hash_ids,
+                    );
+                    let (next, digest, stage) = step_flash_layer_device_fast(
+                        context,
+                        module,
+                        stream,
+                        flash_cublas,
+                        &raw_runtime.runtime,
+                        raw_runtime.gate_f32.as_ref(),
+                        router_rows[0],
+                        &hidden_rows[0],
+                        request.position,
+                        &mut request.persistent,
+                        cleanup.res.compressor_scratch.as_mut(),
+                        routed_slot_scratch,
+                        cleanup.res.attention_device_scratch.as_mut().expect("checked"),
+                        cleanup
+                            .res
+                            .device_model_kv
+                            .as_mut()
+                            .and_then(|kv| kv.layer_mut(layer)),
+                        cleanup.res.ffn_device_scratch.as_mut().expect("checked"),
+                        cleanup.res.vram_expert_cache.as_mut(),
+                        compute_state_digests,
+                        next_layer_prefetch,
+                        cleanup.res.expert_prefetch_pool.as_ref(),
+                        cancel_token,
+                    )?;
+                    physical.routed_source_bytes += stage.routed_source_bytes;
+                    physical.routed_h2d_bytes += stage.routed_h2d_bytes;
+                    hidden_rows[0] = next;
+                    digests[0].push(digest);
+                    if flash_b1_profile {
+                        flash_stage = Some(stage);
+                    }
+                } else {
+                    // Fallback / parity / non-fanout path does not update `device_model_kv`.
+                    gpu_kv_touched_all_layers = false;
+                    for offset in 0..chunk {
+                        let absolute = request
+                            .position
+                            .checked_add(offset)
+                            .ok_or("B2 token position overflow")?;
+                        let (next, digest, stage) = step_b2_layer(
+                            context,
+                            module,
+                            stream,
+                            flash_cublas,
+                            &raw_runtime.runtime,
+                            router_rows[offset],
+                            &hidden_rows[offset],
+                            token_ids[offset],
+                            absolute,
+                            &mut request.persistent,
+                            cleanup.res.compressor_scratch.as_mut(),
+                            Some(routed_slot_scratch),
+                            cleanup.res.attention_device_scratch.as_mut(),
+                        )?;
+                        physical.routed_source_bytes += stage.routed_source_bytes;
+                        physical.routed_h2d_bytes += stage.routed_h2d_bytes;
+                        hidden_rows[offset] = next;
+                        digests[offset].push(digest);
+                        if flash_b1_profile {
+                            match flash_stage.as_mut() {
+                                Some(accumulated) => *accumulated += stage,
+                                None => flash_stage = Some(stage),
+                            }
+                        }
+                    }
+                }
+
+                // Layer execution succeeded and synchronized `stream`: unswap `wo_a`
+                // while `layer_guard` still protects `resident[layer]` across
+                // fallible telemetry checks below.
+                layer_guard.unswap_wo_a();
+                if let Some(stage) = flash_stage.as_ref() {
+                    let layer_outer_ns =
+                        u64::try_from(layer_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let profile = flash_b1_layer_phase_profile_json(
+                        layer,
+                        layer_outer_ns,
+                        fixed_prepare_ns,
+                        &layer_guard.loaded().fixed,
+                        wo_a_decode_launch_ns,
+                        stage,
+                        chunk,
+                    )?;
+                    let timing = &mut request.flash_b1_phase;
+                    timing.layer_outer_ns = timing
+                        .layer_outer_ns
+                        .checked_add(layer_outer_ns)
+                        .ok_or("Flash B1 layer outer timing overflow")?;
+                    timing.layers.push(profile);
+                }
+                let vram_alloc_after = cleanup
+                    .res
+                    .vram_expert_cache
+                    .as_ref()
+                    .map_or(0, VramRoutedExpertCache::allocated_slots);
+                if !from_resident || vram_alloc_after > vram_alloc_before {
+                    peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
+                }
+                layer_guard.finish(
+                    resident_enabled,
+                    resident_budget_bytes,
+                    &mut resident_bytes,
+                    &mut resident_layer_count,
+                    flash_b1_fixed_slot,
+                    &mut fixed_layer_slot,
+                );
+            }
+            if prefetched_next.is_some() {
+                return Err("Flash B1 fixed prefetch left an unconsumed host slot".into());
+            }
+            Ok(())
+        })?;
+        peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
+        if !fixed_residency_stabilized && layer_count == spec.layers {
+            fixed_residency_stabilized = true;
+            if let Some(vram_cache) = cleanup.res.vram_expert_cache.as_mut() {
+                let post_reserve = compute_vram_cache_reserve(
+                    spec,
+                    resident_enabled,
+                    true,
+                    resident_budget_bytes,
+                    resident_layer_count,
+                    resident_bytes,
+                    cleanup.res.batched_ffn_scratch.as_ref().map(|s| s.rows),
+                    batched_prefill_fast_eligible,
+                    routed_slot_scratch.has_fanout_lanes(spec.experts_per_token),
+                );
+                vram_cache
+                    .refresh_max_slots_from_live_vram(device_available_bytes()?, post_reserve);
+            }
+        }
+        if let Some(stop) = parity_stop_after_layer {
+            let elapsed_ns = u64::try_from(token_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let phase_profile = flash_b1_profile
+                .then(|| flash_b1_request_phase_profile_json(&request.flash_b1_phase, elapsed_ns))
+                .transpose()?;
+            let path = write_flash_parity_stop(stop, spec, &digests[0], phase_profile.as_ref())?;
+            return Err(Box::new(FlashParityStopped { path }));
+        }
+        let elapsed_ns = u64::try_from(token_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        for offset in 0..chunk {
+            let token_id = token_ids[offset];
+            if digests[offset].len() != spec.layers {
+                return Err(format!(
+                    "{} row-set request committed fewer than {} layers",
+                    spec.name, spec.layers
+                )
+                .into());
+            }
+            let input_kind = if request.position < request.prompt_ids.len() {
+                "prompt"
+            } else {
+                "generated"
+            };
+            let ordered_layer_digest_sha256 = B2LayerDigest::ordered_chain_sha256(&digests[offset])?;
+            request.hidden = std::mem::take(&mut hidden_rows[offset]);
+            request.tokens.push(serde_json::json!({
+                "token_position": request.position,
+                "input_id": token_id,
+                "input_kind": input_kind,
+                "e2e_ns": elapsed_ns,
+                "hidden_bf16_digest": format!("{:016x}", fnv1a_u16(&request.hidden)),
+                "ordered_layer_digest_sha256": ordered_layer_digest_sha256,
+                "layers": if capture_layer_trace {
+                    digests[offset].iter().map(B2LayerDigest::json).collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
+            }));
+            if spec == &v4_spec::FLASH_0731
+                && !exact_prefix_hit
+                && request.position + 1 == request.prompt_ids.len()
+                && cleanup.res.prefix_cache.is_enabled()
+            {
+                cleanup.res.prefix_cache.insert(
+                    request.prompt_ids.clone(),
+                    request.persistent.clone(),
+                    request.hidden.clone(),
+                );
+            }
+            if b1_needs_final_head(request.prompt_ids.len(), request.position) {
+                run_flash_final_head_decision(
+                    token_id,
+                    input_kind,
+                    greedy_steps,
+                    flash_b1_profile,
+                    final_head_arm,
+                    final_weights,
+                    flash_final_head_gpu,
+                    cleanup.res.bf16_final_head.as_mut(),
+                    &mut request,
+                    &mut physical,
+                    &mut active,
+                    on_generated,
+                )?;
+            }
+            request.position = request
+                .position
+                .checked_add(1)
+                .ok_or("B2 token position overflow")?;
+        }
+    }
+    if request.stop_reason.is_none() {
+        return Err("B2 greedy generation ended without a stop reason".into());
+    }
+    if spec == &v4_spec::FLASH_0731
+        && request.position > 0
+        && request.position <= request.input_ids.len()
+    {
+        if ran_any_layer
+            && gpu_kv_touched_all_layers
+            && let Some(dkv) = cleanup.res.device_model_kv.as_mut()
+        {
+            dkv.mark_resident_clean(request.input_ids[..request.position].to_vec());
+        }
+        if request.position > request.prompt_ids.len() && cleanup.res.prefix_cache.is_enabled() {
+            cleanup.res.prefix_cache.insert(
+                request.input_ids[..request.position].to_vec(),
+                request.persistent.clone(),
+                request.hidden.clone(),
+            );
+        }
+    }
+    let duration_ns = u64::try_from(request_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    // Drain prefetch pool before printing summary so completed/wasted/physical
+    // NVMe read counters reflect all background IO from this request.
+    cleanup.drain_prefetch();
+    log_run_telemetry_summary(
+        resident_enabled,
+        resident,
+        resident_hits,
+        cleanup.res,
+        &physical,
+        vram_stats_before,
+        prefetch_stats_before,
     );
-    Ok(())
+    peak_device_bytes = peak_device_bytes.max(device_used_bytes()?);
+    cleanup.succeeded = true;
+    Ok(B2GenerateArm {
+        request,
+        physical,
+        duration_ns,
+        peak_device_bytes,
+    })
 }
 
 pub(crate) fn run_real_v4_flash_base(
@@ -2362,7 +2207,7 @@ pub(crate) fn run_real_v4_flash_base(
         })
         .transpose()?;
     let token_ids_env = "COLIBRI_V4_FLASH_TOKEN_IDS";
-    let prompts = parse_b2_generate_token_ids_for::<1>(
+    let [prompt_ids] = parse_b2_generate_token_ids_for::<1>(
         spec,
         &std::env::var(token_ids_env)
             .map_err(|_| format!("set {token_ids_env}='<comma-separated ids>'"))?,
@@ -2377,9 +2222,6 @@ pub(crate) fn run_real_v4_flash_base(
         .is_none()
         .then(|| v4_state::load_final_head_for(spec, &model_dir))
         .transpose()?;
-    // Reuse one GPU final-head workspace across all greedy steps.  The
-    // production path must not recreate trace artifacts for every token;
-    // multi-token generation is a real serving path, not a one-shot probe.
     let flash_final_head_gpu = match final_head_arm {
         FlashFinalHeadArm::Cpu | FlashFinalHeadArm::GpuBf16 => None,
         FlashFinalHeadArm::GpuExact => Some(FlashDsparkFinalHeadGpuWorkspace::new_on_context(
@@ -2390,7 +2232,6 @@ pub(crate) fn run_real_v4_flash_base(
                 .ok_or("Flash GPU exact final head requires final-head weights")?,
         )?),
     };
-    let mut lanes = Vec::<ExpertSlot<'_>>::new();
     let wo_a_elements = spec.q_heads * spec.q_head_dim * spec.o_lora_rank;
     let mut scratch = DeviceBuffer::<u16>::zeroed(stream, wo_a_elements)?;
     let mut resident = Vec::new();
@@ -2408,12 +2249,12 @@ pub(crate) fn run_real_v4_flash_base(
         planned_final_head_bytes,
         FLASH_RUNTIME_SCRATCH_ESTIMATE_BYTES,
     )?;
-    let forward_tokens = validate_b2_generate_inputs_with_max_context::<1>(
-        &prompts,
+    let [forward_tokens] = validate_b2_generate_inputs_with_max_context::<1>(
+        std::array::from_ref(&prompt_ids),
         greedy_steps,
         vram_budget.effective_max_context,
     )?;
-    let cli_kv_context = forward_tokens[0].max(v4_state::KV_WINDOW);
+    let cli_kv_context = forward_tokens.max(v4_state::KV_WINDOW);
     let mut flash_resources = FlashRunResources::new_for_context(
         spec,
         context,
@@ -2425,6 +2266,7 @@ pub(crate) fn run_real_v4_flash_base(
         final_head_arm,
         false,
         cli_kv_context,
+        vram_budget.safety_headroom_bytes,
     )?;
     let initial_cli_reserve = planned_fixed_bytes
         .saturating_add(FIXED_SWAP_RESERVE_BYTES)
@@ -2442,19 +2284,19 @@ pub(crate) fn run_real_v4_flash_base(
         &model_dir,
         final_weights.as_ref(),
         flash_final_head_gpu.as_ref(),
-        &mut lanes,
         &mut scratch,
         &mut resident,
         &mut routed_slot_scratch,
-        Some(&mut flash_resources),
-        prompts,
+        &mut flash_resources,
+        vram_budget.safety_headroom_bytes,
+        prompt_ids,
         greedy_steps,
         forward_tokens,
-        !parity_stop.is_some(),
+        parity_stop.is_none(),
         true,
         parity_stop.as_ref(),
         &cancel_token,
-        &mut |_, _, _| Ok(()),
+        &mut |_, _| Ok(()),
     ) {
         Ok(arm) => arm,
         Err(error) if error.downcast_ref::<FlashParityStopped>().is_some() => return Ok(()),
@@ -2465,20 +2307,21 @@ pub(crate) fn run_real_v4_flash_base(
         .ok_or("set COLIBRI_V4_RESULT_JSONL")?;
     let mut result = PendingResultFile::reserve(result_path)?;
     let phase_profile =
-        flash_b1_request_phase_profile_json(&arm.requests[0].flash_b1_phase, arm.duration_ns)?;
+        flash_b1_request_phase_profile_json(&arm.request.flash_b1_phase, arm.duration_ns)?;
     let vram_expert_cache_json = flash_resources
         .vram_expert_cache
         .as_ref()
         .map(|cache| cache.summary_json(cache.stats()))
         .unwrap_or_else(disabled_vram_expert_cache_json);
-    let cross_layer_prefetch_json = flash_resources
+    let prefetch_delta = flash_resources
         .expert_prefetch_pool
         .as_ref()
-        .map(|pool| {
-            pool.stats()
-                .summary_json(true, pool.ring_slots(), pool.prefetch_cap())
-        })
-        .unwrap_or_else(disabled_cross_layer_prefetch_json);
+        .map(ExpertPrefetchPool::stats);
+    let cross_layer_prefetch_json = cross_layer_prefetch_summary_json(
+        flash_resources.expert_prefetch_pool.as_ref(),
+        prefetch_delta,
+    );
+    let cross_layer_prefetch_mode = flash_resources.prefetch_mode_name();
     writeln!(
         result.file_mut(),
         "{}",
@@ -2515,10 +2358,11 @@ pub(crate) fn run_real_v4_flash_base(
             "raw_scratch_bytes": scratch.num_bytes(),
             "request_e2e_ns": arm.duration_ns,
             "vram_expert_cache": vram_expert_cache_json,
+            "cross_layer_prefetch_mode": cross_layer_prefetch_mode,
             "cross_layer_prefetch": cross_layer_prefetch_json,
             "phase_profile": phase_profile,
-            "physical": arm.physical.json(),
-            "requests": arm.requests.iter().enumerate().map(|(request, state)| b2_generate_request_json(request, state)).collect::<Vec<_>>(),
+            "physical": arm.physical.json_with_prefetch(prefetch_delta),
+            "requests": [b2_generate_request_json(0, &arm.request)],
             "peak_device_used_bytes": arm.peak_device_bytes,
         })
     )?;
@@ -2542,16 +2386,6 @@ impl std::fmt::Display for FlashServeCancelled {
 impl Error for FlashServeCancelled {}
 
 /// Opt-in per-request phase account for the Flash serve surface.
-///
-/// The serve path already collects the same per-layer `phase_profile` as the CLI
-/// (`flash_b1_profile` holds for FLASH_0731 with a single request), but the
-/// gateway deliberately clears `COLIBRI_V4_RESULT_JSONL` before it spawns the
-/// engine, so there was never a file for that profile to land in. Point
-/// `COLIBRI_V4_FLASH_SERVE_PHASE_JSONL` at a path and the engine appends one JSON
-/// record per completed request. Unset (the default) leaves the serve surface
-/// exactly as it was: no extra file, no protocol change. The file is opened for
-/// append and never truncated, so a batch script picks a fresh tag per run the
-/// same way the CLI result files do.
 struct ServePhaseSink {
     file: Option<std::fs::File>,
 }
@@ -2613,11 +2447,6 @@ pub(crate) fn run_real_v4_flash_serve(
     };
     let wo_a_elements = spec.q_heads * spec.q_head_dim * spec.o_lora_rank;
     let mut scratch = DeviceBuffer::<u16>::zeroed(stream, wo_a_elements)?;
-    let mut lanes = Vec::<ExpertSlot<'_>>::new();
-    // Hoist all reusable process-scoped pools and scratches outside the serve
-    // request loop (fixed-weight residency, routed fan-out lanes + worker pool,
-    // StrictCompressor/Attention/FFN/KV scratches, embed shard reader, resident
-    // BF16 final head, and multi-turn Prefix KV Cache).
     let mut resident = Vec::new();
     let mut routed_slot_scratch = RoutedSlotScratch::new();
     let flash_cublas = (flash_mhc_linear_arm(spec)? == FlashMhcLinearArm::Cublas
@@ -2649,6 +2478,7 @@ pub(crate) fn run_real_v4_flash_serve(
         final_head_arm,
         true,
         effective_max_context,
+        vram_budget.safety_headroom_bytes,
     )?;
     // Pre-fill the resident fixed-weight pool & warm worker threads BEFORE
     // signalling READY so Request #1 starts from warm VRAM.
@@ -2660,17 +2490,16 @@ pub(crate) fn run_real_v4_flash_serve(
         &model_dir,
         &mut resident,
         &mut routed_slot_scratch,
+        vram_budget.safety_headroom_bytes,
     )?;
-    // Refresh remaining VRAM budget after warmup (exact live free VRAM minus
-    // headroom, lazy batched prefill FFN scratch, and swap buffer if partial
-    // residency) and build the persistent cross-request VRAM L1 expert cache.
     let all_layers_resident = resident.iter().all(Option::is_some);
     let fixed_swap_reserve = if all_layers_resident {
         0
     } else {
         FIXED_SWAP_RESERVE_BYTES
     };
-    let unallocated_reserve = BATCHED_FFN_RESERVE_BYTES.saturating_add(fixed_swap_reserve);
+    let unallocated_reserve = batched_ffn_remaining_reserve_bytes(spec, None, true)
+        .saturating_add(fixed_swap_reserve);
     let live_vram_budget = vram_budget
         .refresh_available_for_expert_cache(device_available_bytes()?, unallocated_reserve);
     flash_resources.init_vram_expert_cache(context, spec, &live_vram_budget, unallocated_reserve);
@@ -2793,14 +2622,12 @@ pub(crate) fn run_real_v4_flash_serve(
 
         let started = std::time::Instant::now();
         let mut boundaries = Vec::with_capacity(submit.max_tokens);
-        let mut generated = Vec::with_capacity(submit.max_tokens);
-        let mut decoded = String::new();
+        let mut stream_decoder = IncrementalTokenDecoder::new();
         active_cancel.store(false, std::sync::atomic::Ordering::Release);
         {
             let mut guard = active_request_id.lock().unwrap();
             *guard = Some(request_id.clone());
         }
-        // Check if a CANCEL for this request was already buffered before activation.
         let mut pre_cancelled = false;
         while let Ok(command) = command_rx.try_recv() {
             match command {
@@ -2826,32 +2653,37 @@ pub(crate) fn run_real_v4_flash_serve(
             active_cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         let callback_cancel = std::sync::Arc::clone(&active_cancel);
-        let mut on_generated = |_: usize,
-                                token_id: i64,
-                                stop: Option<GreedyStopReason>|
-         -> Result<(), Box<dyn Error>> {
-            while let Ok(command) = command_rx.try_recv() {
-                match command {
-                    Ok(v4_serve::Command::Cancel(cancel_id)) if cancel_id == request_id => {
-                        callback_cancel.store(true, std::sync::atomic::Ordering::Release);
-                        return Err(Box::new(FlashServeCancelled));
+        let mut on_generated =
+            |token_id: i64, stop: Option<GreedyStopReason>| -> Result<(), Box<dyn Error>> {
+                while let Ok(command) = command_rx.try_recv() {
+                    match command {
+                        Ok(v4_serve::Command::Cancel(cancel_id)) if cancel_id == request_id => {
+                            callback_cancel.store(true, std::sync::atomic::Ordering::Release);
+                            return Err(Box::new(FlashServeCancelled));
+                        }
+                        other => pending.push_back(other),
                     }
-                    other => pending.push_back(other),
                 }
-            }
-            if callback_cancel.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(Box::new(FlashServeCancelled));
-            }
-            boundaries.push(std::time::Instant::now());
-            generated.push(token_id);
-            if stop != Some(GreedyStopReason::Eos) {
-                let next = tokenizer.decode(&generated)?;
-                let delta = next.strip_prefix(&decoded).unwrap_or(&next);
-                v4_serve::write_data(&mut output, &request_id, delta.as_bytes())?;
-                decoded = next;
-            }
-            Ok(())
-        };
+                if callback_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Box::new(FlashServeCancelled));
+                }
+                boundaries.push(std::time::Instant::now());
+                if stop == Some(GreedyStopReason::Eos) {
+                    let tail = stream_decoder.flush(|ids| tokenizer.decode(ids))?;
+                    if !tail.is_empty() {
+                        v4_serve::write_data(&mut output, &request_id, tail.as_bytes())?;
+                    }
+                } else {
+                    let mut delta = stream_decoder.push(token_id, |ids| tokenizer.decode(ids))?;
+                    if stop.is_some() {
+                        delta.push_str(&stream_decoder.flush(|ids| tokenizer.decode(ids))?);
+                    }
+                    if !delta.is_empty() {
+                        v4_serve::write_data(&mut output, &request_id, delta.as_bytes())?;
+                    }
+                }
+                Ok(())
+            };
         let serve_vram_stats_before = flash_resources
             .vram_expert_cache
             .as_ref()
@@ -2869,14 +2701,14 @@ pub(crate) fn run_real_v4_flash_serve(
             &model_dir,
             Some(&final_weights),
             flash_final_head_gpu.as_ref(),
-            &mut lanes,
             &mut scratch,
             &mut resident,
             &mut routed_slot_scratch,
-            Some(&mut flash_resources),
-            [prompt_ids.clone()],
+            &mut flash_resources,
+            vram_budget.safety_headroom_bytes,
+            prompt_ids.clone(),
             submit.max_tokens,
-            [forward_tokens],
+            forward_tokens,
             false,
             false,
             None,
@@ -2889,30 +2721,20 @@ pub(crate) fn run_real_v4_flash_serve(
             *guard = None;
         }
         active_cancel.store(false, std::sync::atomic::Ordering::Release);
+        // `RunCleanupGuard` inside `run_v4_b2_generate_arm` already drained
+        // prefetch IO and marked GPU KV dirty on every error/cancel exit.
         let arm = match result {
             Ok(arm) => arm,
             Err(error) if error.downcast_ref::<FlashServeCancelled>().is_some() => {
-                if let Some(pool) = flash_resources.expert_prefetch_pool.as_ref() {
-                    pool.cancel_and_drain();
-                }
-                if let Some(dkv) = flash_resources.device_model_kv.as_mut() {
-                    dkv.mark_dirty();
-                }
                 v4_serve::write_error(&mut output, &request_id, "CANCELLED")?;
                 continue;
             }
             Err(error) => {
-                if let Some(pool) = flash_resources.expert_prefetch_pool.as_ref() {
-                    pool.cancel_and_drain();
-                }
-                if let Some(dkv) = flash_resources.device_model_kv.as_mut() {
-                    dkv.mark_dirty();
-                }
                 v4_serve::write_error(&mut output, &request_id, &format!("ENGINE {error}"))?;
                 continue;
             }
         };
-        let request = &arm.requests[0];
+        let request = &arm.request;
         let elapsed = started.elapsed().as_secs_f64();
         let completion_tokens = request.generated_ids.len();
         let tokens_per_second = completion_tokens as f64 / elapsed.max(f64::EPSILON);
@@ -2962,22 +2784,21 @@ pub(crate) fn run_real_v4_flash_serve(
             }
             _ => disabled_vram_expert_cache_json(),
         };
-        let serve_prefetch_json = match (
+        let serve_prefetch_delta = match (
             flash_resources.expert_prefetch_pool.as_ref(),
             serve_prefetch_stats_before,
         ) {
-            (Some(pool), Some(before)) => {
-                let delta = pool.stats().delta_since(before);
-                delta.summary_json(true, pool.ring_slots(), pool.prefetch_cap())
-            }
-            _ => disabled_cross_layer_prefetch_json(),
+            (Some(pool), Some(before)) => Some(pool.stats().delta_since(before)),
+            _ => None,
         };
-        // One record per completed request, only when the operator pointed the
-        // sink at a file. Same evidence shape as the CLI result record so the
-        // existing phase readers work on it unchanged.
+        let serve_prefetch_json = cross_layer_prefetch_summary_json(
+            flash_resources.expert_prefetch_pool.as_ref(),
+            serve_prefetch_delta,
+        );
+        let serve_prefetch_mode = flash_resources.prefetch_mode_name();
         if phase_sink.is_enabled() {
             let phase_profile = flash_b1_request_phase_profile_json(
-                &arm.requests[0].flash_b1_phase,
+                &arm.request.flash_b1_phase,
                 arm.duration_ns,
             )?;
             phase_sink.record(&serde_json::json!({
@@ -3003,10 +2824,11 @@ pub(crate) fn run_real_v4_flash_serve(
                     "skipped_tokens_total": flash_resources.prefix_cache.skipped_tokens_total(),
                 },
                 "vram_expert_cache": serve_vram_cache_json,
+                "cross_layer_prefetch_mode": serve_prefetch_mode,
                 "cross_layer_prefetch": serve_prefetch_json,
                 "phase_profile": phase_profile,
-                "physical": arm.physical.json(),
-                "requests": arm.requests.iter().enumerate().map(|(request, state)| b2_generate_request_json(request, state)).collect::<Vec<_>>(),
+                "physical": arm.physical.json_with_prefetch(serve_prefetch_delta),
+                "requests": [b2_generate_request_json(0, &arm.request)],
             }))?;
         }
         v4_serve::write_done(
@@ -3022,817 +2844,4 @@ pub(crate) fn run_real_v4_flash_serve(
             &request.generated_ids,
         )?;
     }
-}
-
-pub(crate) fn run_real_v4_b4_greedy_abba_bench(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-) -> Result<(), Box<dyn Error>> {
-    let (prompts, greedy_steps, forward_tokens) =
-        b2_generate_inputs_from_env::<4>("COLIBRI_V4_B4_TOKEN_IDS")?;
-    if greedy_steps != 1 {
-        return Err("COLIBRI_V4_B4_GREEDY_ABBA_BENCH requires COLIBRI_V4_GREEDY_STEPS=1".into());
-    }
-    let arm = std::env::var("COLIBRI_V4_B4_GREEDY_ABBA_ARM")?;
-    if arm != "A" && arm != "B" {
-        return Err("COLIBRI_V4_B4_GREEDY_ABBA_ARM must be A or B".into());
-    }
-    let result_path = std::env::var_os("COLIBRI_V4_B4_GREEDY_ABBA_RESULT_JSONL")
-        .map(std::path::PathBuf::from)
-        .ok_or("set COLIBRI_V4_B4_GREEDY_ABBA_RESULT_JSONL")?;
-    let mut output = PendingResultFile::reserve(result_path)?;
-    let model_dir = v4_model_dir()?;
-    let final_weights = v4_state::load_final_head(&model_dir)?;
-    let mut lanes = (0..V4_QD4_LANES)
-        .map(|_| {
-            let lane_stream = context.new_stream()?;
-            ExpertSlot::new_empty(context, module, &lane_stream)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let mut scratch =
-        DeviceBuffer::<u16>::zeroed(stream, (128 * 1024 * 1024) / std::mem::size_of::<u16>())?;
-    let mut resident = Vec::new();
-    let mut routed_slot_scratch = RoutedSlotScratch::new();
-    writeln!(
-        output.file_mut(),
-        "{}",
-        serde_json::json!({
-            "event": "run", "schema": "colibri-v4-b4-greedy-abba-v1",
-            "provenance": benchmark_provenance()?, "model_revision": v4_state::REVISION,
-            "model_dir": model_dir, "greedy_steps": greedy_steps, "layers": v4_state::V4_LAYER_COUNT,
-            "trace": "final_and_ledger_only", "arm": arm,
-            "A": "two sequential B2 greedy row-set calls: 0;1 then 2;3",
-            "B": "one B4 greedy row-set call: 0;1;2;3",
-            "shared_final_head_loader_source_bytes": final_weights.loader_source_bytes,
-            "qd4_lanes": V4_QD4_LANES, "raw_scratch_bytes": scratch.num_bytes(),
-        })
-    )?;
-    let cancel_token = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let summary = if arm == "A" {
-        let first = run_v4_b2_generate_arm(
-            &v4_spec::PRO,
-            context,
-            module,
-            stream,
-            None,
-            &model_dir,
-            Some(&final_weights),
-            None,
-            &mut lanes,
-            &mut scratch,
-            &mut resident,
-            &mut routed_slot_scratch,
-            None,
-            [prompts[0].clone(), prompts[1].clone()],
-            greedy_steps,
-            [forward_tokens[0], forward_tokens[1]],
-            false,
-            false,
-            None,
-            &cancel_token,
-            &mut |_, _, _| Ok(()),
-        )?
-        .into_final_summary();
-        let second = run_v4_b2_generate_arm(
-            &v4_spec::PRO,
-            context,
-            module,
-            stream,
-            None,
-            &model_dir,
-            Some(&final_weights),
-            None,
-            &mut lanes,
-            &mut scratch,
-            &mut resident,
-            &mut routed_slot_scratch,
-            None,
-            [prompts[2].clone(), prompts[3].clone()],
-            greedy_steps,
-            [forward_tokens[2], forward_tokens[3]],
-            false,
-            false,
-            None,
-            &cancel_token,
-            &mut |_, _, _| Ok(()),
-        )?
-        .into_final_summary();
-        let duration_ns = b4_greedy_a_duration_ns(first.duration_ns, second.duration_ns)?;
-        let [first0, first1] = first.requests;
-        let [second0, second1] = second.requests;
-        let mut physical = first.physical;
-        physical.checked_add_assign(second.physical)?;
-        B2GenerateSummary {
-            requests: [first0, first1, second0, second1],
-            physical,
-            duration_ns,
-            peak_device_bytes: first.peak_device_bytes.max(second.peak_device_bytes),
-        }
-    } else {
-        run_v4_b2_generate_arm(
-            &v4_spec::PRO,
-            context,
-            module,
-            stream,
-            None,
-            &model_dir,
-            Some(&final_weights),
-            None,
-            &mut lanes,
-            &mut scratch,
-            &mut resident,
-            &mut routed_slot_scratch,
-            None,
-            prompts,
-            greedy_steps,
-            forward_tokens,
-            false,
-            false,
-            None,
-            &cancel_token,
-            &mut |_, _, _| Ok(()),
-        )?
-        .into_final_summary()
-    };
-    writeln!(
-        output.file_mut(),
-        "{}",
-        serde_json::json!({
-            "event": "arm", "arm": arm, "decode_generate_ns": summary.duration_ns,
-            "final_requests": summary.requests, "physical": summary.physical.json(),
-            "peak_device_used_bytes": summary.peak_device_bytes,
-        })
-    )?;
-    output.commit()?;
-    println!(
-        "{{\"status\":\"PASS\",\"mode\":\"v4-b4-greedy-abba-{arm}\",\"result_jsonl\":{}}}",
-        serde_json::to_string(output.path())?
-    );
-    Ok(())
-}
-
-pub(crate) fn b2_serial_first(repeat: usize) -> bool {
-    matches!(repeat % 4, 0 | 3)
-}
-
-pub(crate) fn expert_union_json<const REQUESTS: usize>(
-    results: &[B2RequestResult; REQUESTS],
-    layers: &[usize],
-) -> serde_json::Value {
-    serde_json::Value::Array(
-        layers
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(index, layer)| {
-                let mut union = results
-                    .iter()
-                    .flat_map(|request| request.layers[index].route_ids.iter().copied())
-                    .collect::<Vec<_>>();
-                union.sort_unstable();
-                union.dedup();
-                let union_experts = union.len();
-                serde_json::json!({
-                    "layer": layer,
-                    "expert_ids": union,
-                    "union_experts": union_experts,
-                    "logical_union_source_bytes": union_experts * v4_expert::V4_ROUTED_EXPERT_BYTES,
-                })
-            })
-            .collect(),
-    )
-}
-
-pub(crate) fn run_real_v4_b2_layer_stationary(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-) -> Result<(), Box<dyn Error>> {
-    let repeats = std::env::var("COLIBRI_V4_B2_REPEATS")
-        .unwrap_or_else(|_| "20".into())
-        .parse::<usize>()?;
-    if repeats < 20 {
-        return Err("COLIBRI_V4_B2_REPEATS must be at least 20".into());
-    }
-    let result_path = std::env::var_os("COLIBRI_V4_B2_RESULT_JSONL")
-        .map(std::path::PathBuf::from)
-        .ok_or("set COLIBRI_V4_B2_RESULT_JSONL")?;
-    if let Some(parent) = result_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let model_dir = v4_model_dir()?;
-    let token_ids = [0_i64, 1_i64];
-    let mut lanes = (0..V4_QD4_LANES)
-        .map(|_| {
-            let lane_stream = context.new_stream()?;
-            ExpertSlot::new_empty(context, module, &lane_stream)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let initial_hidden = [
-        prepare_b2_prefix(
-            context,
-            module,
-            stream,
-            &model_dir,
-            token_ids[0],
-            &mut lanes,
-        )?,
-        prepare_b2_prefix(
-            context,
-            module,
-            stream,
-            &model_dir,
-            token_ids[1],
-            &mut lanes,
-        )?,
-    ];
-    let mut scratch =
-        DeviceBuffer::<u16>::zeroed(stream, (128 * 1024 * 1024) / std::mem::size_of::<u16>())?;
-    let mut output = std::fs::File::create(&result_path)?;
-    writeln!(
-        output,
-        "{}",
-        serde_json::json!({
-            "event": "run",
-            "schema": "colibri-v4-b2-layer-stationary-v2",
-            "provenance": benchmark_provenance()?,
-            "token_e2e_ns": serde_json::Value::Null,
-            "model_revision": v4_state::REVISION,
-            "layers": [3, 4],
-            "requests": [
-                {"token_id": token_ids[0], "position": 0},
-                {"token_id": token_ids[1], "position": 0},
-            ],
-            "repeats": repeats,
-            "tseq_definition": "serial_total for both independent requests",
-            "speedup_definition": "serial_total_ns / batch_total_ns",
-            "arm_order_schedule": "ABBA, A=serial_then_batch, B=batch_then_serial",
-            "raw_scratch_bytes": scratch.num_bytes(),
-            "qd4_lanes": V4_QD4_LANES,
-        })
-    )?;
-    let mut oracle: Option<[B2RequestResult; 2]> = None;
-    let mut serial_samples = Vec::with_capacity(repeats);
-    let mut batch_samples = Vec::with_capacity(repeats);
-    let mut serial_first_samples = Vec::with_capacity(repeats);
-    let mut peak_device_bytes = device_used_bytes()?;
-    for repeat in 0..repeats {
-        let serial_first = b2_serial_first(repeat);
-        let (serial, batch) = if serial_first {
-            let serial = run_b2_serial_pair(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids,
-                &initial_hidden,
-                &mut lanes,
-                &mut scratch,
-                &mut peak_device_bytes,
-            )?;
-            let batch = run_b2_batch_pair(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids,
-                &initial_hidden,
-                &mut lanes,
-                &mut scratch,
-                &mut peak_device_bytes,
-            )?;
-            (serial, batch)
-        } else {
-            let batch = run_b2_batch_pair(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids,
-                &initial_hidden,
-                &mut lanes,
-                &mut scratch,
-                &mut peak_device_bytes,
-            )?;
-            let serial = run_b2_serial_pair(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids,
-                &initial_hidden,
-                &mut lanes,
-                &mut scratch,
-                &mut peak_device_bytes,
-            )?;
-            (serial, batch)
-        };
-        if batch.results != serial.results {
-            return Err(format!("B2 repeat {repeat} changed per-request canonical state").into());
-        }
-        if let Some(expected) = &oracle {
-            if expected != &serial.results {
-                return Err(format!("B2 repeat {repeat} changed the fixed request oracle").into());
-            }
-        } else {
-            oracle = Some(serial.results.clone());
-        }
-        serial_samples.push(serial.total_ns);
-        batch_samples.push(batch.total_ns);
-        serial_first_samples.push(serial_first);
-        writeln!(
-            output,
-            "{}",
-            serde_json::json!({
-                "event": "repeat",
-                "repeat": repeat,
-                "arm_order": if serial_first { "serial_then_batch" } else { "batch_then_serial" },
-                "serial_total_ns": serial.total_ns,
-                "serial_completion_ns": serial.completion_ns,
-                "batch_total_ns": batch.total_ns,
-                "batch_service_latency_ns": batch.total_ns,
-                "batch_completion_ns": batch.completion_ns,
-                "throughput_speedup": serial.total_ns as f64 / batch.total_ns as f64,
-                "serial_physical": serial.physical.json(),
-                "batch_physical": batch.physical.json(),
-                "expert_union": expert_union_json(&batch.results, &[3, 4]),
-                "requests": batch.results.iter().enumerate().map(|(request, result)| serde_json::json!({
-                    "request": request,
-                    "token_id": token_ids[request],
-                    "position": 0,
-                    "output_digest": format!("{:016x}", result.output_digest),
-                    "layers": result.layers.iter().map(B2LayerDigest::json).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
-                "peak_host_rss_bytes": process_peak_rss_bytes()?,
-                "peak_device_used_bytes": peak_device_bytes,
-            })
-        )?;
-    }
-    let speedups = serial_samples
-        .iter()
-        .zip(&batch_samples)
-        .map(|(&serial, &batch)| serial as f64 / batch as f64)
-        .collect::<Vec<_>>();
-    let serial_median_ns = median_u64(&serial_samples);
-    let batch_median_ns = median_u64(&batch_samples);
-    let speedup = serial_median_ns as f64 / batch_median_ns as f64;
-    let status = if speedup >= 1.2 { "PASS" } else { "KILL" };
-    let stratum = |serial_first: bool| {
-        let indexes = serial_first_samples
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &value)| (value == serial_first).then_some(index))
-            .collect::<Vec<_>>();
-        let serial = indexes
-            .iter()
-            .map(|&index| serial_samples[index])
-            .collect::<Vec<_>>();
-        let batch = indexes
-            .iter()
-            .map(|&index| batch_samples[index])
-            .collect::<Vec<_>>();
-        let serial_median = median_u64(&serial);
-        let batch_median = median_u64(&batch);
-        serde_json::json!({
-            "repeats": indexes.len(),
-            "serial_total_median_ns": serial_median,
-            "batch_total_median_ns": batch_median,
-            "throughput_speedup": serial_median as f64 / batch_median as f64,
-        })
-    };
-    writeln!(
-        output,
-        "{}",
-        serde_json::json!({
-            "event": "summary",
-            "status": status,
-            "serial_total_median_ns": serial_median_ns,
-            "batch_total_median_ns": batch_median_ns,
-            "throughput_speedup": speedup,
-            "repeat_speedup_median": median_f64(&speedups),
-            "order_strata": {
-                "serial_then_batch": stratum(true),
-                "batch_then_serial": stratum(false),
-            },
-            "repeats": repeats,
-            "canonical_exact": true,
-            "peak_host_rss_bytes": process_peak_rss_bytes()?,
-            "peak_device_used_bytes": peak_device_bytes,
-        })
-    )?;
-    println!(
-        "{{\"status\":\"{status}\",\"mode\":\"v4-b2-layer-stationary\",\"speedup\":{speedup:.6},\"result_jsonl\":\"{}\"}}",
-        result_path.display()
-    );
-    Ok(())
-}
-
-pub(crate) fn run_real_v4_b4_layer_stationary(
-    context: &std::sync::Arc<CudaContext>,
-    module: &kernels::LoadedModule,
-    stream: &std::sync::Arc<CudaStream>,
-    full61: bool,
-) -> Result<(), Box<dyn Error>> {
-    let repeats_key = if full61 {
-        "COLIBRI_V4_B4_FULL61_REPEATS"
-    } else {
-        "COLIBRI_V4_B4_REPEATS"
-    };
-    let repeats = std::env::var(repeats_key)
-        .unwrap_or_else(|_| if full61 { "4" } else { "12" }.into())
-        .parse::<usize>()?;
-    let required_repeats = if full61 { 4 } else { 12 };
-    if repeats != required_repeats {
-        return Err(
-            format!("{repeats_key} must be exactly {required_repeats} for this B4 gate").into(),
-        );
-    }
-    let result_key = if full61 {
-        "COLIBRI_V4_B4_FULL61_RESULT_JSONL"
-    } else {
-        "COLIBRI_V4_B4_RESULT_JSONL"
-    };
-    let result_path = std::env::var_os(result_key)
-        .map(std::path::PathBuf::from)
-        .ok_or_else(|| format!("set {result_key}"))?;
-    if let Some(parent) = result_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let model_dir = v4_model_dir()?;
-    let token_ids = [0_i64, 1, 2, 3];
-    let layers = if full61 {
-        (0..61).collect::<Vec<_>>()
-    } else {
-        vec![3, 4]
-    };
-    let mut lanes = (0..V4_QD4_LANES)
-        .map(|_| {
-            let lane_stream = context.new_stream()?;
-            ExpertSlot::new_empty(context, module, &lane_stream)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let initial_hidden = if full61 {
-        [
-            prepare_b2_initial_hidden(&model_dir, token_ids[0])?,
-            prepare_b2_initial_hidden(&model_dir, token_ids[1])?,
-            prepare_b2_initial_hidden(&model_dir, token_ids[2])?,
-            prepare_b2_initial_hidden(&model_dir, token_ids[3])?,
-        ]
-    } else {
-        [
-            prepare_b2_prefix(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids[0],
-                &mut lanes,
-            )?,
-            prepare_b2_prefix(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids[1],
-                &mut lanes,
-            )?,
-            prepare_b2_prefix(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids[2],
-                &mut lanes,
-            )?,
-            prepare_b2_prefix(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids[3],
-                &mut lanes,
-            )?,
-        ]
-    };
-    let mut scratch =
-        DeviceBuffer::<u16>::zeroed(stream, (128 * 1024 * 1024) / std::mem::size_of::<u16>())?;
-    let mut output = std::fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(&result_path)
-        .map_err(|error| {
-            format!(
-                "refusing to overwrite B4 result artifact {}: {error}",
-                result_path.display()
-            )
-        })?;
-    let arm_order_realized = (0..repeats)
-        .map(|repeat| if b2_serial_first(repeat) { "A" } else { "B" })
-        .collect::<Vec<_>>();
-    writeln!(
-        output,
-        "{}",
-        serde_json::json!({
-            "event": "run",
-            "schema": if full61 { "colibri-v4-b4-full61-layer-stationary-v2" } else { "colibri-v4-b4-layer-stationary-v1" },
-            "provenance": benchmark_provenance()?,
-            "model_revision": v4_state::REVISION,
-            "layers": layers,
-            "requests": token_ids.map(|token_id| serde_json::json!({"token_id": token_id, "position": 0})),
-            "warmup_pairs": 1,
-            "repeats": repeats,
-            "tseq_definition": "serial_total for four independent requests",
-            "speedup_definition": "serial4_total_ns / batch4_total_ns",
-            "arm_order_schedule": "ABBA, A=serial4_then_batch4, B=batch4_then_serial4",
-            "arm_order_realized": arm_order_realized,
-            "gate": {
-                "exact_pairs": required_repeats,
-                "median_speedup_min": if full61 { 2.0 } else { 1.80 },
-                "positive_pairs_min": if full61 { 4 } else { 10 },
-                "batch_makespan_p95_not_above_serial": !full61,
-            },
-            "raw_scratch_bytes": scratch.num_bytes(),
-            "qd4_lanes": V4_QD4_LANES,
-        })
-    )?;
-    let mut peak_device_bytes = device_used_bytes()?;
-    let warm_layers = if full61 { vec![3, 4] } else { layers.clone() };
-    let warm_hidden = if full61 {
-        [
-            prepare_b2_prefix(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids[0],
-                &mut lanes,
-            )?,
-            prepare_b2_prefix(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids[1],
-                &mut lanes,
-            )?,
-            prepare_b2_prefix(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids[2],
-                &mut lanes,
-            )?,
-            prepare_b2_prefix(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids[3],
-                &mut lanes,
-            )?,
-        ]
-    } else {
-        initial_hidden.clone()
-    };
-    let warm_serial = run_b2_serial_requests(
-        context,
-        module,
-        stream,
-        &model_dir,
-        token_ids,
-        &warm_hidden,
-        &warm_layers,
-        &mut lanes,
-        &mut scratch,
-        &mut peak_device_bytes,
-    )?;
-    let warm_batch = run_b2_layer_stationary_requests(
-        context,
-        module,
-        stream,
-        &model_dir,
-        token_ids,
-        &warm_hidden,
-        &warm_layers,
-        &mut lanes,
-        &mut scratch,
-        &mut peak_device_bytes,
-    )?;
-    if warm_batch.results != warm_serial.results {
-        return Err("B4 warmup changed per-request canonical state".into());
-    }
-    writeln!(
-        output,
-        "{}",
-        serde_json::json!({
-            "event": "warmup",
-            "serial_total_ns": warm_serial.total_ns,
-            "batch_total_ns": warm_batch.total_ns,
-            "canonical_exact": true,
-            "serial_physical": warm_serial.physical.json(),
-            "batch_physical": warm_batch.physical.json(),
-            "requests": warm_batch.results.iter().enumerate().map(|(request, result)| serde_json::json!({
-                "request": request,
-                "token_id": token_ids[request],
-                "position": 0,
-                "output_digest": format!("{:016x}", result.output_digest),
-                "layers": result.layers.iter().map(B2LayerDigest::json).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
-            "peak_host_rss_bytes": process_peak_rss_bytes()?,
-            "peak_device_used_bytes": peak_device_bytes,
-        })
-    )?;
-    let mut oracle: Option<[B2RequestResult; 4]> = None;
-    let mut serial_samples = Vec::with_capacity(repeats);
-    let mut batch_samples = Vec::with_capacity(repeats);
-    let mut serial_first_samples = Vec::with_capacity(repeats);
-    let mut positive_pairs = 0_usize;
-    for repeat in 0..repeats {
-        let serial_first = b2_serial_first(repeat);
-        let (serial, batch) = if serial_first {
-            let serial = run_b2_serial_requests(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids,
-                &initial_hidden,
-                &layers,
-                &mut lanes,
-                &mut scratch,
-                &mut peak_device_bytes,
-            )?;
-            let batch = run_b2_layer_stationary_requests(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids,
-                &initial_hidden,
-                &layers,
-                &mut lanes,
-                &mut scratch,
-                &mut peak_device_bytes,
-            )?;
-            (serial, batch)
-        } else {
-            let batch = run_b2_layer_stationary_requests(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids,
-                &initial_hidden,
-                &layers,
-                &mut lanes,
-                &mut scratch,
-                &mut peak_device_bytes,
-            )?;
-            let serial = run_b2_serial_requests(
-                context,
-                module,
-                stream,
-                &model_dir,
-                token_ids,
-                &initial_hidden,
-                &layers,
-                &mut lanes,
-                &mut scratch,
-                &mut peak_device_bytes,
-            )?;
-            (serial, batch)
-        };
-        if batch.results != serial.results {
-            return Err(format!(
-                "B4{} repeat {repeat} changed per-request canonical state",
-                if full61 { " full61" } else { "" }
-            )
-            .into());
-        }
-        if let Some(expected) = &oracle {
-            if expected != &serial.results {
-                return Err(format!(
-                    "B4{} repeat {repeat} changed the fixed request oracle",
-                    if full61 { " full61" } else { "" }
-                )
-                .into());
-            }
-        } else {
-            oracle = Some(serial.results.clone());
-        }
-        let speedup = serial.total_ns as f64 / batch.total_ns as f64;
-        if speedup > 1.0 {
-            positive_pairs += 1;
-        }
-        serial_samples.push(serial.total_ns);
-        batch_samples.push(batch.total_ns);
-        serial_first_samples.push(serial_first);
-        writeln!(
-            output,
-            "{}",
-            serde_json::json!({
-                "event": "repeat",
-                "repeat": repeat,
-                "arm_order": if serial_first { "serial4_then_batch4" } else { "batch4_then_serial4" },
-                "serial_total_ns": serial.total_ns,
-                "serial_completion_ns": serial.completion_ns,
-                "serial_service_latency_ns": serial.service_latency_ns,
-                "batch_total_ns": batch.total_ns,
-                "batch_completion_ns": batch.completion_ns,
-                "batch_service_latency_ns": batch.service_latency_ns,
-                "throughput_speedup": speedup,
-                "serial_physical": serial.physical.json(),
-                "batch_physical": batch.physical.json(),
-                "expert_union": expert_union_json(&batch.results, &layers),
-                "requests": batch.results.iter().enumerate().map(|(request, result)| serde_json::json!({
-                    "request": request,
-                    "token_id": token_ids[request],
-                    "position": 0,
-                    "output_digest": format!("{:016x}", result.output_digest),
-                    "layers": result.layers.iter().map(B2LayerDigest::json).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
-                "peak_host_rss_bytes": process_peak_rss_bytes()?,
-                "peak_device_used_bytes": peak_device_bytes,
-            })
-        )?;
-    }
-    let p95 = |samples: &[u64]| {
-        let mut sorted = samples.to_vec();
-        sorted.sort_unstable();
-        sorted[(sorted.len() * 95).div_ceil(100) - 1]
-    };
-    let serial_median_ns = median_u64(&serial_samples);
-    let batch_median_ns = median_u64(&batch_samples);
-    let speedup = serial_median_ns as f64 / batch_median_ns as f64;
-    let serial_p95_ns = p95(&serial_samples);
-    let batch_p95_ns = p95(&batch_samples);
-    let status = if speedup >= if full61 { 2.0 } else { 1.80 }
-        && positive_pairs >= if full61 { 4 } else { 10 }
-        && (full61 || batch_p95_ns <= serial_p95_ns)
-    {
-        "GO"
-    } else {
-        "KILL"
-    };
-    let stratum = |serial_first: bool| {
-        let indexes = serial_first_samples
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &value)| (value == serial_first).then_some(index))
-            .collect::<Vec<_>>();
-        let serial = indexes
-            .iter()
-            .map(|&index| serial_samples[index])
-            .collect::<Vec<_>>();
-        let batch = indexes
-            .iter()
-            .map(|&index| batch_samples[index])
-            .collect::<Vec<_>>();
-        let serial_median = median_u64(&serial);
-        let batch_median = median_u64(&batch);
-        serde_json::json!({
-            "repeats": indexes.len(),
-            "serial4_total_median_ns": serial_median,
-            "batch4_total_median_ns": batch_median,
-            "throughput_speedup": serial_median as f64 / batch_median as f64,
-        })
-    };
-    writeln!(
-        output,
-        "{}",
-        serde_json::json!({
-            "event": "summary",
-            "status": status,
-            "serial4_total_median_ns": serial_median_ns,
-            "serial4_total_p95_ns": serial_p95_ns,
-            "batch4_total_median_ns": batch_median_ns,
-            "batch4_total_p95_ns": batch_p95_ns,
-            "throughput_speedup": speedup,
-            "repeat_speedup_median": median_f64(&serial_samples.iter().zip(&batch_samples).map(|(&serial, &batch)| serial as f64 / batch as f64).collect::<Vec<_>>()),
-            "positive_pairs": positive_pairs,
-            "canonical_exact_pairs": repeats,
-            "canonical_exact": true,
-            "order_strata": {
-                "serial4_then_batch4": stratum(true),
-                "batch4_then_serial4": stratum(false),
-            },
-            "arm_order_schedule": "ABBA, A=serial4_then_batch4, B=batch4_then_serial4",
-            "arm_order_realized": arm_order_realized,
-            "repeats": repeats,
-            "peak_host_rss_bytes": process_peak_rss_bytes()?,
-            "peak_device_used_bytes": peak_device_bytes,
-        })
-    )?;
-    println!(
-        "{{\"status\":\"{status}\",\"mode\":\"{}\",\"speedup\":{speedup:.6},\"result_jsonl\":\"{}\"}}",
-        if full61 {
-            "v4-b4-full61-layer-stationary"
-        } else {
-            "v4-b4-layer-stationary"
-        },
-        result_path.display()
-    );
-    Ok(())
 }

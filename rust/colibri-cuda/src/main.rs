@@ -140,9 +140,8 @@ include!("kernels_module.rs");
 
 fn main() {
     validate_flash_parity_stop_mode().expect("validate Flash parity L0 stop mode");
-    // The DSpark speculative-decoding arm was removed on 2026-10-01; keep an explicit
-    // hard error so stale scripts never silently fall through to the self-test smoke.
-    // Evidence: docs/experiments/2026-09-18-sm120-dspark-acceptance.md
+    // The DSpark speculative-decoding arm was removed in commit 93423d8 (2026-10-01);
+    // keep an explicit hard error so stale scripts never silently fall through to self-test.
     if std::env::var_os("COLIBRI_V4_FLASH_DSPARK").is_some() {
         panic!(
             "COLIBRI_V4_FLASH_DSPARK was removed; use COLIBRI_V4_FLASH_BASE=1 or \

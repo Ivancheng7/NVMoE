@@ -40,6 +40,7 @@ END = b"\x01\x01END\x01\x01\n"
 READY = b"\x01\x01READY\x01\x01\n"
 MAX_BODY = 4 << 20
 PROFILE_TURNS = 120           # rolling window of per-turn PROF snapshots kept for /profile
+DEFAULT_FIRST_TOKEN_TIMEOUT_S = 600.0
 DEFAULT_CORS_ORIGINS = (
     "http://127.0.0.1:8000",
     "http://localhost:8000",
@@ -48,6 +49,20 @@ DEFAULT_CORS_ORIGINS = (
     "http://tauri.localhost",
     "tauri://localhost",
 )
+
+
+def first_token_timeout_s():
+    """Returns first-token wait timeout in seconds from COLIBRI_FIRST_TOKEN_TIMEOUT_S (default 600s)."""
+    raw = os.environ.get("COLIBRI_FIRST_TOKEN_TIMEOUT_S")
+    if raw is None or not raw.strip():
+        return DEFAULT_FIRST_TOKEN_TIMEOUT_S
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return DEFAULT_FIRST_TOKEN_TIMEOUT_S
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_FIRST_TOKEN_TIMEOUT_S
+    return value
 
 
 class APIError(Exception):
@@ -901,7 +916,11 @@ class Engine:
                 self._fail_pending(error)
 
     def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
-                 cancelled=None, grammar=None, timeout=120):
+                 cancelled=None, grammar=None, timeout=None):
+        if timeout is None:
+            timeout = first_token_timeout_s()
+        elif isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be a positive finite number")
         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
             raise APIError(400, "Invalid cache slot.", "cache_slot")
         payload = prompt.encode("utf-8")
@@ -946,8 +965,9 @@ class Engine:
         received_data = False
         deadline = time.monotonic() + timeout
         while True:
-            # ponytail: this bounds gateway-side cancellation detection only. The current
-            # Rust engine consumes CANCEL between generated tokens, not during cold prefill.
+            # Poll events periodically so gateway-side cancellation and first-token timeouts
+            # are detected promptly; the Rust Flash engine checks CANCEL at layer and
+            # prefill-chunk boundaries via its background stdin reader and atomic cancel flag.
             try:
                 wait = 0.25 if received_data else max(0, min(0.25, deadline - time.monotonic()))
                 kind, value = events.get(timeout=wait)

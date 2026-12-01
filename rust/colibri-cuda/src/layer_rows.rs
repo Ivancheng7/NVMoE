@@ -2066,92 +2066,232 @@ fn rollback_vram_plans(cache: Option<&mut VramRoutedExpertCache>, plans: Vec<Vra
         for plan in plans {
             match plan {
                 VramPreparedAccess::Hit(lease) => cache.release_hit_after_sync(lease),
-                VramPreparedAccess::AdmitFill(lease) => cache.abort_fill(lease),
+                VramPreparedAccess::AdmitFill(lease) => cache.abort_fill_after_sync(lease),
                 VramPreparedAccess::Bypass => {}
             }
         }
     }
 }
 
-/// Target metadata for Module C cross-layer speculative expert prefetch (`L -> L+1`).
-pub(crate) enum NextLayerPrefetchTarget<'a> {
-    /// Deterministic `L0..2` hash layer (`tid2eid` known ahead of time, 0% waste).
-    Hash {
-        next_layer: usize,
-        shard: std::sync::Arc<safetensors::ShardFile>,
-        hash_ids: &'a [i64],
-    },
-    /// Learned `L3..42` layer already resident in VRAM (Predictor B from `after_attention_L`).
-    Learned {
-        next_layer: usize,
-        weights: &'a LayerDeviceWeights,
-        shard: std::sync::Arc<safetensors::ShardFile>,
-    },
+/// Finalizes all VRAM L1 cache leases after every lane stream has been ordered
+/// into `stream`, always processing every lease before returning any error.
+fn finalize_vram_plans(
+    cache: &mut VramRoutedExpertCache,
+    stream: &CudaStream,
+    plans: Vec<VramPreparedAccess>,
+) -> Result<(), Box<dyn Error>> {
+    let mut first_err: Option<Box<dyn Error>> = None;
+    for plan in plans {
+        let res = match plan {
+            VramPreparedAccess::Hit(lease) => cache.release_hit(lease, stream),
+            VramPreparedAccess::AdmitFill(lease) => cache.commit_fill(lease, stream),
+            VramPreparedAccess::Bypass => Ok(()),
+        };
+        if let Err(err) = res
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
-type PlannedNextLayerPrefetch = Option<(usize, std::sync::Arc<safetensors::ShardFile>, Vec<u16>)>;
-type FastRoutedDispatchOutput = (
-    Result<(), Box<dyn Error>>,
-    u64,
-    std::time::Instant,
-    Result<PlannedNextLayerPrefetch, Box<dyn Error>>,
-);
-
-#[allow(clippy::too_many_arguments)]
-fn predict_next_layer_candidates(
-    module: &kernels::LoadedModule,
-    after_attention_dev: &DeviceBuffer<u16>,
-    spec: &v4_spec::V4Spec,
-    score_arm: FlashRouterScoreArm,
-    target: Option<&NextLayerPrefetchTarget<'_>>,
-    prefetch_pool: Option<&ExpertPrefetchPool>,
-    predictor: Option<&mut CrossLayerRouterPredictor>,
-    cancel_token: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Result<PlannedNextLayerPrefetch, Box<dyn Error>> {
-    if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
-        return Ok(None);
-    }
-    let (Some(target), Some(_pool)) = (target, prefetch_pool) else {
-        return Ok(None);
-    };
-    match target {
-        NextLayerPrefetchTarget::Hash {
-            next_layer,
-            shard,
-            hash_ids,
-        } => {
-            let candidates = hash_ids_to_u16_candidates(spec, hash_ids);
-            Ok(Some((
-                *next_layer,
-                std::sync::Arc::clone(shard),
-                candidates,
-            )))
-        }
-        NextLayerPrefetchTarget::Learned {
-            next_layer,
-            weights,
-            shard,
-        } => {
-            if let Some(predictor) = predictor {
-                let top6 =
-                    predictor.predict_top6(module, after_attention_dev, weights, score_arm)?;
-                // Trim rank-5 (6th predicted expert) for learned layers: empirically
-                // the lowest-margin borderline slot (13-42% precision), cutting ~45%
-                // of wasted NVMe reads while keeping >80% of speculative hits.
-                Ok(Some((
-                    *next_layer,
-                    std::sync::Arc::clone(shard),
-                    top6[..5].to_vec(),
-                )))
-            } else {
-                Ok(None)
+/// Unconditionally returns pinned routed read lanes back to either the host
+/// identity cache (only caching verified `valid[i] == true` lanes) or the
+/// pooled `RoutedReadPool`.
+fn return_routed_lanes(
+    routed_slot_scratch: &mut RoutedSlotScratch<'_>,
+    routed_cache_capacity: usize,
+    layer: usize,
+    route_ids: &[i32],
+    routed_read_pool: &mut Option<RoutedReadPool>,
+    lanes: Vec<Option<RoutedReadLane>>,
+    lane_read_valid: &[bool],
+) {
+    if routed_cache_capacity > 0 {
+        let mut ret_ids = Vec::with_capacity(lanes.len());
+        let mut ret_lanes = Vec::with_capacity(lanes.len());
+        let mut ret_valid = Vec::with_capacity(lanes.len());
+        for (idx, lane_opt) in lanes.into_iter().enumerate() {
+            if let Some(lane) = lane_opt {
+                ret_ids.push(route_ids[idx]);
+                ret_lanes.push(lane);
+                ret_valid.push(lane_read_valid.get(idx).copied().unwrap_or(false));
             }
         }
+        if !ret_lanes.is_empty() {
+            routed_slot_scratch.give_cache_lanes_checked(layer, &ret_ids, ret_lanes, &ret_valid);
+        }
+    } else if let Some(mut pool) = routed_read_pool.take() {
+        let returned: Vec<RoutedReadLane> = lanes.into_iter().flatten().collect();
+        if !returned.is_empty() {
+            pool.give_lanes(returned);
+        }
+        routed_slot_scratch.put_pool(pool);
     }
 }
 
-fn submit_planned_next_layer_prefetch(
-    planned: Option<(usize, std::sync::Arc<safetensors::ShardFile>, Vec<u16>)>,
+#[derive(Default)]
+struct FastLaneStats {
+    read_ns: u64,
+    setup_ns: u64,
+    lane_wall_ns: u64,
+    lane_bytes: usize,
+    vram_hit: bool,
+    host_hit: bool,
+}
+
+fn dispatch_vram_hit_lane(
+    slot: &mut ExpertSlot<'_>,
+    hit_lease: &VramHitLease,
+    ffn_fp8: &DeviceBuffer<u8>,
+    ffn_fp8_scales: &DeviceBuffer<u8>,
+    ffn_fp8_ready: &cuda_core::CudaEvent,
+    route_weight: f32,
+    sync_complete: bool,
+) -> Result<FastLaneStats, String> {
+    let lane_started = std::time::Instant::now();
+    slot.stream
+        .wait(hit_lease.last_use_event())
+        .map_err(|error| error.to_string())?;
+    slot.execute_prequantized_device_no_d2h_with_weights(
+        ffn_fp8,
+        ffn_fp8_scales,
+        ffn_fp8_ready,
+        route_weight,
+        hit_lease.weights_ref(),
+    )
+    .map_err(|error| error.to_string())?;
+    if sync_complete {
+        slot.complete
+            .synchronize()
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(FastLaneStats {
+        read_ns: 0,
+        setup_ns: 0,
+        lane_wall_ns: u64::try_from(lane_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        lane_bytes: 0,
+        vram_hit: true,
+        host_hit: false,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_miss_read_lane<'a>(
+    host_hit: bool,
+    lane_opt: &'a mut Option<RoutedReadLane>,
+    lease_out: &'a mut Option<PrefetchedLaneLease>,
+    valid_out: &mut bool,
+    shard: &safetensors::ShardFile,
+    layer: usize,
+    expert_id: u16,
+    expert_prefetch_pool: Option<&ExpertPrefetchPool>,
+    cancel_ref: &std::sync::atomic::AtomicBool,
+    missing_cached_err: &'static str,
+    missing_read_err: &'static str,
+) -> Result<(&'a RoutedReadLane, u64), String> {
+    if host_hit {
+        let lane = lane_opt
+            .as_ref()
+            .ok_or_else(|| missing_cached_err.to_owned())?;
+        Ok((lane, 0))
+    } else {
+        let wait_started = std::time::Instant::now();
+        if let Some(lease) =
+            expert_prefetch_pool.and_then(|pool| pool.take_ready_or_wait(layer, expert_id, true))
+        {
+            let read_ns = u64::try_from(wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let stored = lease_out.insert(lease);
+            Ok((stored.lane(), read_ns))
+        } else {
+            let _io_permit = expert_prefetch_pool.map(ExpertPrefetchPool::acquire_real_io_permit);
+            if cancel_ref.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("CANCELLED".to_owned());
+            }
+            let lane = lane_opt
+                .as_mut()
+                .ok_or_else(|| missing_read_err.to_owned())?;
+            lane.read_into(shard, layer, expert_id)
+                .map_err(|error| error.to_string())?;
+            *valid_out = true;
+            let read_ns = lane.read_ns();
+            Ok((&*lane, read_ns))
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring every pooled CUDA slot, pinned read lane,
+/// persistent worker pool, prefetched lane lease, and VRAM L1 cache lease is
+/// safely synchronized and returned on ANY `?` early return or unwind.
+struct FastLayerResourceGuard<'g, 'module> {
+    routed_slot_scratch: &'g mut RoutedSlotScratch<'module>,
+    vram_expert_cache: Option<&'g mut VramRoutedExpertCache>,
+    stream: &'g CudaStream,
+    layer: usize,
+    route_ids: &'g [i32],
+    routed_cache_capacity: usize,
+    slots: Vec<ExpertSlot<'module>>,
+    routed_read_pool: Option<RoutedReadPool>,
+    worker_pool: Option<RoutedWorkerPool>,
+    lanes: Vec<Option<RoutedReadLane>>,
+    lane_read_valid: Vec<bool>,
+    vram_plans: Vec<VramPreparedAccess>,
+    prefetched_leases: Vec<Option<PrefetchedLaneLease>>,
+    gpu_submitted: bool,
+}
+
+impl Drop for FastLayerResourceGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.gpu_submitted {
+            for slot in &self.slots {
+                let _ = slot.stream.synchronize();
+            }
+            let _ = self.stream.synchronize();
+        }
+        if !self.vram_plans.is_empty() {
+            rollback_vram_plans(
+                self.vram_expert_cache.as_deref_mut(),
+                std::mem::take(&mut self.vram_plans),
+            );
+        }
+        // Release prefetched pinned leases AFTER GPU sync so background workers
+        // never overwrite host memory while an async H2D is still in flight.
+        self.prefetched_leases.clear();
+        if let Some(pool) = self.worker_pool.take() {
+            self.routed_slot_scratch.put_worker_pool(pool);
+        }
+        let slots = std::mem::take(&mut self.slots);
+        if !slots.is_empty() {
+            self.routed_slot_scratch.put_fanout_lanes(slots);
+        }
+        return_routed_lanes(
+            self.routed_slot_scratch,
+            self.routed_cache_capacity,
+            self.layer,
+            self.route_ids,
+            &mut self.routed_read_pool,
+            std::mem::take(&mut self.lanes),
+            &self.lane_read_valid,
+        );
+    }
+}
+
+/// Deterministic next-layer (`L1..2`) hash-router prefetch target (`tid2eid`, 0% waste).
+pub(crate) struct NextLayerPrefetchTarget<'a> {
+    pub(crate) next_layer: usize,
+    pub(crate) shard: std::sync::Arc<safetensors::ShardFile>,
+    pub(crate) hash_ids: &'a [i64],
+}
+
+type FastRoutedDispatchOutput = (Result<(), Box<dyn Error>>, u64, std::time::Instant);
+
+fn submit_next_layer_hash_prefetch(
+    spec: &v4_spec::V4Spec,
+    target: Option<&NextLayerPrefetchTarget<'_>>,
     vram_cache: Option<&VramRoutedExpertCache>,
     prefetch_pool: Option<&ExpertPrefetchPool>,
     cancel_token: &std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2159,13 +2299,22 @@ fn submit_planned_next_layer_prefetch(
     if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let (Some((next_layer, shard, candidates)), Some(pool)) = (planned, prefetch_pool) else {
+    let (Some(target), Some(pool)) = (target, prefetch_pool) else {
         return;
     };
     let cap = pool.prefetch_cap();
-    let missing = plan_prefetch_targets(next_layer, &candidates, vram_cache, cap);
+    if cap == 0 {
+        return;
+    }
+    let candidates = hash_ids_to_u16_candidates(spec, target.hash_ids);
+    let missing = plan_prefetch_targets(target.next_layer, &candidates, vram_cache, cap);
     if !missing.is_empty() {
-        pool.submit_layer_prefetch(next_layer, shard, &missing, cancel_token);
+        pool.submit_layer_prefetch(
+            target.next_layer,
+            std::sync::Arc::clone(&target.shard),
+            &missing,
+            cancel_token,
+        );
     }
 }
 
@@ -2177,7 +2326,7 @@ fn submit_planned_next_layer_prefetch(
 /// 6-thread worker pool (only woken for actual disk misses), non-blocking
 /// weight uploads, GPU-resident KV cache, optional VRAM L1 routed-expert cache
 /// (zero disk + zero H2D + zero D2D, dispatched directly on the main thread to
-/// avoid WDDM context-lock contention), and Module C cross-layer speculative
+/// avoid WDDM context-lock contention), and deterministic `L0..2` cross-layer
 /// expert prefetch into an isolated host pinned ring.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_flash_layer_device_fast<'module>(
@@ -2196,11 +2345,10 @@ pub(crate) fn step_flash_layer_device_fast<'module>(
     attention_scratch: &mut AttentionDeviceScratch,
     device_kv: Option<&mut DeviceLayerKvCache>,
     ffn_scratch: &mut FfnDeviceScratch,
-    mut vram_expert_cache: Option<&mut VramRoutedExpertCache>,
+    vram_expert_cache: Option<&mut VramRoutedExpertCache>,
     compute_state_digests: bool,
     next_layer_prefetch: Option<NextLayerPrefetchTarget<'_>>,
     expert_prefetch_pool: Option<&ExpertPrefetchPool>,
-    cross_layer_predictor: Option<&mut CrossLayerRouterPredictor>,
     cancel_token: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(Vec<u16>, B2LayerDigest, LayerStageTelemetry), Box<dyn Error>> {
     if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
@@ -2217,7 +2365,6 @@ pub(crate) fn step_flash_layer_device_fast<'module>(
     {
         return Err("Flash fast GPU layer path contract mismatch".into());
     }
-    let score_arm = flash_router_score_arm(spec)?;
     persistent.with_layer_mut(layer, |state| {
         let mut stage = LayerStageTelemetry::default();
         let attention = step_real_layer_attention_rows_device_ex(
@@ -2255,12 +2402,14 @@ pub(crate) fn step_flash_layer_device_fast<'module>(
         if routes.ids.len() != ept || routes.weights.len() != ept {
             return Err("Flash fast GPU router returned an incomplete route row".into());
         }
+        let mut route_expert_ids = [0_u16; 6];
         let mut sorted_pairs = [(0_u16, 0_usize); 6];
         for (slot_idx, pair) in sorted_pairs[..ept].iter_mut().enumerate() {
             let expert_id = u16::try_from(routes.ids[slot_idx])?;
             if usize::from(expert_id) >= spec.routed_experts {
                 return Err(format!("invalid routed expert id {expert_id}").into());
             }
+            route_expert_ids[slot_idx] = expert_id;
             *pair = (expert_id, slot_idx);
         }
         sorted_pairs.sort_unstable_by_key(|(expert_id, _)| *expert_id);
@@ -2276,44 +2425,52 @@ pub(crate) fn step_flash_layer_device_fast<'module>(
         if routed_cache_capacity > 0 {
             routed_slot_scratch.ensure_cache(context, spec, routed_cache_capacity)?;
         }
-        let mut slots = routed_slot_scratch.take_fanout_lanes(ept, spec, context, module)?;
-        let mut routed_read_pool = if routed_cache_capacity == 0 {
-            match routed_slot_scratch.take_pool() {
-                Some(pool) if pool.shapes_match(spec) => Some(pool),
-                _ => match RoutedReadPool::new(context, spec) {
-                    Ok(pool) => Some(pool),
-                    Err(error) => {
-                        routed_slot_scratch.put_fanout_lanes(slots);
-                        return Err(error);
-                    }
-                },
-            }
-        } else {
-            None
+        let slots = routed_slot_scratch.take_fanout_lanes(ept, spec, context, module)?;
+        let mut guard = FastLayerResourceGuard {
+            routed_slot_scratch,
+            vram_expert_cache,
+            stream,
+            layer,
+            route_ids: &routes.ids,
+            routed_cache_capacity,
+            slots,
+            routed_read_pool: None,
+            worker_pool: None,
+            lanes: (0..ept).map(|_| None).collect(),
+            lane_read_valid: vec![false; ept],
+            vram_plans: (0..ept).map(|_| VramPreparedAccess::Bypass).collect(),
+            prefetched_leases: (0..ept).map(|_| None).collect(),
+            gpu_submitted: false,
         };
+        if routed_cache_capacity == 0 {
+            guard.routed_read_pool = Some(match guard.routed_slot_scratch.take_pool() {
+                Some(pool) if pool.shapes_match(spec) => pool,
+                _ => RoutedReadPool::new(context, spec)?,
+            });
+        }
 
         // Plan all 6 experts on the main thread in canonical ascending expert_id
         // order (lock-free during worker execution).
-        let vram_stats_before = vram_expert_cache
+        let vram_stats_before = guard
+            .vram_expert_cache
             .as_deref()
             .filter(|cache| cache.is_enabled())
             .map(VramRoutedExpertCache::stats);
-        let mut vram_plans: Vec<VramPreparedAccess> =
-            (0..ept).map(|_| VramPreparedAccess::Bypass).collect();
-        if let Some(cache) = vram_expert_cache
+        if let Some(cache) = guard
+            .vram_expert_cache
             .as_deref_mut()
             .filter(|cache| cache.is_enabled())
         {
             for &(expert_id, route_slot) in &sorted_pairs[..ept] {
-                vram_plans[route_slot] =
+                guard.vram_plans[route_slot] =
                     cache.prepare_access(layer, expert_id, VramAccessMode::Decode, stream);
             }
         }
 
         let mut needed_miss_ids: Vec<u16> = Vec::with_capacity(ept);
-        for (route_slot, plan) in vram_plans.iter().enumerate() {
+        for (route_slot, plan) in guard.vram_plans.iter().enumerate() {
             if !matches!(plan, VramPreparedAccess::Hit(_)) {
-                needed_miss_ids.push(u16::try_from(routes.ids[route_slot])?);
+                needed_miss_ids.push(route_expert_ids[route_slot]);
             }
         }
         let miss_count = needed_miss_ids.len();
@@ -2321,44 +2478,38 @@ pub(crate) fn step_flash_layer_device_fast<'module>(
             pool.prepare_consume_for_layer(layer, &needed_miss_ids);
         }
 
-        let (mut lanes, lane_hits): (Vec<Option<RoutedReadLane>>, Vec<bool>) =
-            if routed_cache_capacity > 0 {
-                let mut miss_slots = Vec::with_capacity(ept);
-                let mut miss_route_ids = Vec::with_capacity(ept);
-                for (route_slot, plan) in vram_plans.iter().enumerate() {
-                    if !matches!(plan, VramPreparedAccess::Hit(_)) {
-                        miss_slots.push(route_slot);
-                        miss_route_ids.push(routes.ids[route_slot]);
-                    }
+        let lane_hits: Vec<bool> = if routed_cache_capacity > 0 {
+            let mut miss_slots = Vec::with_capacity(ept);
+            let mut miss_route_ids = Vec::with_capacity(ept);
+            for (route_slot, plan) in guard.vram_plans.iter().enumerate() {
+                if !matches!(plan, VramPreparedAccess::Hit(_)) {
+                    miss_slots.push(route_slot);
+                    miss_route_ids.push(routes.ids[route_slot]);
                 }
-                let (taken_lanes, taken_hits) = if miss_route_ids.is_empty() {
-                    (Vec::new(), Vec::new())
-                } else {
-                    match routed_slot_scratch.take_cache_lanes(layer, &miss_route_ids) {
-                        Ok(taken) => taken,
-                        Err(error) => {
-                            rollback_vram_plans(vram_expert_cache.as_deref_mut(), vram_plans);
-                            routed_slot_scratch.put_fanout_lanes(slots);
-                            return Err(error);
-                        }
-                    }
-                };
-                let mut opt_lanes: Vec<Option<RoutedReadLane>> = (0..ept).map(|_| None).collect();
-                let mut hits = vec![false; ept];
-                for ((slot_idx, lane), hit) in
-                    miss_slots.into_iter().zip(taken_lanes).zip(taken_hits)
-                {
-                    opt_lanes[slot_idx] = Some(lane);
-                    hits[slot_idx] = hit;
-                }
-                (opt_lanes, hits)
+            }
+            let (taken_lanes, taken_hits) = if miss_route_ids.is_empty() {
+                (Vec::new(), Vec::new())
             } else {
-                let pool_lanes = routed_read_pool
-                    .as_mut()
-                    .ok_or("routed read pool disappeared")?
-                    .take_lanes();
-                (pool_lanes.into_iter().map(Some).collect(), vec![false; ept])
+                guard
+                    .routed_slot_scratch
+                    .take_cache_lanes(layer, &miss_route_ids)?
             };
+            let mut hits = vec![false; ept];
+            for ((slot_idx, lane), hit) in miss_slots.into_iter().zip(taken_lanes).zip(taken_hits) {
+                guard.lanes[slot_idx] = Some(lane);
+                hits[slot_idx] = hit;
+            }
+            hits
+        } else {
+            let pool_lanes = guard
+                .routed_read_pool
+                .as_mut()
+                .ok_or("routed read pool disappeared")?
+                .take_lanes();
+            guard.lanes = pool_lanes.into_iter().map(Some).collect();
+            vec![false; ept]
+        };
+        guard.lane_read_valid = lane_hits.clone();
 
         let gpu_window = (gpu_window_width > 0).then(|| FanoutGpuWindow::new(gpu_window_width));
         let gpu_window_ref = &gpu_window;
@@ -2368,550 +2519,358 @@ pub(crate) fn step_flash_layer_device_fast<'module>(
         let ffn_fp8_ready = &ffn_scratch.ffn_fp8_ready;
         let shared_mlp = &mut ffn_scratch.shared_mlp;
 
-        #[derive(Default)]
-        struct FastLaneStats {
-            read_ns: u64,
-            setup_ns: u64,
-            lane_wall_ns: u64,
-            lane_bytes: usize,
-            vram_hit: bool,
-            host_hit: bool,
-        }
         let mut lane_results: Vec<Result<FastLaneStats, String>> = (0..ept)
             .map(|_| Err("Flash fast GPU routed worker did not complete".to_owned()))
             .collect();
-        let mut lane_read_valid: Vec<bool> = lane_hits.clone();
-        // Prefetched pinned host lane leases live through `slot.complete.synchronize()`
-        // (and error stream sync) so async H2D never races with slot recycling.
-        let mut prefetched_leases: Vec<Option<PrefetchedLaneLease>> =
-            (0..ept).map(|_| None).collect();
 
         let mut next_prefetch_submitted = false;
         let shared_started = std::time::Instant::now();
-        let dispatch_res: Result<FastRoutedDispatchOutput, String> = if gpu_window_ref.is_none()
-            && miss_count == 0
-        {
-            // P2.1 fast path (all 6 VRAM L1 hits): skip waking worker threads
-            // completely and enqueue Shared MLP + all 6 hit lanes directly on
-            // the main thread across their 7 independent CUDA streams (zero
-            // WDDM CUDA context mutex contention).
-            let shared_res = shared_mlp.run(module, stream, weights, ffn_fp8, ffn_fp8_scales);
-            let shared_ns = u64::try_from(shared_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            let routed_started = std::time::Instant::now();
-            if shared_res.is_ok() {
-                for (route_slot, ((slot, vram_plan), out_res)) in slots
-                    .iter_mut()
-                    .zip(vram_plans.iter())
-                    .zip(lane_results.iter_mut())
-                    .enumerate()
-                {
-                    let lane_started = std::time::Instant::now();
-                    let route_weight = routes.weights[route_slot];
-                    *out_res = match vram_plan {
-                        VramPreparedAccess::Hit(hit_lease) => slot
-                            .execute_prequantized_device_no_d2h_with_weights(
-                                ffn_fp8,
-                                ffn_fp8_scales,
-                                ffn_fp8_ready,
-                                route_weight,
-                                hit_lease.weights_ref(),
-                            )
-                            .map(|()| FastLaneStats {
-                                read_ns: 0,
-                                setup_ns: 0,
-                                lane_wall_ns: u64::try_from(lane_started.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX),
-                                lane_bytes: 0,
-                                vram_hit: true,
-                                host_hit: false,
-                            })
-                            .map_err(|error| error.to_string()),
-                        _ => Err("all-hit VRAM fast path received non-hit plan".to_owned()),
-                    };
-                }
-            }
-            // Module C zero-NVMe-contention Case A (`miss_count == 0`):
-            // Launch L+1 predictor AFTER all 7 GPU FFN streams are already running
-            // so the 0.17 ms predictor hides 100% behind GPU execution while L+1
-            // disk reads still overlap L FFN + L Reduce/hc_post + L+1 Attn + Router.
-            let predict_res = if shared_res.is_ok() {
-                predict_next_layer_candidates(
-                    module,
-                    &attention_scratch.after_attention,
-                    spec,
-                    score_arm,
-                    next_layer_prefetch.as_ref(),
-                    expert_prefetch_pool,
-                    cross_layer_predictor,
-                    cancel_token,
-                )
-            } else {
-                Ok(None)
-            };
-            if let Ok(planned) = predict_res {
-                submit_planned_next_layer_prefetch(
-                    planned,
-                    vram_expert_cache.as_deref(),
-                    expert_prefetch_pool,
-                    cancel_token,
-                );
-                next_prefetch_submitted = true;
-                Ok((shared_res, shared_ns, routed_started, Ok(None)))
-            } else {
-                Ok((shared_res, shared_ns, routed_started, predict_res))
-            }
-        } else {
-            let worker_pool = match routed_slot_scratch.take_worker_pool() {
-                Some(pool) => pool,
-                None => {
-                    rollback_vram_plans(vram_expert_cache.as_deref_mut(), vram_plans);
-                    routed_slot_scratch.put_fanout_lanes(slots);
-                    if routed_cache_capacity > 0 {
-                        let mut ret_ids = Vec::with_capacity(ept);
-                        let mut ret_lanes = Vec::with_capacity(ept);
-                        let mut ret_valid = Vec::with_capacity(ept);
-                        for (idx, lane_opt) in lanes.into_iter().enumerate() {
-                            if let Some(lane) = lane_opt {
-                                ret_ids.push(routes.ids[idx]);
-                                ret_lanes.push(lane);
-                                ret_valid.push(lane_hits[idx]);
-                            }
-                        }
-                        if !ret_lanes.is_empty() {
-                            routed_slot_scratch
-                                .give_cache_lanes_checked(layer, &ret_ids, ret_lanes, &ret_valid);
-                        }
-                    } else if let Some(mut pool) = routed_read_pool.take() {
-                        pool.give_lanes(lanes.into_iter().flatten().collect());
-                        routed_slot_scratch.put_pool(pool);
-                    }
-                    return Err("persistent routed worker pool disappeared".into());
-                }
-            };
-
-            // P2.1 mixed fast path: when `gpu_window` is disabled, dispatch ONLY
-            // the `miss_count` miss lanes to `worker_pool` and launch Shared MLP
-            // plus all `VramHit` lanes directly on the main thread.
-            let mut tasks: Vec<Box<dyn FnOnce() + Send + '_>> = Vec::with_capacity(ept);
-            let mut main_hits: Vec<(
-                &mut ExpertSlot<'module>,
-                &VramPreparedAccess,
-                &mut Result<FastLaneStats, String>,
-                f32,
-            )> = Vec::with_capacity(ept);
-
-            for (route_slot, (((((lane_opt, slot), vram_plan), out_res), valid_out), lease_out)) in
-                lanes
-                    .iter_mut()
-                    .zip(slots.iter_mut())
-                    .zip(vram_plans.iter_mut())
-                    .zip(lane_results.iter_mut())
-                    .zip(lane_read_valid.iter_mut())
-                    .zip(prefetched_leases.iter_mut())
-                    .enumerate()
-            {
-                let host_hit = lane_hits[route_slot];
-                let expert_id = u16::try_from(routes.ids[route_slot])?;
-                let route_weight = routes.weights[route_slot];
-                if gpu_window_ref.is_none() && matches!(vram_plan, VramPreparedAccess::Hit(_)) {
-                    main_hits.push((slot, &*vram_plan, out_res, route_weight));
-                    continue;
-                }
-                let cancel_ref = cancel_token;
-                tasks.push(Box::new(move || {
-                    let res = (|| -> Result<FastLaneStats, String> {
-                        let lane_started = std::time::Instant::now();
-                        if cancel_ref.load(std::sync::atomic::Ordering::Acquire) {
-                            return Err("CANCELLED".to_owned());
-                        }
-                        match vram_plan {
-                            VramPreparedAccess::Hit(hit_lease) => {
-                                let _gpu_gate =
-                                    gpu_window_ref.as_ref().map(FanoutGpuWindow::acquire);
-                                slot.execute_prequantized_device_no_d2h_with_weights(
-                                    ffn_fp8,
-                                    ffn_fp8_scales,
-                                    ffn_fp8_ready,
-                                    route_weight,
-                                    hit_lease.weights_ref(),
-                                )
-                                .map_err(|error| error.to_string())?;
-                                if gpu_window_ref.is_some() {
-                                    slot.complete
-                                        .synchronize()
-                                        .map_err(|error| error.to_string())?;
-                                }
-                                Ok(FastLaneStats {
-                                    read_ns: 0,
-                                    setup_ns: 0,
-                                    lane_wall_ns: u64::try_from(lane_started.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX),
-                                    lane_bytes: 0,
-                                    vram_hit: true,
-                                    host_hit: false,
-                                })
-                            }
-                            VramPreparedAccess::AdmitFill(fill_lease) => {
-                                let mut read_ns = 0_u64;
-                                let active_lane: &RoutedReadLane = if host_hit {
-                                    lane_opt.as_ref().ok_or_else(|| {
-                                        "VRAM fill slot missing host-cached lane".to_owned()
-                                    })?
-                                } else {
-                                    let wait_started = std::time::Instant::now();
-                                    let prefetched = expert_prefetch_pool.and_then(|pool| {
-                                        pool.take_ready_or_wait(layer, expert_id, true)
-                                    });
-                                    if let Some(lease) = prefetched {
-                                        read_ns = u64::try_from(wait_started.elapsed().as_nanos())
-                                            .unwrap_or(u64::MAX);
-                                        *lease_out = Some(lease);
-                                        lease_out.as_ref().expect("just stored").lane()
-                                    } else {
-                                        let _io_permit = expert_prefetch_pool
-                                            .map(ExpertPrefetchPool::acquire_real_io_permit);
-                                        if cancel_ref.load(std::sync::atomic::Ordering::Acquire) {
-                                            return Err("CANCELLED".to_owned());
-                                        }
-                                        let lane = lane_opt.as_mut().ok_or_else(|| {
-                                            "VRAM fill slot missing pinned read lane".to_owned()
-                                        })?;
-                                        lane.read_into(shard, layer, expert_id)
-                                            .map_err(|error| error.to_string())?;
-                                        *valid_out = true;
-                                        read_ns = lane.read_ns();
-                                        lane
-                                    }
-                                };
-                                let _gpu_gate =
-                                    gpu_window_ref.as_ref().map(FanoutGpuWindow::acquire);
-                                let setup_started = std::time::Instant::now();
-                                slot.stream
-                                    .wait(fill_lease.last_use_event())
-                                    .map_err(|error| error.to_string())?;
-                                slot.upload_lane_async_into(active_lane, fill_lease.slot_mut())
-                                    .map_err(|error| error.to_string())?;
-                                let setup_ns = u64::try_from(setup_started.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX);
-                                slot.execute_prequantized_device_no_d2h_with_weights(
-                                    ffn_fp8,
-                                    ffn_fp8_scales,
-                                    ffn_fp8_ready,
-                                    route_weight,
-                                    fill_lease.weights_ref(),
-                                )
-                                .map_err(|error| error.to_string())?;
-                                if gpu_window_ref.is_some() {
-                                    slot.complete
-                                        .synchronize()
-                                        .map_err(|error| error.to_string())?;
-                                }
-                                Ok(FastLaneStats {
-                                    read_ns,
-                                    setup_ns,
-                                    lane_wall_ns: u64::try_from(lane_started.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX),
-                                    lane_bytes: active_lane.h2d_bytes(),
-                                    vram_hit: false,
-                                    host_hit,
-                                })
-                            }
-                            VramPreparedAccess::Bypass => {
-                                let mut read_ns = 0_u64;
-                                let active_lane: &RoutedReadLane = if host_hit {
-                                    lane_opt.as_ref().ok_or_else(|| {
-                                        "bypass slot missing host-cached lane".to_owned()
-                                    })?
-                                } else {
-                                    let wait_started = std::time::Instant::now();
-                                    let prefetched = expert_prefetch_pool.and_then(|pool| {
-                                        pool.take_ready_or_wait(layer, expert_id, true)
-                                    });
-                                    if let Some(lease) = prefetched {
-                                        read_ns = u64::try_from(wait_started.elapsed().as_nanos())
-                                            .unwrap_or(u64::MAX);
-                                        *lease_out = Some(lease);
-                                        lease_out.as_ref().expect("just stored").lane()
-                                    } else {
-                                        let _io_permit = expert_prefetch_pool
-                                            .map(ExpertPrefetchPool::acquire_real_io_permit);
-                                        if cancel_ref.load(std::sync::atomic::Ordering::Acquire) {
-                                            return Err("CANCELLED".to_owned());
-                                        }
-                                        let lane = lane_opt.as_mut().ok_or_else(|| {
-                                            "bypass slot missing pinned read lane".to_owned()
-                                        })?;
-                                        lane.read_into(shard, layer, expert_id)
-                                            .map_err(|error| error.to_string())?;
-                                        *valid_out = true;
-                                        read_ns = lane.read_ns();
-                                        lane
-                                    }
-                                };
-                                let _gpu_gate =
-                                    gpu_window_ref.as_ref().map(FanoutGpuWindow::acquire);
-                                let setup_started = std::time::Instant::now();
-                                slot.upload_lane_async(active_lane)
-                                    .map_err(|error| error.to_string())?;
-                                let setup_ns = u64::try_from(setup_started.elapsed().as_nanos())
-                                    .unwrap_or(u64::MAX);
-                                slot.execute_prequantized_device_no_d2h(
-                                    ffn_fp8,
-                                    ffn_fp8_scales,
-                                    ffn_fp8_ready,
-                                    route_weight,
-                                )
-                                .map_err(|error| error.to_string())?;
-                                if gpu_window_ref.is_some() {
-                                    slot.complete
-                                        .synchronize()
-                                        .map_err(|error| error.to_string())?;
-                                }
-                                Ok(FastLaneStats {
-                                    read_ns,
-                                    setup_ns,
-                                    lane_wall_ns: u64::try_from(lane_started.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX),
-                                    lane_bytes: active_lane.h2d_bytes(),
-                                    vram_hit: false,
-                                    host_hit,
-                                })
-                            }
-                        }
-                    })();
-                    *out_res = res;
-                }));
-            }
-
-            let res = worker_pool.scope_dispatch(tasks, || {
+        let dispatch_res: Result<FastRoutedDispatchOutput, String> =
+            if gpu_window_ref.is_none() && miss_count == 0 {
+                // P2.1 fast path (all 6 VRAM L1 hits): skip waking worker threads
+                // completely and enqueue Shared MLP + all 6 hit lanes directly on
+                // the main thread across their 7 independent CUDA streams (zero
+                // WDDM CUDA context mutex contention).
+                guard.gpu_submitted = true;
                 let shared_res = shared_mlp.run(module, stream, weights, ffn_fp8, ffn_fp8_scales);
                 let shared_ns =
                     u64::try_from(shared_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let routed_started = std::time::Instant::now();
                 if shared_res.is_ok() {
-                    for (slot, vram_plan, out_res, route_weight) in main_hits {
-                        let lane_started = std::time::Instant::now();
+                    for (route_slot, ((slot, vram_plan), out_res)) in guard
+                        .slots
+                        .iter_mut()
+                        .zip(guard.vram_plans.iter())
+                        .zip(lane_results.iter_mut())
+                        .enumerate()
+                    {
                         *out_res = match vram_plan {
-                            VramPreparedAccess::Hit(hit_lease) => slot
-                                .execute_prequantized_device_no_d2h_with_weights(
+                            VramPreparedAccess::Hit(hit_lease) => dispatch_vram_hit_lane(
+                                slot,
+                                hit_lease,
+                                ffn_fp8,
+                                ffn_fp8_scales,
+                                ffn_fp8_ready,
+                                routes.weights[route_slot],
+                                false,
+                            ),
+                            _ => Err("all-hit VRAM fast path received non-hit plan".to_owned()),
+                        };
+                    }
+                }
+                // Zero-NVMe-contention Case A (`miss_count == 0`): submit deterministic
+                // `L1..2` hash-layer prefetch right after all 7 GPU FFN streams are running.
+                if shared_res.is_ok() {
+                    submit_next_layer_hash_prefetch(
+                        spec,
+                        next_layer_prefetch.as_ref(),
+                        guard.vram_expert_cache.as_deref(),
+                        expert_prefetch_pool,
+                        cancel_token,
+                    );
+                    next_prefetch_submitted = true;
+                }
+                Ok((shared_res, shared_ns, routed_started))
+            } else {
+                guard.worker_pool = Some(
+                    guard
+                        .routed_slot_scratch
+                        .take_worker_pool()
+                        .ok_or("persistent routed worker pool disappeared")?,
+                );
+                guard.gpu_submitted = true;
+
+                // P2.1 mixed fast path: when `gpu_window` is disabled, dispatch ONLY
+                // the `miss_count` miss lanes to `worker_pool` and launch Shared MLP
+                // plus all `VramHit` lanes directly on the main thread.
+                let mut tasks: Vec<Box<dyn FnOnce() + Send + '_>> = Vec::with_capacity(ept);
+                let mut main_hits: Vec<(
+                    &mut ExpertSlot<'module>,
+                    &mut VramHitLease,
+                    &mut Result<FastLaneStats, String>,
+                    f32,
+                )> = Vec::with_capacity(ept);
+
+                for (route_slot, (((((lane_opt, slot), vram_plan), out_res), valid_out), lease_out)) in
+                    guard
+                        .lanes
+                        .iter_mut()
+                        .zip(guard.slots.iter_mut())
+                        .zip(guard.vram_plans.iter_mut())
+                        .zip(lane_results.iter_mut())
+                        .zip(guard.lane_read_valid.iter_mut())
+                        .zip(guard.prefetched_leases.iter_mut())
+                        .enumerate()
+                {
+                    let host_hit = lane_hits[route_slot];
+                    let expert_id = route_expert_ids[route_slot];
+                    let route_weight = routes.weights[route_slot];
+                    if gpu_window_ref.is_none() && matches!(vram_plan, VramPreparedAccess::Hit(_)) {
+                        let VramPreparedAccess::Hit(hit_lease) = vram_plan else {
+                            unreachable!();
+                        };
+                        main_hits.push((slot, hit_lease, out_res, route_weight));
+                        continue;
+                    }
+                    let cancel_ref = cancel_token;
+                    tasks.push(Box::new(move || {
+                        let res = (|| -> Result<FastLaneStats, String> {
+                            let lane_started = std::time::Instant::now();
+                            if cancel_ref.load(std::sync::atomic::Ordering::Acquire) {
+                                return Err("CANCELLED".to_owned());
+                            }
+                            match vram_plan {
+                                VramPreparedAccess::Hit(hit_lease) => {
+                                    let _gpu_gate =
+                                        gpu_window_ref.as_ref().map(FanoutGpuWindow::acquire);
+                                    dispatch_vram_hit_lane(
+                                        slot,
+                                        hit_lease,
+                                        ffn_fp8,
+                                        ffn_fp8_scales,
+                                        ffn_fp8_ready,
+                                        route_weight,
+                                        gpu_window_ref.is_some(),
+                                    )
+                                }
+                                VramPreparedAccess::AdmitFill(fill_lease) => {
+                                    let (active_lane, read_ns) = resolve_miss_read_lane(
+                                        host_hit,
+                                        lane_opt,
+                                        lease_out,
+                                        valid_out,
+                                        shard,
+                                        layer,
+                                        expert_id,
+                                        expert_prefetch_pool,
+                                        cancel_ref,
+                                        "VRAM fill slot missing host-cached lane",
+                                        "VRAM fill slot missing pinned read lane",
+                                    )?;
+                                    let _gpu_gate =
+                                        gpu_window_ref.as_ref().map(FanoutGpuWindow::acquire);
+                                    let setup_started = std::time::Instant::now();
+                                    slot.stream
+                                        .wait(fill_lease.last_use_event())
+                                        .map_err(|error| error.to_string())?;
+                                    slot.upload_lane_async_into(active_lane, fill_lease.slot_mut())
+                                        .map_err(|error| error.to_string())?;
+                                    let setup_ns = u64::try_from(setup_started.elapsed().as_nanos())
+                                        .unwrap_or(u64::MAX);
+                                    slot.execute_prequantized_device_no_d2h_with_weights(
+                                        ffn_fp8,
+                                        ffn_fp8_scales,
+                                        ffn_fp8_ready,
+                                        route_weight,
+                                        fill_lease.weights_ref(),
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                    if gpu_window_ref.is_some() {
+                                        slot.complete
+                                            .synchronize()
+                                            .map_err(|error| error.to_string())?;
+                                    }
+                                    Ok(FastLaneStats {
+                                        read_ns,
+                                        setup_ns,
+                                        lane_wall_ns: u64::try_from(
+                                            lane_started.elapsed().as_nanos(),
+                                        )
+                                        .unwrap_or(u64::MAX),
+                                        lane_bytes: active_lane.h2d_bytes(),
+                                        vram_hit: false,
+                                        host_hit,
+                                    })
+                                }
+                                VramPreparedAccess::Bypass => {
+                                    let (active_lane, read_ns) = resolve_miss_read_lane(
+                                        host_hit,
+                                        lane_opt,
+                                        lease_out,
+                                        valid_out,
+                                        shard,
+                                        layer,
+                                        expert_id,
+                                        expert_prefetch_pool,
+                                        cancel_ref,
+                                        "bypass slot missing host-cached lane",
+                                        "bypass slot missing pinned read lane",
+                                    )?;
+                                    let _gpu_gate =
+                                        gpu_window_ref.as_ref().map(FanoutGpuWindow::acquire);
+                                    let setup_started = std::time::Instant::now();
+                                    slot.upload_lane_async(active_lane)
+                                        .map_err(|error| error.to_string())?;
+                                    let setup_ns = u64::try_from(setup_started.elapsed().as_nanos())
+                                        .unwrap_or(u64::MAX);
+                                    slot.execute_prequantized_device_no_d2h(
+                                        ffn_fp8,
+                                        ffn_fp8_scales,
+                                        ffn_fp8_ready,
+                                        route_weight,
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                    if gpu_window_ref.is_some() {
+                                        slot.complete
+                                            .synchronize()
+                                            .map_err(|error| error.to_string())?;
+                                    }
+                                    Ok(FastLaneStats {
+                                        read_ns,
+                                        setup_ns,
+                                        lane_wall_ns: u64::try_from(
+                                            lane_started.elapsed().as_nanos(),
+                                        )
+                                        .unwrap_or(u64::MAX),
+                                        lane_bytes: active_lane.h2d_bytes(),
+                                        vram_hit: false,
+                                        host_hit,
+                                    })
+                                }
+                            }
+                        })();
+                        *out_res = res;
+                    }));
+                }
+
+                guard
+                    .worker_pool
+                    .as_ref()
+                    .expect("worker pool set")
+                    .scope_dispatch(tasks, || {
+                        let shared_res =
+                            shared_mlp.run(module, stream, weights, ffn_fp8, ffn_fp8_scales);
+                        let shared_ns =
+                            u64::try_from(shared_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        let routed_started = std::time::Instant::now();
+                        if shared_res.is_ok() {
+                            for (slot, hit_lease, out_res, route_weight) in main_hits {
+                                *out_res = dispatch_vram_hit_lane(
+                                    slot,
+                                    hit_lease,
                                     ffn_fp8,
                                     ffn_fp8_scales,
                                     ffn_fp8_ready,
                                     route_weight,
-                                    hit_lease.weights_ref(),
-                                )
-                                .map(|()| FastLaneStats {
-                                    read_ns: 0,
-                                    setup_ns: 0,
-                                    lane_wall_ns: u64::try_from(lane_started.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX),
-                                    lane_bytes: 0,
-                                    vram_hit: true,
-                                    host_hit: false,
-                                })
-                                .map_err(|error| error.to_string()),
-                            _ => Err("main-thread hit path received non-hit plan".to_owned()),
-                        };
-                    }
-                }
-                // Module C Case B: run the 0.17 ms GPU predictor on its isolated
-                // stream right here while miss workers are blocked on NVMe `pread()`
-                // (0 ms critical-path stall!), deferring NVMe queue submit until
-                // `scope_dispatch` returns so L's misses never contend on disk.
-                let predict_res = if shared_res.is_ok() {
-                    predict_next_layer_candidates(
-                        module,
-                        &attention_scratch.after_attention,
-                        spec,
-                        score_arm,
-                        next_layer_prefetch.as_ref(),
-                        expert_prefetch_pool,
-                        cross_layer_predictor,
-                        cancel_token,
-                    )
-                } else {
-                    Ok(None)
-                };
-                (shared_res, shared_ns, routed_started, predict_res)
-            });
-            routed_slot_scratch.put_worker_pool(worker_pool);
-            res
-        };
+                                    false,
+                                );
+                            }
+                        }
+                        (shared_res, shared_ns, routed_started)
+                    })
+            };
 
-        let finalize = (|| -> Result<Vec<u16>, Box<dyn Error>> {
-            let (shared_res, shared_ns, routed_started, predict_res) = dispatch_res
-                .map_err(|error| format!("Flash fast GPU routed worker panicked: {error}"))?;
-            shared_res?;
-            let planned_prefetch = predict_res?;
-            for res in &lane_results {
-                if let Err(error) = res {
-                    if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
-                        return Err(Box::new(FlashServeCancelled));
-                    }
-                    return Err(format!("Flash fast GPU routed worker failed: {error}").into());
+        let (shared_res, shared_ns, routed_started) = dispatch_res
+            .map_err(|error| format!("Flash fast GPU routed worker panicked: {error}"))?;
+        shared_res?;
+        for res in &lane_results {
+            if let Err(error) = res {
+                if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Box::new(FlashServeCancelled).into());
                 }
+                return Err(format!("Flash fast GPU routed worker failed: {error}").into());
             }
-            if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(Box::new(FlashServeCancelled));
-            }
-            for slot in &slots {
-                stream.wait(&slot.complete)?;
-            }
-            // All 6 lanes succeeded and `stream` is ordered after every lane's
-            // H2D and kernels. Commit filled VRAM slots and release hit pins now
-            // (recording `last_use_event` on `stream`, zero host sync).
-            if let Some(cache) = vram_expert_cache.as_deref_mut() {
-                let mut recorded_hit_slots: [Option<usize>; 6] = [None; 6];
-                let mut recorded_count = 0_usize;
-                let mut first_err: Option<Box<dyn Error>> = None;
-                for plan in std::mem::take(&mut vram_plans) {
-                    match plan {
-                        VramPreparedAccess::Hit(lease) => {
-                            let slot_idx = lease.slot_idx();
-                            let already =
-                                recorded_hit_slots[..recorded_count].contains(&Some(slot_idx));
-                            if !already && recorded_count < recorded_hit_slots.len() {
-                                recorded_hit_slots[recorded_count] = Some(slot_idx);
-                                recorded_count += 1;
-                            }
-                            if let Err(err) = cache.release_hit(lease, stream, !already)
-                                && first_err.is_none()
-                            {
-                                first_err = Some(err);
-                            }
-                        }
-                        VramPreparedAccess::AdmitFill(lease) => {
-                            if let Err(err) = cache.commit_fill(lease, stream)
-                                && first_err.is_none()
-                            {
-                                first_err = Some(err);
-                            }
-                        }
-                        VramPreparedAccess::Bypass => {}
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
-            }
-            let sorted_routed = [
-                &slots[sorted_pairs[0].1].output,
-                &slots[sorted_pairs[1].1].output,
-                &slots[sorted_pairs[2].1].output,
-                &slots[sorted_pairs[3].1].output,
-                &slots[sorted_pairs[4].1].output,
-                &slots[sorted_pairs[5].1].output,
-            ];
-            ffn_scratch.enqueue_moe_reduce_and_hc_post(
-                module,
-                stream,
-                sorted_routed,
-                &attention_scratch.after_attention,
-            )?;
-            // Module C zero-NVMe-contention Case B (`miss_count >= 1`): all
-            // current-layer disk reads are complete and GPU tail kernels are
-            // enqueued on `stream`. Submit the already-predicted L+1 candidates
-            // (~2 us mutex push, 0 GPU sync!) BEFORE syncing `stream`!
-            if !next_prefetch_submitted {
-                submit_planned_next_layer_prefetch(
-                    planned_prefetch,
-                    vram_expert_cache.as_deref(),
-                    expert_prefetch_pool,
-                    cancel_token,
-                );
-            }
-            let output = ffn_scratch.finish_moe_reduce_and_hc_post(stream)?;
-            stage.routed_prefetched = true;
-            stage.routed_fanout = true;
-            for (slot, res) in slots.iter_mut().zip(lane_results) {
-                let stats = res.expect("checked above");
-                slot.complete.synchronize()?;
+        }
+        if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Box::new(FlashServeCancelled).into());
+        }
+        for slot in &guard.slots {
+            stream.wait(&slot.complete)?;
+        }
+        // All 6 lanes succeeded and `stream` is ordered after every lane's
+        // H2D and kernels. Commit filled VRAM slots and release hit pins now
+        // (recording `last_use_event` on `stream`, zero host sync).
+        let vram_plans = std::mem::take(&mut guard.vram_plans);
+        if let Some(cache) = guard.vram_expert_cache.as_deref_mut() {
+            finalize_vram_plans(cache, stream, vram_plans)?;
+        }
+        let sorted_routed = [
+            &guard.slots[sorted_pairs[0].1].output,
+            &guard.slots[sorted_pairs[1].1].output,
+            &guard.slots[sorted_pairs[2].1].output,
+            &guard.slots[sorted_pairs[3].1].output,
+            &guard.slots[sorted_pairs[4].1].output,
+            &guard.slots[sorted_pairs[5].1].output,
+        ];
+        ffn_scratch.enqueue_moe_reduce_and_hc_post(
+            module,
+            stream,
+            sorted_routed,
+            &attention_scratch.after_attention,
+        )?;
+        // Zero-NVMe-contention Case B (`miss_count >= 1`): all current-layer disk
+        // reads are complete and GPU tail kernels are enqueued on `stream`. Submit
+        // deterministic `L1..2` hash-layer prefetch BEFORE syncing `stream`.
+        if !next_prefetch_submitted {
+            submit_next_layer_hash_prefetch(
+                spec,
+                next_layer_prefetch.as_ref(),
+                guard.vram_expert_cache.as_deref(),
+                expert_prefetch_pool,
+                cancel_token,
+            );
+        }
+        let output = ffn_scratch.finish_moe_reduce_and_hc_post(stream)?;
+        // `finish_moe_reduce_and_hc_post` synchronized `stream` after every
+        // `slot.complete`, so all lane streams have completed on GPU.
+        guard.gpu_submitted = false;
+        stage.routed_prefetched = true;
+        stage.routed_fanout = true;
+        let collect_event_timings = flash_event_timing_enabled();
+        for (slot, res) in guard.slots.iter_mut().zip(lane_results) {
+            let stats = res.expect("checked above");
+            let (h2d_ms, kernel_ns) = if collect_event_timings {
                 let h2d_ms = if stats.vram_hit {
                     0.0
                 } else {
                     slot.weight_start.elapsed_ms(&slot.weight_end)? as f64
                 };
-                slot.weight_h2d_ms = h2d_ms;
                 let kernel_ns =
                     (slot.kernel_start.elapsed_ms(&slot.kernel_end)? as f64 * 1_000_000.0) as u64;
-                if stats.vram_hit {
-                    stage.routed_cache_hits = stage.routed_cache_hits.saturating_add(1);
-                } else if stats.host_hit {
-                    stage.routed_cache_hits = stage.routed_cache_hits.saturating_add(1);
-                    stage.routed_setup_ns = stage.routed_setup_ns.saturating_add(stats.setup_ns);
-                    stage.routed_h2d_ns = stage
-                        .routed_h2d_ns
-                        .saturating_add((h2d_ms * 1_000_000.0) as u64);
-                    stage.routed_h2d_bytes =
-                        stage.routed_h2d_bytes.saturating_add(stats.lane_bytes);
-                } else {
-                    stage.routed_read_ns = stage.routed_read_ns.saturating_add(stats.read_ns);
-                    stage.routed_source_bytes =
-                        stage.routed_source_bytes.saturating_add(stats.lane_bytes);
-                    stage.routed_expert_loads = stage.routed_expert_loads.saturating_add(1);
-                    stage.routed_setup_ns = stage.routed_setup_ns.saturating_add(stats.setup_ns);
-                    stage.routed_h2d_ns = stage
-                        .routed_h2d_ns
-                        .saturating_add((h2d_ms * 1_000_000.0) as u64);
-                    stage.routed_h2d_bytes =
-                        stage.routed_h2d_bytes.saturating_add(stats.lane_bytes);
-                }
-                stage.routed_kernel_ns = stage.routed_kernel_ns.saturating_add(kernel_ns);
-                stage.routed_fanout_lane_max_ns =
-                    stage.routed_fanout_lane_max_ns.max(stats.lane_wall_ns);
+                (h2d_ms, kernel_ns)
+            } else {
+                (0.0, 0)
+            };
+            slot.weight_h2d_ms = h2d_ms;
+            if stats.vram_hit {
+                stage.routed_cache_hits = stage.routed_cache_hits.saturating_add(1);
+            } else if stats.host_hit {
+                stage.routed_cache_hits = stage.routed_cache_hits.saturating_add(1);
+                stage.routed_setup_ns = stage.routed_setup_ns.saturating_add(stats.setup_ns);
+                stage.routed_h2d_ns = stage
+                    .routed_h2d_ns
+                    .saturating_add((h2d_ms * 1_000_000.0) as u64);
+                stage.routed_h2d_bytes = stage.routed_h2d_bytes.saturating_add(stats.lane_bytes);
+            } else {
+                stage.routed_read_ns = stage.routed_read_ns.saturating_add(stats.read_ns);
+                stage.routed_source_bytes =
+                    stage.routed_source_bytes.saturating_add(stats.lane_bytes);
+                stage.routed_expert_loads = stage.routed_expert_loads.saturating_add(1);
+                stage.routed_setup_ns = stage.routed_setup_ns.saturating_add(stats.setup_ns);
+                stage.routed_h2d_ns = stage
+                    .routed_h2d_ns
+                    .saturating_add((h2d_ms * 1_000_000.0) as u64);
+                stage.routed_h2d_bytes = stage.routed_h2d_bytes.saturating_add(stats.lane_bytes);
             }
-            if let (Some(before), Some(cache)) = (vram_stats_before, vram_expert_cache.as_deref()) {
-                let delta = cache.stats().delta_since(before);
-                stage.routed_vram_hits = delta.hits;
-                stage.routed_vram_misses = delta.misses;
-                stage.routed_vram_fills = delta.fills;
-                stage.routed_vram_evictions = delta.evictions;
-                stage.routed_vram_bypasses = delta.bypasses;
-            }
-            stage.shared_ns = shared_ns;
-            stage.routed_ns =
-                u64::try_from(routed_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            Ok(output)
-        })();
-
-        // On any error/cancel path, drain every slot stream before releasing
-        // pinned `lanes`, `prefetched_leases`, and uncommitted VRAM leases.
-        if finalize.is_err() {
-            for slot in &slots {
-                let _ = slot.stream.synchronize();
-            }
-            let _ = stream.synchronize();
-            if !vram_plans.is_empty() {
-                rollback_vram_plans(vram_expert_cache, vram_plans);
-            }
+            stage.routed_kernel_ns = stage.routed_kernel_ns.saturating_add(kernel_ns);
+            stage.routed_fanout_lane_max_ns =
+                stage.routed_fanout_lane_max_ns.max(stats.lane_wall_ns);
         }
-        // Release prefetched pinned leases AFTER GPU sync so background workers
-        // can safely reuse those host slots for L+1.
-        drop(prefetched_leases);
-        // Unconditionally return all pooled CUDA slots and pinned read lanes
-        // before propagating any error so resources are never lost, and never
-        // cache lanes whose `read_into` failed or was skipped.
-        routed_slot_scratch.put_fanout_lanes(slots);
-        if routed_cache_capacity > 0 {
-            let mut ret_ids = Vec::with_capacity(ept);
-            let mut ret_lanes = Vec::with_capacity(ept);
-            let mut ret_valid = Vec::with_capacity(ept);
-            for (idx, lane_opt) in lanes.into_iter().enumerate() {
-                if let Some(lane) = lane_opt {
-                    ret_ids.push(routes.ids[idx]);
-                    ret_lanes.push(lane);
-                    ret_valid.push(lane_read_valid[idx]);
-                }
-            }
-            if !ret_lanes.is_empty() {
-                routed_slot_scratch
-                    .give_cache_lanes_checked(layer, &ret_ids, ret_lanes, &ret_valid);
-            }
-        } else if let Some(mut pool) = routed_read_pool.take() {
-            pool.give_lanes(lanes.into_iter().flatten().collect());
-            routed_slot_scratch.put_pool(pool);
+        if let (Some(before), Some(cache)) =
+            (vram_stats_before, guard.vram_expert_cache.as_deref())
+        {
+            let delta = cache.stats().delta_since(before);
+            stage.routed_vram_hits = delta.hits;
+            stage.routed_vram_misses = delta.misses;
+            stage.routed_vram_fills = delta.fills;
+            stage.routed_vram_evictions = delta.evictions;
+            stage.routed_vram_bypasses = delta.bypasses;
         }
-        let output = finalize?;
+        stage.shared_ns = shared_ns;
+        stage.routed_ns = u64::try_from(routed_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        // Drop guard explicitly so all pooled resources return and `&routes.ids`
+        // borrow ends before moving `routes.ids` into `B2LayerDigest`.
+        drop(guard);
 
         let (
             kv_digest,
@@ -2953,6 +2912,76 @@ pub(crate) fn step_flash_layer_device_fast<'module>(
 }
 
 type FlashChunkLayerOutput = (Vec<Vec<u16>>, Vec<B2LayerDigest>, LayerStageTelemetry);
+
+/// RAII outer guard returning worker pool, CUDA slots, and pinned read lanes
+/// for `step_flash_chunk_layer_batched` even on `?` early exits or panics.
+struct BatchedLayerResourceGuard<'g, 'module> {
+    routed_slot_scratch: &'g mut RoutedSlotScratch<'module>,
+    stream: &'g CudaStream,
+    slots: Vec<ExpertSlot<'module>>,
+    routed_read_pool: Option<RoutedReadPool>,
+    lanes: Vec<RoutedReadLane>,
+    worker_pool: Option<RoutedWorkerPool>,
+    gpu_submitted: bool,
+}
+
+impl Drop for BatchedLayerResourceGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.gpu_submitted {
+            for slot in &self.slots {
+                let _ = slot.stream.synchronize();
+            }
+            let _ = self.stream.synchronize();
+        }
+        if let Some(pool) = self.worker_pool.take() {
+            self.routed_slot_scratch.put_worker_pool(pool);
+        }
+        let slots = std::mem::take(&mut self.slots);
+        if !slots.is_empty() {
+            self.routed_slot_scratch.put_fanout_lanes(slots);
+        }
+        if let Some(mut read_pool) = self.routed_read_pool.take() {
+            let lanes = std::mem::take(&mut self.lanes);
+            if !lanes.is_empty() {
+                read_pool.give_lanes(lanes);
+            }
+            self.routed_slot_scratch.put_pool(read_pool);
+        }
+    }
+}
+
+/// Per-work-item RAII lease guard ensuring any error OR worker panic caught by
+/// `RoutedWorkerPool::scope_dispatch` synchronizes the slot stream (if GPU
+/// touched) and rolls back the VRAM cache lease cleanly.
+struct BatchedVramLeaseGuard<'a, 'c> {
+    cache_mutex: Option<&'a std::sync::Mutex<&'c mut VramRoutedExpertCache>>,
+    stream: std::sync::Arc<CudaStream>,
+    plan: Option<VramPreparedAccess>,
+    gpu_touched: bool,
+}
+
+impl Drop for BatchedVramLeaseGuard<'_, '_> {
+    fn drop(&mut self) {
+        let Some(plan) = self.plan.take() else {
+            return;
+        };
+        if matches!(plan, VramPreparedAccess::Bypass) {
+            return;
+        }
+        if self.gpu_touched {
+            let _ = self.stream.synchronize();
+        }
+        if let Some(mutex) = self.cache_mutex
+            && let Ok(mut guard) = mutex.lock()
+        {
+            match plan {
+                VramPreparedAccess::Hit(lease) => guard.release_hit_after_sync(lease),
+                VramPreparedAccess::AdmitFill(lease) => guard.abort_fill_after_sync(lease),
+                VramPreparedAccess::Bypass => {}
+            }
+        }
+    }
+}
 
 /// Phase 2.1 intra-layer expert deduplication + batched prefill for Flash-0731.
 ///
@@ -3143,22 +3172,31 @@ pub(crate) fn step_flash_chunk_layer_batched<'module>(
 
         let gpu_window_width = fanout_gpu_window()?;
         routed_slot_scratch.ensure_worker_pool(context, ept)?;
-        let mut slots =
-            routed_slot_scratch.take_fanout_lanes(worker_count, spec, context, module)?;
-        let mut routed_read_pool = match routed_slot_scratch.take_pool() {
-            Some(pool) if pool.shapes_match(spec) => pool,
-            _ => match RoutedReadPool::new(context, spec) {
-                Ok(pool) => pool,
-                Err(error) => {
-                    routed_slot_scratch.put_fanout_lanes(slots);
-                    return Err(error);
-                }
-            },
+        let slots = routed_slot_scratch.take_fanout_lanes(worker_count, spec, context, module)?;
+        let mut guard = BatchedLayerResourceGuard {
+            routed_slot_scratch,
+            stream,
+            slots,
+            routed_read_pool: None,
+            lanes: Vec::new(),
+            worker_pool: None,
+            gpu_submitted: false,
         };
-        let mut lanes = routed_read_pool.take_lanes();
-        let worker_pool = routed_slot_scratch
-            .take_worker_pool()
-            .ok_or("persistent routed worker pool disappeared")?;
+        guard.routed_read_pool = Some(match guard.routed_slot_scratch.take_pool() {
+            Some(pool) if pool.shapes_match(spec) => pool,
+            _ => RoutedReadPool::new(context, spec)?,
+        });
+        guard.lanes = guard
+            .routed_read_pool
+            .as_mut()
+            .expect("read pool set")
+            .take_lanes();
+        guard.worker_pool = Some(
+            guard
+                .routed_slot_scratch
+                .take_worker_pool()
+                .ok_or("persistent routed worker pool disappeared")?,
+        );
         let gpu_window = (gpu_window_width > 0).then(|| FanoutGpuWindow::new(gpu_window_width));
         let gpu_window_ref = &gpu_window;
         let shard = &runtime.expert_shard;
@@ -3195,12 +3233,14 @@ pub(crate) fn step_flash_chunk_layer_batched<'module>(
             .map(|_| Err("Flash batched prefill routed worker did not complete".to_owned()))
             .collect();
 
+        guard.gpu_submitted = true;
         let shared_started = std::time::Instant::now();
         let mut tasks: Vec<Box<dyn FnOnce() + Send + '_>> = Vec::with_capacity(worker_count);
-        for ((lane, slot), out_res) in lanes
+        for ((lane, slot), out_res) in guard
+            .lanes
             .iter_mut()
             .take(worker_count)
-            .zip(slots.iter_mut())
+            .zip(guard.slots.iter_mut())
             .zip(worker_results.iter_mut())
         {
             let cancel_ref = cancel_token;
@@ -3218,26 +3258,61 @@ pub(crate) fn step_flash_chunk_layer_batched<'module>(
                         }
                         let work = &work_ref[idx];
                         let batch_tokens = work.row_indices.len();
+                        let mode = VramAccessMode::BatchedPrefill { batch_tokens };
                         let plan = match vram_cache_ref {
                             Some(mutex) => {
-                                let mut guard = mutex
-                                    .lock()
-                                    .map_err(|_| "VRAM expert cache mutex poisoned".to_owned())?;
-                                guard.prepare_access(
-                                    layer,
-                                    work.expert_id,
-                                    VramAccessMode::BatchedPrefill { batch_tokens },
-                                    &slot.stream,
-                                )
+                                let first = {
+                                    let mut cache_guard = mutex
+                                        .lock()
+                                        .map_err(|_| "VRAM expert cache mutex poisoned".to_owned())?;
+                                    cache_guard.begin_prepare_access(layer, work.expert_id, mode)
+                                };
+                                match first {
+                                    VramPreparePlan::Ready(access) => access,
+                                    VramPreparePlan::NeedsAlloc(pending) => {
+                                        // Allocate physical VRAM slot outside `vram_cache_mutex`
+                                        // so concurrent Hit/Commit workers do not stall.
+                                        let alloc_res = VramExpertWeightSlot::new(
+                                            pending.context(),
+                                            &slot.stream,
+                                            pending.spec(),
+                                        );
+                                        let mut cache_guard = mutex.lock().map_err(|_| {
+                                            "VRAM expert cache mutex poisoned".to_owned()
+                                        })?;
+                                        cache_guard.complete_prepare_with_alloc(
+                                            layer,
+                                            work.expert_id,
+                                            mode,
+                                            pending,
+                                            alloc_res,
+                                        )
+                                    }
+                                }
                             }
                             None => VramPreparedAccess::Bypass,
                         };
-                        match plan {
-                            VramPreparedAccess::Hit(hit_lease) => {
+                        let mut lease_guard = BatchedVramLeaseGuard {
+                            cache_mutex: vram_cache_ref,
+                            stream: std::sync::Arc::clone(&slot.stream),
+                            plan: Some(plan),
+                            gpu_touched: false,
+                        };
+                        match lease_guard.plan.as_ref() {
+                            Some(VramPreparedAccess::Hit(_)) => {
                                 let _gpu_gate =
                                     gpu_window_ref.as_ref().map(FanoutGpuWindow::acquire);
-                                let exec_res = slot
-                                    .execute_batched_prequantized_scatter_with_weights(
+                                lease_guard.gpu_touched = true;
+                                let (kernel_ns, _) = {
+                                    let Some(VramPreparedAccess::Hit(hit_lease)) =
+                                        lease_guard.plan.as_ref()
+                                    else {
+                                        unreachable!();
+                                    };
+                                    slot.stream
+                                        .wait(hit_lease.last_use_event())
+                                        .map_err(|error| error.to_string())?;
+                                    slot.execute_batched_prequantized_scatter_with_weights(
                                         chunk_fp8,
                                         chunk_fp8_scales,
                                         chunk_fp8_ready,
@@ -3246,41 +3321,27 @@ pub(crate) fn step_flash_chunk_layer_batched<'module>(
                                         &work.dest_ptrs,
                                         hit_lease.weights_ref(),
                                         false,
-                                    );
-                                match exec_res {
-                                    Ok((kernel_ns, _)) => {
-                                        let mut guard = vram_cache_ref
-                                            .expect("VRAM hit requires cache")
-                                            .lock()
-                                            .map_err(|_| {
-                                                "VRAM expert cache mutex poisoned".to_owned()
-                                            })?;
-                                        guard
-                                            .release_hit(hit_lease, &slot.stream, true)
-                                            .map_err(|error| error.to_string())?;
-                                        stats.kernel_ns = stats.kernel_ns.saturating_add(kernel_ns);
-                                        stats.cache_hits = stats.cache_hits.saturating_add(1);
-                                    }
-                                    Err(error) => {
-                                        let _ = slot.stream.synchronize();
-                                        if let Ok(mut guard) =
-                                            vram_cache_ref.expect("VRAM hit requires cache").lock()
-                                        {
-                                            guard.release_hit_after_sync(hit_lease);
-                                        }
-                                        return Err(error.to_string());
-                                    }
-                                }
+                                    )
+                                    .map_err(|error| error.to_string())?
+                                };
+                                let mut cache_guard = vram_cache_ref
+                                    .expect("VRAM hit requires cache")
+                                    .lock()
+                                    .map_err(|_| "VRAM expert cache mutex poisoned".to_owned())?;
+                                let Some(VramPreparedAccess::Hit(hit_lease)) =
+                                    lease_guard.plan.take()
+                                else {
+                                    unreachable!();
+                                };
+                                cache_guard
+                                    .release_hit(hit_lease, &slot.stream)
+                                    .map_err(|error| error.to_string())?;
+                                stats.kernel_ns = stats.kernel_ns.saturating_add(kernel_ns);
+                                stats.cache_hits = stats.cache_hits.saturating_add(1);
                             }
-                            VramPreparedAccess::AdmitFill(mut fill_lease) => {
-                                if let Err(error) = lane.read_into(shard, layer, work.expert_id) {
-                                    if let Ok(mut guard) =
-                                        vram_cache_ref.expect("VRAM fill requires cache").lock()
-                                    {
-                                        guard.abort_fill(fill_lease);
-                                    }
-                                    return Err(error.to_string());
-                                }
+                            Some(VramPreparedAccess::AdmitFill(_)) => {
+                                lane.read_into(shard, layer, work.expert_id)
+                                    .map_err(|error| error.to_string())?;
                                 stats.read_ns = stats.read_ns.saturating_add(lane.read_ns());
                                 let lane_bytes = lane.h2d_bytes();
                                 stats.source_bytes = stats.source_bytes.saturating_add(lane_bytes);
@@ -3289,26 +3350,24 @@ pub(crate) fn step_flash_chunk_layer_batched<'module>(
 
                                 let _gpu_gate =
                                     gpu_window_ref.as_ref().map(FanoutGpuWindow::acquire);
+                                lease_guard.gpu_touched = true;
                                 let setup_started = std::time::Instant::now();
-                                let upload_res = (|| -> Result<(), Box<dyn Error>> {
-                                    slot.stream.wait(fill_lease.last_use_event())?;
+                                let (kernel_ns, h2d_ms) = {
+                                    let Some(VramPreparedAccess::AdmitFill(fill_lease)) =
+                                        lease_guard.plan.as_mut()
+                                    else {
+                                        unreachable!();
+                                    };
+                                    slot.stream
+                                        .wait(fill_lease.last_use_event())
+                                        .map_err(|error| error.to_string())?;
                                     slot.upload_lane_async_into(lane, fill_lease.slot_mut())
-                                })();
-                                if let Err(error) = upload_res {
-                                    let _ = slot.stream.synchronize();
-                                    if let Ok(mut guard) =
-                                        vram_cache_ref.expect("VRAM fill requires cache").lock()
-                                    {
-                                        guard.abort_fill(fill_lease);
-                                    }
-                                    return Err(error.to_string());
-                                }
-                                stats.setup_ns = stats.setup_ns.saturating_add(
-                                    u64::try_from(setup_started.elapsed().as_nanos())
-                                        .unwrap_or(u64::MAX),
-                                );
-                                let exec_res = slot
-                                    .execute_batched_prequantized_scatter_with_weights(
+                                        .map_err(|error| error.to_string())?;
+                                    stats.setup_ns = stats.setup_ns.saturating_add(
+                                        u64::try_from(setup_started.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                    slot.execute_batched_prequantized_scatter_with_weights(
                                         chunk_fp8,
                                         chunk_fp8_scales,
                                         chunk_fp8_ready,
@@ -3317,35 +3376,26 @@ pub(crate) fn step_flash_chunk_layer_batched<'module>(
                                         &work.dest_ptrs,
                                         fill_lease.weights_ref(),
                                         true,
-                                    );
-                                match exec_res {
-                                    Ok((kernel_ns, h2d_ms)) => {
-                                        let mut guard = vram_cache_ref
-                                            .expect("VRAM fill requires cache")
-                                            .lock()
-                                            .map_err(|_| {
-                                                "VRAM expert cache mutex poisoned".to_owned()
-                                            })?;
-                                        guard
-                                            .commit_fill(fill_lease, &slot.stream)
-                                            .map_err(|error| error.to_string())?;
-                                        stats.kernel_ns = stats.kernel_ns.saturating_add(kernel_ns);
-                                        stats.h2d_ns = stats
-                                            .h2d_ns
-                                            .saturating_add((h2d_ms * 1_000_000.0) as u64);
-                                    }
-                                    Err(error) => {
-                                        let _ = slot.stream.synchronize();
-                                        if let Ok(mut guard) =
-                                            vram_cache_ref.expect("VRAM fill requires cache").lock()
-                                        {
-                                            guard.abort_fill(fill_lease);
-                                        }
-                                        return Err(error.to_string());
-                                    }
-                                }
+                                    )
+                                    .map_err(|error| error.to_string())?
+                                };
+                                let mut cache_guard = vram_cache_ref
+                                    .expect("VRAM fill requires cache")
+                                    .lock()
+                                    .map_err(|_| "VRAM expert cache mutex poisoned".to_owned())?;
+                                let Some(VramPreparedAccess::AdmitFill(fill_lease)) =
+                                    lease_guard.plan.take()
+                                else {
+                                    unreachable!();
+                                };
+                                cache_guard
+                                    .commit_fill(fill_lease, &slot.stream)
+                                    .map_err(|error| error.to_string())?;
+                                stats.kernel_ns = stats.kernel_ns.saturating_add(kernel_ns);
+                                stats.h2d_ns =
+                                    stats.h2d_ns.saturating_add((h2d_ms * 1_000_000.0) as u64);
                             }
-                            VramPreparedAccess::Bypass => {
+                            Some(VramPreparedAccess::Bypass) | None => {
                                 lane.read_into(shard, layer, work.expert_id)
                                     .map_err(|error| error.to_string())?;
                                 stats.read_ns = stats.read_ns.saturating_add(lane.read_ns());
@@ -3387,27 +3437,27 @@ pub(crate) fn step_flash_chunk_layer_batched<'module>(
             }));
         }
 
-        let dispatch_res = worker_pool.scope_dispatch(tasks, || {
-            let res = shared_mlp.run(module, stream, weights, chunk_fp8, chunk_fp8_scales);
-            let shared_ns = u64::try_from(shared_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            (res, shared_ns, std::time::Instant::now())
-        });
-        routed_slot_scratch.put_worker_pool(worker_pool);
+        let dispatch_res = guard
+            .worker_pool
+            .as_ref()
+            .expect("worker pool set")
+            .scope_dispatch(tasks, || {
+                let res = shared_mlp.run(module, stream, weights, chunk_fp8, chunk_fp8_scales);
+                let shared_ns =
+                    u64::try_from(shared_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                (res, shared_ns, std::time::Instant::now())
+            });
 
         let had_worker_failure = dispatch_res.is_err()
             || dispatch_res
                 .as_ref()
                 .is_ok_and(|(shared_res, _, _)| shared_res.is_err())
             || worker_results.iter().any(Result::is_err);
-        if had_worker_failure {
-            for slot in &slots {
-                let _ = slot.stream.synchronize();
-            }
-            let _ = stream.synchronize();
+        if !had_worker_failure {
+            guard.gpu_submitted = false;
         }
-        routed_slot_scratch.put_fanout_lanes(slots);
-        routed_read_pool.give_lanes(lanes);
-        routed_slot_scratch.put_pool(routed_read_pool);
+        drop(guard);
+        drop(vram_cache_mutex);
 
         let (shared_res, shared_ns, routed_started) = dispatch_res
             .map_err(|error| format!("Flash batched prefill routed worker panicked: {error}"))?;

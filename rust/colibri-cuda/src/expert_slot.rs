@@ -67,7 +67,11 @@ impl RoutedWorkerPool {
             let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
             let ctx = context.clone();
             let handle = std::thread::spawn(move || {
-                let _ = ctx.bind_to_thread();
+                let bind_res = ctx.bind_to_thread().map_err(|error| error.to_string());
+                let bound_ok = bind_res.is_ok();
+                if done_tx.send(bind_res).is_err() || !bound_ok {
+                    return;
+                }
                 while let Ok(task) = task_rx.recv() {
                     let status = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
                     {
@@ -91,6 +95,33 @@ impl RoutedWorkerPool {
             senders.push(task_tx);
             dones.push(done_rx);
             handles.push(handle);
+        }
+        let mut first_bind_err: Option<String> = None;
+        for (index, rx) in dones.iter().enumerate() {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(message)) => {
+                    if first_bind_err.is_none() {
+                        first_bind_err = Some(format!(
+                            "persistent routed worker {index} failed to bind CUDA context: {message}"
+                        ));
+                    }
+                }
+                Err(_) => {
+                    if first_bind_err.is_none() {
+                        first_bind_err = Some(format!(
+                            "persistent routed worker {index} exited before binding CUDA context"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_bind_err {
+            senders.clear();
+            for handle in handles {
+                let _ = handle.join();
+            }
+            return Err(error.into());
         }
         Ok(Self {
             senders,
@@ -196,12 +227,12 @@ pub(crate) struct ExpertSlot<'a> {
     pub(crate) tilelang_ref: Option<v4_tilelang_ref::TilelangFp4Reference>,
     pub(crate) module: &'a kernels::LoadedModule,
     pub(crate) stream: std::sync::Arc<CudaStream>,
-    pub(crate) w1_host: PinnedHostBuffer<u8>,
-    pub(crate) w1_scale_host: PinnedHostBuffer<u8>,
-    pub(crate) w2_host: PinnedHostBuffer<u8>,
-    pub(crate) w2_scale_host: PinnedHostBuffer<u8>,
-    pub(crate) w3_host: PinnedHostBuffer<u8>,
-    pub(crate) w3_scale_host: PinnedHostBuffer<u8>,
+    pub(crate) w1_host: Option<PinnedHostBuffer<u8>>,
+    pub(crate) w1_scale_host: Option<PinnedHostBuffer<u8>>,
+    pub(crate) w2_host: Option<PinnedHostBuffer<u8>>,
+    pub(crate) w2_scale_host: Option<PinnedHostBuffer<u8>>,
+    pub(crate) w3_host: Option<PinnedHostBuffer<u8>>,
+    pub(crate) w3_scale_host: Option<PinnedHostBuffer<u8>>,
     pub(crate) input_host: PinnedHostBuffer<u16>,
     pub(crate) output_host: PinnedHostBuffer<f32>,
     pub(crate) input_device: DeviceBuffer<u16>,
@@ -812,12 +843,12 @@ impl<'a> ExpertSlot<'a> {
             tilelang_ref,
             module,
             stream: stream.clone(),
-            w1_host,
-            w1_scale_host,
-            w2_host,
-            w2_scale_host,
-            w3_host,
-            w3_scale_host,
+            w1_host: Some(w1_host),
+            w1_scale_host: Some(w1_scale_host),
+            w2_host: Some(w2_host),
+            w2_scale_host: Some(w2_scale_host),
+            w3_host: Some(w3_host),
+            w3_scale_host: Some(w3_scale_host),
             input_host,
             output_host,
             input_device,
@@ -876,12 +907,90 @@ impl<'a> ExpertSlot<'a> {
     }
 
     fn staging_shapes_match(&self, weights: &v4_expert::RoutedExpert) -> bool {
-        self.w1_host.len() == weights.w1.len()
-            && self.w1_scale_host.len() == weights.w1_scale.len()
-            && self.w2_host.len() == weights.w2.len()
-            && self.w2_scale_host.len() == weights.w2_scale.len()
-            && self.w3_host.len() == weights.w3.len()
-            && self.w3_scale_host.len() == weights.w3_scale.len()
+        self.w1_host
+            .as_ref()
+            .is_some_and(|b| b.len() == weights.w1.len())
+            && self
+                .w1_scale_host
+                .as_ref()
+                .is_some_and(|b| b.len() == weights.w1_scale.len())
+            && self
+                .w2_host
+                .as_ref()
+                .is_some_and(|b| b.len() == weights.w2.len())
+            && self
+                .w2_scale_host
+                .as_ref()
+                .is_some_and(|b| b.len() == weights.w2_scale.len())
+            && self
+                .w3_host
+                .as_ref()
+                .is_some_and(|b| b.len() == weights.w3.len())
+            && self
+                .w3_scale_host
+                .as_ref()
+                .is_some_and(|b| b.len() == weights.w3_scale.len())
+    }
+
+    fn ensure_weight_host_staging(&mut self) -> Result<(), Box<dyn Error>> {
+        let [w1_b, w1s_b, w2_b, w2s_b, w3_b, w3s_b] = routed_lane_bytes(self.spec);
+        let ctx = self.stream.context();
+        if self.w1_host.is_none() {
+            self.w1_host = Some(PinnedHostBuffer::zeroed(ctx, w1_b)?);
+        }
+        if self.w1_scale_host.is_none() {
+            self.w1_scale_host = Some(PinnedHostBuffer::zeroed(ctx, w1s_b)?);
+        }
+        if self.w2_host.is_none() {
+            self.w2_host = Some(PinnedHostBuffer::zeroed(ctx, w2_b)?);
+        }
+        if self.w2_scale_host.is_none() {
+            self.w2_scale_host = Some(PinnedHostBuffer::zeroed(ctx, w2s_b)?);
+        }
+        if self.w3_host.is_none() {
+            self.w3_host = Some(PinnedHostBuffer::zeroed(ctx, w3_b)?);
+        }
+        if self.w3_scale_host.is_none() {
+            self.w3_scale_host = Some(PinnedHostBuffer::zeroed(ctx, w3s_b)?);
+        }
+        Ok(())
+    }
+
+    /// Enqueues async H2D from the slot's 6 pinned weight staging buffers into
+    /// its device buffers. Callers must ensure staging is populated and keep
+    /// `self` alive until `self.weight_end` / `self.complete` synchronizes.
+    fn enqueue_weight_host_h2d_async(&mut self) -> Result<(), Box<dyn Error>> {
+        let w1_host = self.w1_host.as_ref().expect("weight host staging ensured");
+        let w1_scale_host = self
+            .w1_scale_host
+            .as_ref()
+            .expect("weight host staging ensured");
+        let w2_host = self.w2_host.as_ref().expect("weight host staging ensured");
+        let w2_scale_host = self
+            .w2_scale_host
+            .as_ref()
+            .expect("weight host staging ensured");
+        let w3_host = self.w3_host.as_ref().expect("weight host staging ensured");
+        let w3_scale_host = self
+            .w3_scale_host
+            .as_ref()
+            .expect("weight host staging ensured");
+        // SAFETY: pinned staging buffers live through the caller's stream sync.
+        unsafe {
+            self.w1_device
+                .copy_from_pinned_host_async(&self.stream, w1_host)?;
+            self.w1_scale_device
+                .copy_from_pinned_host_async(&self.stream, w1_scale_host)?;
+            self.w2_device
+                .copy_from_pinned_host_async(&self.stream, w2_host)?;
+            self.w2_scale_device
+                .copy_from_pinned_host_async(&self.stream, w2_scale_host)?;
+            self.w3_device
+                .copy_from_pinned_host_async(&self.stream, w3_host)?;
+            self.w3_scale_device
+                .copy_from_pinned_host_async(&self.stream, w3_scale_host)?;
+        }
+        Ok(())
     }
 
     /// Copies `weights` into this slot's existing pinned buffers and re-uploads
@@ -892,40 +1001,85 @@ impl<'a> ExpertSlot<'a> {
         &mut self,
         weights: &v4_expert::RoutedExpert,
     ) -> Result<(), Box<dyn Error>> {
-        self.w1_host.as_mut_slice().copy_from_slice(&weights.w1);
+        self.ensure_weight_host_staging()?;
+        self.w1_host
+            .as_mut()
+            .expect("ensured")
+            .as_mut_slice()
+            .copy_from_slice(&weights.w1);
         self.w1_scale_host
+            .as_mut()
+            .expect("ensured")
             .as_mut_slice()
             .copy_from_slice(&weights.w1_scale);
-        self.w2_host.as_mut_slice().copy_from_slice(&weights.w2);
+        self.w2_host
+            .as_mut()
+            .expect("ensured")
+            .as_mut_slice()
+            .copy_from_slice(&weights.w2);
         self.w2_scale_host
+            .as_mut()
+            .expect("ensured")
             .as_mut_slice()
             .copy_from_slice(&weights.w2_scale);
-        self.w3_host.as_mut_slice().copy_from_slice(&weights.w3);
+        self.w3_host
+            .as_mut()
+            .expect("ensured")
+            .as_mut_slice()
+            .copy_from_slice(&weights.w3);
         self.w3_scale_host
+            .as_mut()
+            .expect("ensured")
             .as_mut_slice()
             .copy_from_slice(&weights.w3_scale);
         self.weight_start.record(&self.stream)?;
-        // SAFETY: the pinned sources outlive the synchronized completion event
-        // below, same as in `new`. Overwriting the device weights is ordered
-        // after the previous expert's kernels because `execute_into`
-        // synchronizes its own completion event before returning.
-        unsafe {
-            self.w1_device
-                .copy_from_pinned_host_async(&self.stream, &self.w1_host)?;
-            self.w1_scale_device
-                .copy_from_pinned_host_async(&self.stream, &self.w1_scale_host)?;
-            self.w2_device
-                .copy_from_pinned_host_async(&self.stream, &self.w2_host)?;
-            self.w2_scale_device
-                .copy_from_pinned_host_async(&self.stream, &self.w2_scale_host)?;
-            self.w3_device
-                .copy_from_pinned_host_async(&self.stream, &self.w3_host)?;
-            self.w3_scale_device
-                .copy_from_pinned_host_async(&self.stream, &self.w3_scale_host)?;
-        }
+        self.enqueue_weight_host_h2d_async()?;
         self.weight_end.record(&self.stream)?;
         self.weight_end.synchronize()?;
         self.weight_h2d_ms = self.weight_start.elapsed_ms(&self.weight_end)? as f64;
+        Ok(())
+    }
+
+    fn upload_lane_async_to_targets(
+        stream: &CudaStream,
+        weight_start: &cuda_core::CudaEvent,
+        weight_end: &cuda_core::CudaEvent,
+        lane: &RoutedReadLane,
+        dst: [&mut DeviceBuffer<u8>; 6],
+        mismatch_err: &'static str,
+    ) -> Result<(), Box<dyn Error>> {
+        let expected = [
+            lane.w1_bytes,
+            lane.w1_scale_bytes,
+            lane.w2_bytes,
+            lane.w2_scale_bytes,
+            lane.w3_bytes,
+            lane.w3_scale_bytes,
+        ];
+        if dst.iter().zip(expected).any(|(buf, len)| buf.len() != len) {
+            return Err(mismatch_err.into());
+        }
+        weight_start.record(stream)?;
+        // SAFETY: `lane.weights_host` and `lane.scales_host` are pinned buffers
+        // laid out as w1||w2||w3 and s1||s2||s3; `dst` buffers are exclusively
+        // borrowed and callers keep `lane` alive until `self.complete` finishes.
+        unsafe {
+            let w_ptr = lane.weights_host.as_ptr();
+            let s_ptr = lane.scales_host.as_ptr();
+            let cu_stream = stream.cu_stream();
+            let srcs = [
+                w_ptr,
+                s_ptr,
+                w_ptr.add(lane.w1_bytes),
+                s_ptr.add(lane.w1_scale_bytes),
+                w_ptr.add(lane.w1_bytes + lane.w2_bytes),
+                s_ptr.add(lane.w1_scale_bytes + lane.w2_scale_bytes),
+            ];
+            for ((buf, src), bytes) in dst.into_iter().zip(srcs).zip(expected) {
+                cuda_core::memory::memcpy_htod_async(buf.cu_deviceptr(), src, bytes, cu_stream)?;
+            }
+        }
+        weight_end.record(stream)?;
         Ok(())
     }
 
@@ -936,62 +1090,21 @@ impl<'a> ExpertSlot<'a> {
         &mut self,
         lane: &RoutedReadLane,
     ) -> Result<(), Box<dyn Error>> {
-        if lane.w1_bytes != self.w1_device.len()
-            || lane.w1_scale_bytes != self.w1_scale_device.len()
-            || lane.w2_bytes != self.w2_device.len()
-            || lane.w2_scale_bytes != self.w2_scale_device.len()
-            || lane.w3_bytes != self.w3_device.len()
-            || lane.w3_scale_bytes != self.w3_scale_device.len()
-        {
-            return Err("pinned read lane does not match the execution slot geometry".into());
-        }
-        self.weight_start.record(&self.stream)?;
-        // SAFETY: `lane.weights_host` and `lane.scales_host` are pinned buffers
-        // laid out as w1||w2||w3 and s1||s2||s3; callers retain `lane` alive
-        // until after `self.complete` synchronizes (or is waited on the main stream).
-        unsafe {
-            let w_ptr = lane.weights_host.as_ptr();
-            let s_ptr = lane.scales_host.as_ptr();
-            let cu_stream = self.stream.cu_stream();
-            cuda_core::memory::memcpy_htod_async(
-                self.w1_device.cu_deviceptr(),
-                w_ptr,
-                lane.w1_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                self.w1_scale_device.cu_deviceptr(),
-                s_ptr,
-                lane.w1_scale_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                self.w2_device.cu_deviceptr(),
-                w_ptr.add(lane.w1_bytes),
-                lane.w2_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                self.w2_scale_device.cu_deviceptr(),
-                s_ptr.add(lane.w1_scale_bytes),
-                lane.w2_scale_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                self.w3_device.cu_deviceptr(),
-                w_ptr.add(lane.w1_bytes + lane.w2_bytes),
-                lane.w3_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                self.w3_scale_device.cu_deviceptr(),
-                s_ptr.add(lane.w1_scale_bytes + lane.w2_scale_bytes),
-                lane.w3_scale_bytes,
-                cu_stream,
-            )?;
-        }
-        self.weight_end.record(&self.stream)?;
-        Ok(())
+        Self::upload_lane_async_to_targets(
+            &self.stream,
+            &self.weight_start,
+            &self.weight_end,
+            lane,
+            [
+                &mut self.w1_device,
+                &mut self.w1_scale_device,
+                &mut self.w2_device,
+                &mut self.w2_scale_device,
+                &mut self.w3_device,
+                &mut self.w3_scale_device,
+            ],
+            "pinned read lane does not match the execution slot geometry",
+        )
     }
 
     /// Enqueues async H2D of a coalesced pinned read lane onto `self.stream`
@@ -1003,62 +1116,21 @@ impl<'a> ExpertSlot<'a> {
         lane: &RoutedReadLane,
         dst: &mut VramExpertWeightSlot,
     ) -> Result<(), Box<dyn Error>> {
-        if lane.w1_bytes != dst.w1.len()
-            || lane.w1_scale_bytes != dst.w1_scale.len()
-            || lane.w2_bytes != dst.w2.len()
-            || lane.w2_scale_bytes != dst.w2_scale.len()
-            || lane.w3_bytes != dst.w3.len()
-            || lane.w3_scale_bytes != dst.w3_scale.len()
-        {
-            return Err("pinned read lane does not match VRAM expert cache slot geometry".into());
-        }
-        self.weight_start.record(&self.stream)?;
-        // SAFETY: `lane.weights_host` and `lane.scales_host` are pinned buffers
-        // laid out as w1||w2||w3 and s1||s2||s3; `dst` is exclusively borrowed
-        // and callers keep `lane` alive until `self.complete` finishes.
-        unsafe {
-            let w_ptr = lane.weights_host.as_ptr();
-            let s_ptr = lane.scales_host.as_ptr();
-            let cu_stream = self.stream.cu_stream();
-            cuda_core::memory::memcpy_htod_async(
-                dst.w1.cu_deviceptr(),
-                w_ptr,
-                lane.w1_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                dst.w1_scale.cu_deviceptr(),
-                s_ptr,
-                lane.w1_scale_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                dst.w2.cu_deviceptr(),
-                w_ptr.add(lane.w1_bytes),
-                lane.w2_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                dst.w2_scale.cu_deviceptr(),
-                s_ptr.add(lane.w1_scale_bytes),
-                lane.w2_scale_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                dst.w3.cu_deviceptr(),
-                w_ptr.add(lane.w1_bytes + lane.w2_bytes),
-                lane.w3_bytes,
-                cu_stream,
-            )?;
-            cuda_core::memory::memcpy_htod_async(
-                dst.w3_scale.cu_deviceptr(),
-                s_ptr.add(lane.w1_scale_bytes + lane.w2_scale_bytes),
-                lane.w3_scale_bytes,
-                cu_stream,
-            )?;
-        }
-        self.weight_end.record(&self.stream)?;
-        Ok(())
+        Self::upload_lane_async_to_targets(
+            &self.stream,
+            &self.weight_start,
+            &self.weight_end,
+            lane,
+            [
+                &mut dst.w1,
+                &mut dst.w1_scale,
+                &mut dst.w2,
+                &mut dst.w2_scale,
+                &mut dst.w3,
+                &mut dst.w3_scale,
+            ],
+            "pinned read lane does not match VRAM expert cache slot geometry",
+        )
     }
 
     pub(crate) fn upload_lane(&mut self, lane: &RoutedReadLane) -> Result<(), Box<dyn Error>> {
@@ -1082,16 +1154,12 @@ impl<'a> ExpertSlot<'a> {
         module: &'a kernels::LoadedModule,
         stream: &std::sync::Arc<CudaStream>,
     ) -> Result<Self, Box<dyn Error>> {
-        let w1_bytes = spec.moe_intermediate * spec.hidden / 2;
-        let w1_scale_bytes = spec.moe_intermediate * spec.hidden / 32;
-        let w2_bytes = spec.hidden * spec.moe_intermediate / 2;
-        let w2_scale_bytes = spec.hidden * spec.moe_intermediate / 32;
-        let w1_host = PinnedHostBuffer::zeroed(context, w1_bytes)?;
-        let w1_scale_host = PinnedHostBuffer::zeroed(context, w1_scale_bytes)?;
-        let w2_host = PinnedHostBuffer::zeroed(context, w2_bytes)?;
-        let w2_scale_host = PinnedHostBuffer::zeroed(context, w2_scale_bytes)?;
-        let w3_host = PinnedHostBuffer::zeroed(context, w1_bytes)?;
-        let w3_scale_host = PinnedHostBuffer::zeroed(context, w1_scale_bytes)?;
+        let [w1_bytes, w1_scale_bytes, w2_bytes, w2_scale_bytes, w3_bytes, w3_scale_bytes] =
+            routed_lane_bytes(spec);
+        // Fast fan-out / VRAM-cache paths read through `RoutedReadLane` and never
+        // touch per-slot `w*_host` buffers; keeping them `None` avoids 12.75 MiB
+        // (76.5 MiB across 6 lanes) of unused page-locked host RAM. Legacy
+        // `load_range_execute_into` / `restage_weights` lazily allocate on demand.
         let input_host = PinnedHostBuffer::zeroed(context, spec.hidden)?;
         let output_host = PinnedHostBuffer::zeroed(context, spec.hidden)?;
         let input_device = unsafe { DeviceBuffer::uninitialized_async(stream, spec.hidden)? };
@@ -1099,8 +1167,8 @@ impl<'a> ExpertSlot<'a> {
         let w1_scale_device = unsafe { DeviceBuffer::uninitialized_async(stream, w1_scale_bytes)? };
         let w2_device = unsafe { DeviceBuffer::uninitialized_async(stream, w2_bytes)? };
         let w2_scale_device = unsafe { DeviceBuffer::uninitialized_async(stream, w2_scale_bytes)? };
-        let w3_device = unsafe { DeviceBuffer::uninitialized_async(stream, w1_bytes)? };
-        let w3_scale_device = unsafe { DeviceBuffer::uninitialized_async(stream, w1_scale_bytes)? };
+        let w3_device = unsafe { DeviceBuffer::uninitialized_async(stream, w3_bytes)? };
+        let w3_scale_device = unsafe { DeviceBuffer::uninitialized_async(stream, w3_scale_bytes)? };
         let fp4_accum_arm = flash_fp4_accum_arm(spec)?;
         let tilelang_ref = if fp4_accum_arm == FlashFp4AccumArm::TilelangRef {
             let model_dir = v4_model_dir_for(spec)?;
@@ -1154,12 +1222,12 @@ impl<'a> ExpertSlot<'a> {
             tilelang_ref,
             module,
             stream: stream.clone(),
-            w1_host,
-            w1_scale_host,
-            w2_host,
-            w2_scale_host,
-            w3_host,
-            w3_scale_host,
+            w1_host: None,
+            w1_scale_host: None,
+            w2_host: None,
+            w2_scale_host: None,
+            w3_host: None,
+            w3_scale_host: None,
             input_host,
             output_host,
             input_device,
@@ -1200,6 +1268,7 @@ impl<'a> ExpertSlot<'a> {
         profile_origin: Option<std::time::Instant>,
         profile_submit_ns: Option<u64>,
     ) -> Result<RoutedLaneExecution, Box<dyn Error>> {
+        self.ensure_weight_host_staging()?;
         let mut timeline = profile_origin.map(|origin| RoutedLaneTimeline {
             submit_ns: profile_submit_ns.unwrap_or_else(|| timeline_elapsed_ns(origin)),
             read_start_ns: timeline_elapsed_ns(origin),
@@ -1215,12 +1284,12 @@ impl<'a> ExpertSlot<'a> {
         plan.read_into(
             shard,
             [
-                self.w1_host.as_mut_slice(),
-                self.w1_scale_host.as_mut_slice(),
-                self.w2_host.as_mut_slice(),
-                self.w2_scale_host.as_mut_slice(),
-                self.w3_host.as_mut_slice(),
-                self.w3_scale_host.as_mut_slice(),
+                self.w1_host.as_mut().expect("ensured").as_mut_slice(),
+                self.w1_scale_host.as_mut().expect("ensured").as_mut_slice(),
+                self.w2_host.as_mut().expect("ensured").as_mut_slice(),
+                self.w2_scale_host.as_mut().expect("ensured").as_mut_slice(),
+                self.w3_host.as_mut().expect("ensured").as_mut_slice(),
+                self.w3_scale_host.as_mut().expect("ensured").as_mut_slice(),
             ],
         )?;
         let read_ns = u64::try_from(read_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1228,20 +1297,7 @@ impl<'a> ExpertSlot<'a> {
             timeline.read_end_ns = timeline_elapsed_ns(profile_origin.expect("timeline origin"));
         }
         self.weight_start.record(&self.stream)?;
-        unsafe {
-            self.w1_device
-                .copy_from_pinned_host_async(&self.stream, &self.w1_host)?;
-            self.w1_scale_device
-                .copy_from_pinned_host_async(&self.stream, &self.w1_scale_host)?;
-            self.w2_device
-                .copy_from_pinned_host_async(&self.stream, &self.w2_host)?;
-            self.w2_scale_device
-                .copy_from_pinned_host_async(&self.stream, &self.w2_scale_host)?;
-            self.w3_device
-                .copy_from_pinned_host_async(&self.stream, &self.w3_host)?;
-            self.w3_scale_device
-                .copy_from_pinned_host_async(&self.stream, &self.w3_scale_host)?;
-        }
+        self.enqueue_weight_host_h2d_async()?;
         if let Some(timeline) = timeline.as_mut() {
             timeline.h2d_enqueued_ns =
                 timeline_elapsed_ns(profile_origin.expect("timeline origin"));

@@ -172,9 +172,8 @@ pub(crate) fn v4_vram_expert_cache_slots() -> Option<usize> {
     )
 }
 
-/// Default per-layer speculative cross-layer prefetch cap for deep learned layers (`L11..42`).
-/// Shallow learned layers (`L3..10`) automatically tighten to `min(cap, 2)`.
-pub(crate) const DEFAULT_V4_PREFETCH_CAP: usize = 3;
+/// Default per-layer deterministic prefetch cap for `L0..2` hash layers (all 6 routed experts).
+pub(crate) const DEFAULT_V4_PREFETCH_CAP: usize = 6;
 
 pub(crate) fn parse_v4_cross_layer_prefetch(value: Option<&std::ffi::OsStr>) -> bool {
     let Some(raw) = value else {
@@ -186,6 +185,9 @@ pub(crate) fn parse_v4_cross_layer_prefetch(value: Option<&std::ffi::OsStr>) -> 
         || trimmed == "1"
         || trimmed.eq_ignore_ascii_case("true")
         || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("hash_only")
+        || trimmed.eq_ignore_ascii_case("hash-only")
+        || trimmed.eq_ignore_ascii_case("hash")
     {
         true
     } else if trimmed == "0"
@@ -195,16 +197,18 @@ pub(crate) fn parse_v4_cross_layer_prefetch(value: Option<&std::ffi::OsStr>) -> 
         false
     } else {
         eprintln!(
-            "warning: ignoring invalid COLIBRI_V4_CROSS_LAYER_PREFETCH={trimmed:?}, using default true"
+            "warning: ignoring invalid COLIBRI_V4_CROSS_LAYER_PREFETCH={trimmed:?}, using default hash_only"
         );
         true
     }
 }
 
-/// Reads `COLIBRI_V4_CROSS_LAYER_PREFETCH`, defaulting to `true`.
-/// Set to `0`/`false`/`off` to disable cross-layer speculative expert prefetch for A/B comparison.
+/// Reads `COLIBRI_V4_CROSS_LAYER_PREFETCH`, defaulting to enabled (`L0..2` deterministic `tid2eid`).
+/// Supports `1`/`true`/`on`/`hash_only` (enabled) and `0`/`false`/`off` (disabled).
 pub(crate) fn v4_cross_layer_prefetch() -> bool {
-    parse_v4_cross_layer_prefetch(std::env::var_os("COLIBRI_V4_CROSS_LAYER_PREFETCH").as_deref())
+    parse_v4_cross_layer_prefetch(
+        std::env::var_os("COLIBRI_V4_CROSS_LAYER_PREFETCH").as_deref(),
+    )
 }
 
 pub(crate) fn parse_v4_prefetch_cap(value: Option<&std::ffi::OsStr>) -> usize {
@@ -227,21 +231,20 @@ pub(crate) fn parse_v4_prefetch_cap(value: Option<&std::ffi::OsStr>) -> usize {
     }
 }
 
-/// Reads `COLIBRI_V4_PREFETCH_CAP`, defaulting to `3` (clamped to `0..=6`).
+/// Reads `COLIBRI_V4_PREFETCH_CAP`, defaulting to `6` (clamped to `0..=6`, applies to `L0..2`).
 pub(crate) fn v4_prefetch_cap() -> usize {
     parse_v4_prefetch_cap(std::env::var_os("COLIBRI_V4_PREFETCH_CAP").as_deref())
 }
 
-/// Effective prefetch expert count cap for `target_layer`:
-/// - `L0..2` (hash layers, 100% exact `tid2eid`): up to 6 missing experts (zero waste);
-/// - `L3..10` (shallow learned layers): tightened to `min(cap, 2)`;
-/// - `L11..42` (deeper learned layers): `min(cap, 6)` (default `3`).
+/// Effective deterministic prefetch expert count cap for `target_layer`:
+/// - `L0..2` (hash layers, 100% exact `tid2eid`): `cap.min(6)` (`0` disables prefetch);
+/// - `L3..42` (learned layers): `0`.
 pub(crate) fn prefetch_target_limit_for_layer(target_layer: usize, cap: usize) -> usize {
-    if target_layer < 3 {
-        6
-    } else if target_layer <= 10 {
-        cap.min(2)
-    } else {
-        cap.min(6)
-    }
+    if target_layer < 3 { cap.min(6) } else { 0 }
+}
+
+/// Enables per-lane CUDA event `elapsed_ms()` queries in the Flash B1 fast path
+/// only when profiling or serve phase logging is explicitly requested.
+pub(crate) fn flash_event_timing_enabled() -> bool {
+    bench_telemetry_enabled() || std::env::var_os("COLIBRI_V4_FLASH_SERVE_PHASE_JSONL").is_some()
 }

@@ -39,12 +39,7 @@ impl B2LayerDigest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct B2RequestResult {
-    pub(crate) layers: Vec<B2LayerDigest>,
-    pub(crate) output_digest: u64,
-}
-
+#[cfg(test)]
 pub(crate) fn parse_b2_generate_token_ids<const REQUESTS: usize>(
     value: &str,
     token_ids_env: &str,
@@ -107,28 +102,6 @@ pub(crate) fn validate_b2_generate_inputs_with_max_context<const REQUESTS: usize
         .map_err(|_| "row-set request count changed".into())
 }
 
-#[allow(dead_code)]
-pub(crate) fn validate_b2_generate_inputs<const REQUESTS: usize>(
-    prompts: &[Vec<i64>; REQUESTS],
-    greedy_steps: usize,
-) -> Result<[usize; REQUESTS], Box<dyn Error>> {
-    validate_b2_generate_inputs_with_max_context(prompts, greedy_steps, v4_max_context())
-}
-
-pub(crate) fn b2_generate_inputs_from_env<const REQUESTS: usize>(
-    token_ids_env: &str,
-) -> Result<([Vec<i64>; REQUESTS], usize, [usize; REQUESTS]), Box<dyn Error>> {
-    let prompts = parse_b2_generate_token_ids::<REQUESTS>(
-        &std::env::var(token_ids_env).map_err(|_| format!("set {token_ids_env}='<ids>;...'"))?,
-        token_ids_env,
-    )?;
-    let greedy_steps = std::env::var("COLIBRI_V4_GREEDY_STEPS")
-        .map_err(|_| "set COLIBRI_V4_GREEDY_STEPS for B2 generation")?
-        .parse::<usize>()?;
-    let forward_tokens = validate_b2_generate_inputs::<REQUESTS>(&prompts, greedy_steps)?;
-    Ok((prompts, greedy_steps, forward_tokens))
-}
-
 #[derive(Default)]
 pub(crate) struct B2Physical {
     pub(crate) fixed_source_bytes: usize,
@@ -169,8 +142,8 @@ pub(crate) struct FlashB1PhaseTiming {
     pub(crate) final_head_outer_ns: u64,
 }
 
-pub(crate) struct B2GenerateArm<const REQUESTS: usize> {
-    pub(crate) requests: [B2GenerateRequest; REQUESTS],
+pub(crate) struct B2GenerateArm {
+    pub(crate) request: B2GenerateRequest,
     pub(crate) physical: B2Physical,
     pub(crate) duration_ns: u64,
     pub(crate) peak_device_bytes: usize,
@@ -281,35 +254,7 @@ pub(crate) fn write_flash_parity_stop(
     Ok(path)
 }
 
-pub(crate) struct B2GenerateSummary<const REQUESTS: usize> {
-    pub(crate) requests: [serde_json::Value; REQUESTS],
-    pub(crate) physical: B2Physical,
-    pub(crate) duration_ns: u64,
-    pub(crate) peak_device_bytes: usize,
-}
-
-impl<const REQUESTS: usize> B2GenerateArm<REQUESTS> {
-    pub(crate) fn into_final_summary(self) -> B2GenerateSummary<REQUESTS> {
-        B2GenerateSummary {
-            requests: self
-                .requests
-                .map(|request| b2_generate_semantic_json(&request)),
-            physical: self.physical,
-            duration_ns: self.duration_ns,
-            peak_device_bytes: self.peak_device_bytes,
-        }
-    }
-}
-
-pub(crate) fn b4_greedy_a_duration_ns(
-    first_ns: u64,
-    second_ns: u64,
-) -> Result<u64, Box<dyn Error>> {
-    first_ns
-        .checked_add(second_ns)
-        .ok_or_else(|| "B4 greedy A duration overflow".into())
-}
-
+#[cfg(test)]
 pub(crate) fn b2_generate_active_indices<const REQUESTS: usize>(
     active: &[bool; REQUESTS],
 ) -> Vec<usize> {
@@ -343,21 +288,6 @@ pub(crate) fn b2_generate_request_json(
     })
 }
 
-pub(crate) fn b2_generate_semantic_json(state: &B2GenerateRequest) -> serde_json::Value {
-    serde_json::json!({
-        "prompt_ids": state.prompt_ids,
-        "emitted_token_ids": state.input_ids,
-        "generated_ids": state.generated_ids,
-        "stop_reason": state.stop_reason.map(b2_generate_stop_reason),
-        "tokens": state.tokens.iter().map(|token| serde_json::json!({
-            "token_position": token["token_position"], "input_id": token["input_id"],
-            "input_kind": token["input_kind"], "hidden_bf16_digest": token["hidden_bf16_digest"],
-            "ordered_layer_digest_sha256": token["ordered_layer_digest_sha256"],
-        })).collect::<Vec<_>>(),
-        "finals": state.finals,
-    })
-}
-
 pub(crate) fn b2_router_metadata_row<'a>(
     hash_router: bool,
     ids: &'a [i64],
@@ -383,42 +313,6 @@ pub(crate) fn b2_router_metadata_row<'a>(
 }
 
 impl B2Physical {
-    pub(crate) fn checked_add_assign(&mut self, other: B2Physical) -> Result<(), Box<dyn Error>> {
-        self.fixed_source_bytes = self
-            .fixed_source_bytes
-            .checked_add(other.fixed_source_bytes)
-            .ok_or("B2 fixed source byte overflow")?;
-        self.fixed_h2d_bytes = self
-            .fixed_h2d_bytes
-            .checked_add(other.fixed_h2d_bytes)
-            .ok_or("B2 fixed H2D byte overflow")?;
-        self.request_router_metadata_source_bytes = self
-            .request_router_metadata_source_bytes
-            .checked_add(other.request_router_metadata_source_bytes)
-            .ok_or("B2 router metadata source byte overflow")?;
-        self.request_router_metadata_h2d_bytes = self
-            .request_router_metadata_h2d_bytes
-            .checked_add(other.request_router_metadata_h2d_bytes)
-            .ok_or("B2 router metadata H2D byte overflow")?;
-        self.routed_source_bytes = self
-            .routed_source_bytes
-            .checked_add(other.routed_source_bytes)
-            .ok_or("B2 routed source byte overflow")?;
-        self.routed_h2d_bytes = self
-            .routed_h2d_bytes
-            .checked_add(other.routed_h2d_bytes)
-            .ok_or("B2 routed H2D byte overflow")?;
-        self.initial_state_source_bytes = self
-            .initial_state_source_bytes
-            .checked_add(other.initial_state_source_bytes)
-            .ok_or("B2 initial state source byte overflow")?;
-        self.final_head_source_bytes = self
-            .final_head_source_bytes
-            .checked_add(other.final_head_source_bytes)
-            .ok_or("B2 final head source byte overflow")?;
-        Ok(())
-    }
-
     pub(crate) fn record_initial_state_source_bytes(
         &mut self,
         bytes: usize,
@@ -465,13 +359,42 @@ impl B2Physical {
         Ok(())
     }
 
-    pub(crate) fn json(&self) -> serde_json::Value {
+    /// Computes true total physical NVMe routed-expert read bytes.
+    ///
+    /// `self.routed_source_bytes` counts all logical disk-sourced experts
+    /// consumed by the request (both direct miss-worker `pread`s and
+    /// background-prefetch hits). Adding wasted/canceled background prefetch
+    /// reads (`prefetch_physical_read_bytes - bytes_saved`) recovers exact
+    /// physical NVMe read bytes without double-counting prefetch hits.
+    pub(crate) fn total_physical_routed_read_bytes(
+        &self,
+        prefetch_delta: Option<ExpertPrefetchStats>,
+    ) -> u64 {
+        let logical = u64::try_from(self.routed_source_bytes).unwrap_or(u64::MAX);
+        let Some(delta) = prefetch_delta else {
+            return logical;
+        };
+        let hit_bytes = u64::try_from(delta.bytes_saved).unwrap_or(u64::MAX);
+        let wasted_prefetch_bytes = delta.physical_read_bytes.saturating_sub(hit_bytes);
+        logical.saturating_add(wasted_prefetch_bytes)
+    }
+
+    pub(crate) fn json_with_prefetch(
+        &self,
+        prefetch_delta: Option<ExpertPrefetchStats>,
+    ) -> serde_json::Value {
+        let prefetch_physical_read_bytes =
+            prefetch_delta.map_or(0, |delta| delta.physical_read_bytes);
+        let total_physical_routed_read_bytes =
+            self.total_physical_routed_read_bytes(prefetch_delta);
         serde_json::json!({
             "fixed_source_bytes": self.fixed_source_bytes,
             "fixed_h2d_bytes": self.fixed_h2d_bytes,
             "request_router_metadata_source_bytes": self.request_router_metadata_source_bytes,
             "request_router_metadata_h2d_bytes": self.request_router_metadata_h2d_bytes,
             "routed_source_bytes": self.routed_source_bytes,
+            "prefetch_physical_read_bytes": prefetch_physical_read_bytes,
+            "total_physical_routed_read_bytes": total_physical_routed_read_bytes,
             "routed_h2d_bytes": self.routed_h2d_bytes,
             "initial_state_source_bytes": self.initial_state_source_bytes,
             "final_head_source_bytes": self.final_head_source_bytes,
@@ -515,7 +438,8 @@ pub(crate) fn flash_b1_layer_phase_profile_json(
     outer_wall_ns: u64,
     fixed_prepare_ns: u64,
     fixed: &FixedLoadTelemetry,
-    wo_a_decode_sync_ns: u64,
+    // Async host launch wall for `launch_e4m3fn_to_bf16` (no host stream sync).
+    wo_a_decode_launch_ns: u64,
     stage: &LayerStageTelemetry,
     chunk_positions: usize,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
@@ -549,7 +473,7 @@ pub(crate) fn flash_b1_layer_phase_profile_json(
         .checked_add(stage.commit_ns)
         .ok_or("Flash B1 attention timing overflow")?;
     let attributed_ns = fixed_prepare_ns
-        .checked_add(wo_a_decode_sync_ns)
+        .checked_add(wo_a_decode_launch_ns)
         .and_then(|value| value.checked_add(attention_wall_ns))
         .and_then(|value| value.checked_add(stage.router_ns))
         .and_then(|value| value.checked_add(stage.shared_ns))
@@ -622,7 +546,9 @@ pub(crate) fn flash_b1_layer_phase_profile_json(
                     "worker_ready_before_consume": fixed.window_worker_ready,
                 },
             },
-            "wo_a_decode_gpu_sync": {"wall_ns": wo_a_decode_sync_ns},
+            // Legacy schema key preserved for phase readers; `launch_e4m3fn_to_bf16`
+            // is an asynchronous kernel launch on `stream` without host sync.
+            "wo_a_decode_gpu_sync": {"wall_ns": wo_a_decode_launch_ns, "async_launch_only": true},
             "attention": {"wall_ns": attention_wall_ns, "execution_ns": stage.attention_ns, "commit_ns": stage.commit_ns},
             "router": {"wall_ns": stage.router_ns},
             "shared": {
