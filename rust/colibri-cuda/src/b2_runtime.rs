@@ -725,8 +725,6 @@ pub(crate) fn step_b2_layer<'module>(
             flash_cublas,
             runtime,
             None,
-            None,
-            None,
             hash_ids,
             hidden,
             &[token_id],

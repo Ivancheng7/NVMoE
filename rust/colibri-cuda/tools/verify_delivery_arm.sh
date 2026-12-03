@@ -11,7 +11,8 @@
 # token 的差是顺序的差，不是改动的差。
 #
 # 判据（跑完看最后四段输出）：
-#   1. 四个钉死值 + 43 层 + block32 / canonical 两个臂，1 步跑逐项 OK。
+#   1. 四个钉死值 + 43 层 + fp4_accum=block32 + final_head（Stage 3 默认 gpu_bf16_resident，
+#      也兼容 canonical_cpu_streamed_bf16），1 步跑逐项 OK。
 #   2. 8 步两臂的 8 个 hidden digest、8 条 43 层摘要链、8 个 argmax 与参照逐项一致。
 #      **显存峰值允许不同**（槽位自己要占设备缓冲，那是代价不是数值）。
 #   3. 相位账：收益要出现在它该出现的相位上，而且两臂 `outer` 的差应约等于那个相位的差
@@ -47,6 +48,8 @@ CUBLAS=${COLIBRI_CUBLAS_EXACT_LIB:-/usr/local/cuda-12.8/targets/x86_64-linux/lib
 OUT_ROOT=${OUT_ROOT:-$CARGO_TARGET_DIR/bench-runs}
 OUT=$OUT_ROOT/ab-$LABEL-$TAG
 REF8=${REF8:-}
+BASELINE_IDENTITY=${BASELINE_IDENTITY:-}
+ARM_DELTA=${ARM_DELTA:-}
 mkdir -p "$OUT"
 exec > >(tee "$OUT/batch.log") 2>&1
 
@@ -68,6 +71,38 @@ if [ $status -ne 0 ]; then
 fi
 sha256sum "$BIN"
 
+env -u "$ARM" \
+  -u COLIBRI_V4_GREEDY_STEPS \
+  -u COLIBRI_V4_BENCH_TELEMETRY \
+  COLIBRI_V4_STREAM_READ_MODE=buffered \
+  COLIBRI_V4_FLASH_MHC_LINEAR_ARM=cublas \
+  COLIBRI_V4_FLASH_ROUTER_LINEAR_ARM=cublas \
+  COLIBRI_V4_FLASH_ROUTER_SCORE_ARM=libdevice \
+  COLIBRI_CUBLAS_EXACT_LIB="$CUBLAS" \
+  python3 "$Z/identity.py" capture \
+  --repo "$TREE" \
+  --binary "$BIN" \
+  --model-dir "$MODEL" \
+  --mode "delivery_arm" \
+  --label "$LABEL" \
+  --arm-var "$ARM" \
+  --order "$ORDER" \
+  --out "$OUT/identity.json" || exit $?
+if [[ -n "$BASELINE_IDENTITY" ]]; then
+  echo "################ identity drift check ################"
+  id_args=("$BASELINE_IDENTITY" "$OUT/identity.json")
+  if [[ -n "$ARM_DELTA" ]]; then
+    id_args+=(--arm-delta "$ARM_DELTA")
+  fi
+  python3 "$Z/identity.py" compare "${id_args[@]}"
+  id_rc=$?
+  if [ "$id_rc" -ne 0 ]; then
+    echo "VERDICT: FAIL delivery_arm identity_drift exit=$id_rc label=$LABEL arm=$ARM identity=$OUT/identity.json"
+    exit "$id_rc"
+  fi
+fi
+
+run_rc=0
 run() { # label steps telemetry [extra VAR=value ...]
   local label=$1 steps=$2 telemetry=$3
   shift 3
@@ -75,6 +110,7 @@ run() { # label steps telemetry [extra VAR=value ...]
   (
     cd "$TREE" || exit 1
     /usr/bin/time -v env \
+      -u "$ARM" \
       COLIBRI_V4_FLASH_BASE=1 \
       COLIBRI_V4_FLASH_TOKEN_IDS=0 \
       COLIBRI_V4_GREEDY_STEPS="$steps" \
@@ -89,8 +125,12 @@ run() { # label steps telemetry [extra VAR=value ...]
       "$@" \
       "$BIN" > "$OUT/$label.stdout" 2> "$OUT/$label.stderr"
   )
-  echo "exit=$?  $(grep -E 'Elapsed \(wall' "$OUT/$label.stderr" | head -1)"
+  local rc=$?
+  echo "exit=$rc  $(grep -E 'Elapsed \(wall' "$OUT/$label.stderr" | head -1)"
   grep -E 'Maximum resident' "$OUT/$label.stderr" | head -1
+  if [ "$rc" -ne 0 ] && [ "$run_rc" -eq 0 ]; then
+    run_rc=$rc
+  fi
 }
 
 if [ "$ORDER" = "off-first" ]; then
@@ -105,17 +145,28 @@ fi
 
 echo "################ 2/4 pinned values (1 step) ################"
 python3 "$Z/verify_baseline.py" "$OUT/1step-$LABEL-on.jsonl" | tail -12
+rc_base1=${PIPESTATUS[0]}
 
 echo "################ 3/4 bit-exact comparison ################"
 if [[ -n "$REF8" && -f "$REF8" ]]; then
   python3 "$Z/outputs_match.py" "$REF8" "$OUT/8step-$LABEL-on.jsonl" "$OUT/8step-$LABEL-off.jsonl"
+  rc_match=$?
 else
   python3 "$Z/outputs_match.py" "$OUT/8step-$LABEL-on.jsonl" "$OUT/8step-$LABEL-off.jsonl"
+  rc_match=$?
 fi
 python3 "$Z/verify_baseline.py" "$OUT/8step-$LABEL-on.jsonl" | tail -12
+rc_base8=${PIPESTATUS[0]}
 
 echo "################ 4/4 phase table: arm on vs off ################"
 python3 "$Z/attention_share.py" "$OUT/8step-$LABEL-on.jsonl" "$OUT/8step-$LABEL-off.jsonl"
 
 echo "################ result files ################"
 ls -l "$OUT"
+
+if [ "$run_rc" -eq 0 ] && [ "$rc_base1" -eq 0 ] && [ "$rc_match" -eq 0 ] && [ "$rc_base8" -eq 0 ]; then
+  echo "VERDICT: PASS delivery_arm label=$LABEL arm=$ARM order=$ORDER identity=$OUT/identity.json"
+else
+  echo "VERDICT: FAIL delivery_arm label=$LABEL arm=$ARM run_rc=$run_rc base1_rc=$rc_base1 match_rc=$rc_match base8_rc=$rc_base8 identity=$OUT/identity.json"
+  exit 1
+fi

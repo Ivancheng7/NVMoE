@@ -893,7 +893,10 @@ mod tests {
         assert_eq!(st.errors, 1, "panicked reader must record error count");
         assert_eq!(st.completed, 2);
         assert_eq!(st.hits, 0);
-        assert_eq!(st.wasted, 2, "Ready slots dropped by cancel_and_drain are wasted");
+        assert_eq!(
+            st.wasted, 2,
+            "Ready slots dropped by cancel_and_drain are wasted"
+        );
         assert_eq!(st.physical_read_bytes, (2 * EXPERT_BYTES) as u64);
 
         pool.submit_layer_prefetch(2, (), &[9], &cancel);

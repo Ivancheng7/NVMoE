@@ -26,7 +26,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-04-03
-          components: rust-src,rustc-dev,rustfmt,llvm-tools
+          components: rust-src,rustc-dev,rustfmt,clippy,llvm-tools
       - name: Install pinned cuda-oxide CLI
         run: >-
           cargo install --git https://github.com/NVlabs/cuda-oxide.git
@@ -38,6 +38,19 @@ jobs:
           cargo fmt --check
           RUSTC_WRAPPER="$PWD/rustc-human-wrapper.sh" cargo check --locked -p colibri-cuda --all-targets
           ./run-identified.sh --version
+      - name: Run pure-CPU Rust guardrails and chat template tests
+        working-directory: rust
+        run: >-
+          RUSTC_WRAPPER="$PWD/rustc-human-wrapper.sh"
+          cargo test --locked -p colibri-cuda --no-default-features --test v4_chat --test cpu_guardrails
+      # Keep default clippy::correctness hard gate without -D warnings while legacy style warnings remain.
+      - name: Run Rust clippy checks
+        working-directory: rust
+        run: >-
+          RUSTC_WRAPPER="$PWD/rustc-human-wrapper.sh"
+          cargo clippy --locked -p colibri-cuda --all-targets
+      - name: Run Python tooling and verifier unit tests
+        run: python3 -m unittest discover -s rust/colibri-cuda/tools -p 'test_*.py' -v
       - name: Check README evidence files
         run: |
           python3 docs/assets/readme/generate_sm120_figures.py --check

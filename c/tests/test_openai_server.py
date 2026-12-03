@@ -3,6 +3,7 @@ import json
 import math
 import os
 import socket
+import sys
 import tempfile
 import threading
 import unittest
@@ -10,6 +11,10 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from pathlib import Path
+
+C_DIR = str(Path(__file__).resolve().parent.parent)
+if C_DIR not in sys.path:
+    sys.path.insert(0, C_DIR)
 
 from openai_server import (APIError, APIHandler, APIServer, ClientCancelled,
                            DEFAULT_FIRST_TOKEN_TIMEOUT_S, END, GenerationScheduler,
@@ -21,13 +26,17 @@ from openai_server import (APIError, APIHandler, APIServer, ClientCancelled,
 class FakeEngine:
     def __init__(self):
         self.calls = []
+        self.next_stats = None
 
     def generate(self, prompt, maximum, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None):
         self.calls.append((prompt, maximum, temperature, top_p, cache_slot, grammar))
         on_text("Hé")
         on_text("llo")
-        return {"prompt_tokens": 7, "completion_tokens": 2, "length_limited": False}
+        stats = {"prompt_tokens": 7, "completion_tokens": 2, "length_limited": False}
+        if self.next_stats:
+            stats.update(self.next_stats)
+        return stats
 
 
 class BlockingEngine(FakeEngine):
@@ -127,6 +136,41 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(stats["stop_reason"], "max_new_tokens")
         self.assertEqual(stats["generated_ids"], [41, 42])
         self.assertEqual(APIHandler.usage(stats)["colibri"]["tokens_per_second"], 3.5)
+        self.assertEqual(APIHandler.usage(stats)["prompt_tokens_details"], {"cached_tokens": 0})
+
+    def test_reads_cached_tokens_and_clamps_usage_details(self):
+        stream = io.BytesIO(
+            b"ok" + END + b"STAT 2 3.5 44 1.2 12 0 120.5 8.25 eos ids=41,42 cached=9\n"
+        )
+        chunks = []
+        stats = read_engine_turn(stream, END, chunks.append)
+        self.assertEqual(stats["generated_ids"], [41, 42])
+        self.assertEqual(stats["cached_tokens"], 9)
+        usage = APIHandler.usage(stats)
+        self.assertEqual(usage["prompt_tokens"], 12)
+        self.assertEqual(usage["completion_tokens"], 2)
+        self.assertEqual(usage["total_tokens"], 14)
+        self.assertEqual(usage["prompt_tokens_details"], {"cached_tokens": 9})
+        self.assertEqual(usage["colibri"]["generated_ids"], [41, 42])
+        self.assertEqual(usage["colibri"]["tokens_per_second"], 3.5)
+
+        # Engine._stats uses the same parser, including cached= without ids=.
+        direct = Engine._stats("STAT 1 5.0 0 0 10 0 80.0 0.0 eos cached=4".split())
+        self.assertEqual(direct["cached_tokens"], 4)
+        self.assertEqual(APIHandler.usage(direct)["prompt_tokens_details"], {"cached_tokens": 4})
+
+        # Out-of-range or invalid cached_tokens values clamp safely into [0, prompt_tokens].
+        for raw, expected in ((999, 7), (-3, 0), (True, 0), ("5", 0), (None, 0)):
+            with self.subTest(raw=raw):
+                u = APIHandler.usage({
+                    "prompt_tokens": 7,
+                    "completion_tokens": 2,
+                    "cached_tokens": raw,
+                })
+                self.assertEqual(u["prompt_tokens_details"], {"cached_tokens": expected})
+
+        with self.assertRaisesRegex(RuntimeError, "cached token count"):
+            Engine._stats("STAT 1 5.0 0 0 10 0 80.0 0.0 eos cached=-1".split())
 
     def test_flash_request_passes_official_messages_json_and_forces_greedy(self):
         body, prompt = APIHandler.flash_request(
@@ -140,6 +184,80 @@ class ProtocolTest(unittest.TestCase):
             APIHandler.flash_request(
                 {"temperature": 0.1}, [{"role": "user", "content": "x"}]
             )
+
+    def test_flash_request_rejection_matrix(self):
+        valid_messages = [{"role": "user", "content": "hi"}]
+        cases = [
+            ("dspark_true", {"dspark": True}, valid_messages, "dspark", "unsupported_value"),
+            (
+                "tools_non_empty",
+                {"tools": [{"type": "function", "function": {"name": "f"}}]},
+                valid_messages,
+                "tools",
+                "unsupported_value",
+            ),
+            (
+                "functions_non_empty",
+                {"functions": [{"name": "f"}]},
+                valid_messages,
+                "functions",
+                "unsupported_value",
+            ),
+            (
+                "response_format_non_empty",
+                {"response_format": {"type": "json_object"}},
+                valid_messages,
+                "response_format",
+                "unsupported_value",
+            ),
+            (
+                "enable_thinking_true",
+                {"enable_thinking": True},
+                valid_messages,
+                "enable_thinking",
+                "unsupported_value",
+            ),
+            (
+                "reasoning_effort_high",
+                {"reasoning_effort": "high"},
+                valid_messages,
+                "reasoning_effort",
+                "unsupported_value",
+            ),
+            (
+                "temperature_bool_true",
+                {"temperature": True},
+                valid_messages,
+                "temperature",
+                "unsupported_value",
+            ),
+            (
+                "temperature_bool_false",
+                {"temperature": False},
+                valid_messages,
+                "temperature",
+                "unsupported_value",
+            ),
+            ("empty_messages", {}, [], "messages", None),
+            ("non_list_messages", {}, None, "messages", None),
+        ]
+        for name, body, messages, expected_param, expected_code in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(APIError) as caught:
+                    APIHandler.flash_request(body, messages)
+                self.assertEqual(caught.exception.status, 400)
+                self.assertEqual(caught.exception.param, expected_param)
+                self.assertEqual(caught.exception.code, expected_code)
+
+    def test_flash_serve_rejects_multiple_kv_slots_before_engine_start(self):
+        with patch("openai_server.APIServer") as api_server, \
+             patch("openai_server.Engine") as engine_cls, \
+             patch("openai_server.subprocess.Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "kv_slots=1"):
+                serve("/native/flash", engine="flash-engine", flash_base=True, kv_slots=2)
+        api_server.assert_not_called()
+        engine_cls.assert_not_called()
+        popen.assert_not_called()
 
     def test_flash_serve_child_needs_no_artifact_paths(self):
         captured = {}
@@ -591,11 +709,25 @@ class DispatcherTest(unittest.TestCase):
         self.assertEqual([frame.split()[0] for frame in process.writes], [b"SUBMIT", b"CANCEL"])
 
 
-class HTTPTest(unittest.TestCase):
+class _HTTPServerMixin:
+    MODEL_ID = "test-model"
+    API_KEY = "secret"
+    MAX_TOKENS = 16
+    KV_SLOTS = 2
+    FLASH_BASE = False
+
     @classmethod
     def setUpClass(cls):
         cls.engine = FakeEngine()
-        cls.server = APIServer(("127.0.0.1", 0),cls.engine,"test-model","secret",16,kv_slots=2)
+        cls.server = APIServer(
+            ("127.0.0.1", 0),
+            cls.engine,
+            cls.MODEL_ID,
+            cls.API_KEY,
+            cls.MAX_TOKENS,
+            kv_slots=cls.KV_SLOTS,
+            flash_base=cls.FLASH_BASE,
+        )
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.base = f"http://127.0.0.1:{cls.server.server_port}"
@@ -607,13 +739,17 @@ class HTTPTest(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join(timeout=2)
 
-    def request(self, path, body=None, key="secret"):
-        headers = {"Authorization": f"Bearer {key}"}
+    def request(self, path, body=None, key=None):
+        token = self.API_KEY if key is None else key
+        headers = {"Authorization": f"Bearer {token}"}
         data = None
         if body is not None:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         return urlopen(Request(self.base + path, data=data, headers=headers), timeout=2)
+
+
+class HTTPTest(_HTTPServerMixin, unittest.TestCase):
 
     def test_lists_models_and_checks_auth(self):
         with self.request("/v1/models") as response:
@@ -664,7 +800,12 @@ class HTTPTest(unittest.TestCase):
             queue_wait = response.headers.get("x-colibri-queue-wait-ms")
         self.assertEqual(body["object"], "chat.completion")
         self.assertEqual(body["choices"][0]["message"]["content"], "Héllo")
-        self.assertEqual(body["usage"], {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9})
+        self.assertEqual(body["usage"], {
+            "prompt_tokens": 7,
+            "completion_tokens": 2,
+            "total_tokens": 9,
+            "prompt_tokens_details": {"cached_tokens": 0},
+        })
         self.assertIsNotNone(queue_wait)
         self.assertIn("<|user|>Hi<|assistant|><think></think>", self.engine.calls[-1][0])
         self.assertEqual(self.engine.calls[-1][4], 1)
@@ -686,8 +827,71 @@ class HTTPTest(unittest.TestCase):
         self.assertIn('\"delta\":{\"role\":\"assistant\",\"content\":\"\"}', stream)
         self.assertIn('\"object\":\"chat.completion.chunk\"', stream)
         self.assertIn('\"content\":\"Hé\"', stream)
-        self.assertIn('\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}', stream)
+        self.assertIn(
+            '\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9,'
+            '\"prompt_tokens_details\":{\"cached_tokens\":0}}',
+            stream,
+        )
         self.assertTrue(stream.endswith("data: [DONE]\n\n"))
+
+    def test_cached_tokens_exposed_in_non_streaming_and_streaming_usage(self):
+        try:
+            self.engine.next_stats = {
+                "cached_tokens": 5,
+                "ttft_ms": 42.5,
+                "tokens_per_second": 3.2,
+                "generated_ids": [10, 11],
+            }
+            # Non-streaming /v1/chat/completions
+            with self.request("/v1/chat/completions", {
+                "model": "test-model", "messages": [{"role": "user", "content": "Hi"}],
+            }) as response:
+                chat_body = json.load(response)
+            self.assertEqual(chat_body["usage"]["prompt_tokens_details"], {"cached_tokens": 5})
+            self.assertEqual(chat_body["usage"]["colibri"]["ttft_ms"], 42.5)
+            self.assertEqual(chat_body["usage"]["colibri"]["generated_ids"], [10, 11])
+
+            # Non-streaming /v1/completions
+            with self.request("/v1/completions", {
+                "model": "test-model", "prompt": "Complete me", "temperature": 0,
+            }) as response:
+                cmpl_body = json.load(response)
+            self.assertEqual(cmpl_body["usage"]["prompt_tokens_details"], {"cached_tokens": 5})
+            self.assertEqual(cmpl_body["usage"]["colibri"]["tokens_per_second"], 3.2)
+
+            # Streaming SSE /v1/chat/completions final usage chunk
+            with self.request("/v1/chat/completions", {
+                "model": "test-model", "messages": [{"role": "user", "content": "Hi"}],
+                "stream": True, "stream_options": {"include_usage": True},
+            }) as response:
+                stream = response.read().decode()
+            usage_chunks = [
+                json.loads(line[6:])
+                for line in stream.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+                and json.loads(line[6:]).get("usage") is not None
+            ]
+            self.assertEqual(len(usage_chunks), 1)
+            self.assertEqual(usage_chunks[0]["usage"]["prompt_tokens_details"], {"cached_tokens": 5})
+            self.assertEqual(usage_chunks[0]["usage"]["colibri"]["generated_ids"], [10, 11])
+
+            # Streaming SSE /v1/completions final usage chunk with cached_tokens == 0
+            self.engine.next_stats = {"cached_tokens": 0}
+            with self.request("/v1/completions", {
+                "model": "test-model", "prompt": "Complete me",
+                "stream": True, "stream_options": {"include_usage": True},
+            }) as response:
+                cmpl_stream = response.read().decode()
+            cmpl_usage_chunks = [
+                json.loads(line[6:])
+                for line in cmpl_stream.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+                and json.loads(line[6:]).get("usage") is not None
+            ]
+            self.assertEqual(len(cmpl_usage_chunks), 1)
+            self.assertEqual(cmpl_usage_chunks[0]["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
+        finally:
+            self.engine.next_stats = None
 
     def test_legacy_completion(self):
         with self.request("/v1/completions", {
@@ -711,6 +915,126 @@ class HTTPTest(unittest.TestCase):
                 "stream": True, "stream_options": "usage",
             })
         self.assertEqual(caught.exception.code, 400)
+
+
+class FlashHTTPTest(_HTTPServerMixin, unittest.TestCase):
+    MODEL_ID = "flash-0731"
+    KV_SLOTS = 1
+    FLASH_BASE = True
+
+    def test_chat_completion_passes_raw_messages_json(self):
+        messages = [
+            {"role": "system", "content": "You are concise."},
+            {"role": "user", "content": "你好"},
+        ]
+        with self.request("/v1/chat/completions", {
+            "model": self.MODEL_ID,
+            "messages": messages,
+            "max_tokens": 4,
+        }) as response:
+            body = json.load(response)
+        self.assertEqual(body["object"], "chat.completion")
+        self.assertEqual(body["choices"][0]["message"]["content"], "Héllo")
+        prompt, maximum, temperature, top_p, cache_slot, grammar = self.engine.calls[-1]
+        self.assertEqual(prompt, json.dumps(messages, ensure_ascii=False, separators=(",", ":")))
+        self.assertEqual((maximum, temperature, top_p, cache_slot, grammar), (4, 0.0, 1.0, 0, None))
+
+    def test_streaming_chat_completion_passes_raw_messages_json(self):
+        messages = [{"role": "user", "content": "流式测试"}]
+        with self.request("/v1/chat/completions", {
+            "model": self.MODEL_ID,
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as response:
+            stream = response.read().decode()
+        self.assertIn('"delta":{"role":"assistant","content":""}', stream)
+        self.assertIn('"object":"chat.completion.chunk"', stream)
+        self.assertIn('"content":"Hé"', stream)
+        self.assertIn('"content":"llo"', stream)
+        self.assertIn(
+            '"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9,'
+            '"prompt_tokens_details":{"cached_tokens":0}}',
+            stream,
+        )
+        self.assertTrue(stream.endswith("data: [DONE]\n\n"))
+        prompt, _maximum, temperature, top_p, cache_slot, _grammar = self.engine.calls[-1]
+        self.assertEqual(prompt, json.dumps(messages, ensure_ascii=False, separators=(",", ":")))
+        self.assertEqual((temperature, top_p, cache_slot), (0.0, 1.0, 0))
+
+    def test_completions_wraps_prompt_as_single_user_message_json(self):
+        with self.request("/v1/completions", {
+            "model": self.MODEL_ID,
+            "prompt": "Complete me",
+            "max_tokens": 6,
+        }) as response:
+            body = json.load(response)
+        self.assertEqual(body["object"], "text_completion")
+        self.assertEqual(body["choices"][0]["text"], "Héllo")
+        prompt, maximum, temperature, top_p, cache_slot, grammar = self.engine.calls[-1]
+        self.assertEqual(prompt, '[{"role":"user","content":"Complete me"}]')
+        self.assertEqual((maximum, temperature, top_p, cache_slot, grammar), (6, 0.0, 1.0, 0, None))
+
+    def test_anthropic_messages_forwards_translated_messages_json(self):
+        with self.request("/v1/messages", {
+            "model": self.MODEL_ID,
+            "system": "Be brief",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+            "max_tokens": 8,
+        }) as response:
+            body = json.load(response)
+        self.assertEqual(body["type"], "message")
+        self.assertEqual(body["role"], "assistant")
+        self.assertEqual(body["model"], self.MODEL_ID)
+        self.assertEqual(body["content"], [{"type": "text", "text": "Héllo"}])
+        self.assertEqual(body["stop_reason"], "end_turn")
+        self.assertEqual(body["usage"], {"input_tokens": 7, "output_tokens": 2})
+        prompt, maximum, temperature, top_p, cache_slot, grammar = self.engine.calls[-1]
+        self.assertEqual(
+            prompt,
+            '[{"role":"system","content":"Be brief"},{"role":"user","content":"Hi"}]',
+        )
+        self.assertEqual((maximum, temperature, top_p, cache_slot, grammar), (8, 0.0, 1.0, 0, None))
+
+    def test_engine_context_exceeded_maps_to_http_400(self):
+        def respond(process, frame):
+            request_id = frame.split()[1]
+            process.stdout.feed(b"ERROR " + request_id + b" CONTEXT_EXCEEDED 8321 4094\n")
+
+        process = FakeProcess(respond)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("flash-engine", "model", kv_slots=1)
+        previous_engine = self.server.engine
+        self.server.engine = engine
+        try:
+            with self.assertRaises(HTTPError) as caught:
+                self.request("/v1/chat/completions", {
+                    "model": self.MODEL_ID,
+                    "messages": [{"role": "user", "content": "too long"}],
+                })
+            with caught.exception as err:
+                payload = json.loads(err.read().decode())
+            self.assertEqual(caught.exception.code, 400)
+            self.assertEqual(payload["error"]["code"], "context_length_exceeded")
+            self.assertEqual(payload["error"]["param"], "messages")
+            self.assertIn("4094", payload["error"]["message"])
+            self.assertIn("8321", payload["error"]["message"])
+
+            with self.assertRaises(HTTPError) as anthropic_caught:
+                self.request("/v1/messages", {
+                    "model": self.MODEL_ID,
+                    "messages": [{"role": "user", "content": "too long"}],
+                    "max_tokens": 8,
+                })
+            with anthropic_caught.exception as err:
+                anthropic_payload = json.loads(err.read().decode())
+            self.assertEqual(anthropic_caught.exception.code, 400)
+            self.assertEqual(anthropic_payload["type"], "error")
+            self.assertEqual(anthropic_payload["error"]["type"], "invalid_request_error")
+            self.assertIn("4094", anthropic_payload["error"]["message"])
+        finally:
+            self.server.engine = previous_engine
+            engine.close()
 
 
 class StaticServingTest(unittest.TestCase):

@@ -104,7 +104,6 @@ pub(crate) enum FlashRouterScoreArm {
 pub(crate) enum FlashFp4AccumArm {
     Current,
     Block32,
-    TilelangRef,
     Fp8Mma,
 }
 
@@ -113,13 +112,12 @@ impl FlashFp4AccumArm {
         match self {
             Self::Current => "current",
             Self::Block32 => "block32",
-            Self::TilelangRef => "tilelang_ref",
             Self::Fp8Mma => "fp8_mma",
         }
     }
 
     pub(crate) const fn uses_raw_fp8(self) -> bool {
-        matches!(self, Self::Block32 | Self::TilelangRef | Self::Fp8Mma)
+        matches!(self, Self::Block32 | Self::Fp8Mma)
     }
 }
 
@@ -132,16 +130,16 @@ pub(crate) fn flash_fp4_accum_arm_for(
     }
     match value {
         // sm_120 business baseline: keep the raw-FP8/block32 path as the
-        // reproducible default.  The WMMA and cached TileLang paths remain
-        // explicit experiments until they have stable target-GPU evidence.
+        // reproducible default. The WMMA path remains an explicit opt-in
+        // experiment until it has stable target-GPU evidence.
         None => Ok(FlashFp4AccumArm::Block32),
         Some(value) if value == "current" => Ok(FlashFp4AccumArm::Current),
         Some(value) if value == "block32" => Ok(FlashFp4AccumArm::Block32),
-        Some(value) if value == "tilelang_ref" => Ok(FlashFp4AccumArm::TilelangRef),
         Some(value) if value == "fp8_mma" => Ok(FlashFp4AccumArm::Fp8Mma),
-        Some(_) => {
-            Err("COLIBRI_V4_FLASH_FP4_ACCUM_ARM must be current, block32, tilelang_ref, or fp8_mma for Flash-0731".into())
-        }
+        Some(_) => Err(
+            "COLIBRI_V4_FLASH_FP4_ACCUM_ARM must be current, block32, or fp8_mma for Flash-0731"
+                .into(),
+        ),
     }
 }
 

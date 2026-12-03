@@ -25,8 +25,12 @@ ARM=${ARM:-COLIBRI_V4_FLASH_ROUTED_FANOUT}
 LABEL=${LABEL:-fanout}
 TOOLS=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$TOOLS/../../.." && pwd)
+Z=${VERIFY_DIR:-$TOOLS/verify}
 TREE=${TREE:-$REPO_ROOT}
 BRANCH=${BRANCH:-main}
+ARMS=${ARMS:-"off on"}
+BASELINE_IDENTITY=${BASELINE_IDENTITY:-}
+ARM_DELTA=${ARM_DELTA:-}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$TREE/rust/target}
 BIN=$CARGO_TARGET_DIR/release/colibri-cuda
 MODEL=${COLIBRI_DSV4_MODEL_DIR:?set COLIBRI_DSV4_MODEL_DIR to the Flash-0731 checkpoint on ext4}
@@ -59,12 +63,37 @@ if [ $status -ne 0 ]; then
 fi
 sha256sum "$BIN"
 
+env -u "$ARM" COLIBRI_CUBLAS_EXACT_LIB="$CUBLAS" python3 "$Z/identity.py" capture \
+  --repo "$TREE" \
+  --binary "$BIN" \
+  --model-dir "$MODEL" \
+  --mode "serve_arm" \
+  --label "$LABEL" \
+  --arm-var "$ARM" \
+  --arms "$ARMS" \
+  --rounds "$ROUNDS" \
+  --out "$OUT/identity.json" || exit $?
+if [[ -n "$BASELINE_IDENTITY" ]]; then
+  echo "################ identity drift check ################"
+  id_args=("$BASELINE_IDENTITY" "$OUT/identity.json")
+  if [[ -n "$ARM_DELTA" ]]; then
+    id_args+=(--arm-delta "$ARM_DELTA")
+  fi
+  python3 "$Z/identity.py" compare "${id_args[@]}"
+  id_rc=$?
+  if [ "$id_rc" -ne 0 ]; then
+    echo "VERDICT: FAIL serve_arm identity_drift exit=$id_rc label=$LABEL arm=$ARM identity=$OUT/identity.json"
+    exit "$id_rc"
+  fi
+fi
+
+serve_rc=0
 serve_arm() { # name value
   local name=$1 value=$2
   echo "################ serve $name  $ARM=$value  $(date +%H:%M:%S) ################"
   if [ "$value" = "default" ]; then
     # No arm variable at all: this is the shipping default face.
-    env COLIBRI_V4_FLASH_SERVE_PHASE_JSONL="$OUT/serve-$name-phase.jsonl" \
+    env -u "$ARM" COLIBRI_V4_FLASH_SERVE_PHASE_JSONL="$OUT/serve-$name-phase.jsonl" \
       python3 "$TOOLS/flash_serve_client.py" \
         --binary "$BIN" \
         --model-dir "$MODEL" \
@@ -82,15 +111,20 @@ serve_arm() { # name value
         --max-tokens 8 --repeat 1 \
         > "$OUT/serve-$name.log" 2>&1
   fi
-  echo "exit=$?  $(date +%H:%M:%S)"
+  local rc=$?
+  echo "exit=$rc  $(date +%H:%M:%S)"
   grep -E "^stats" "$OUT/serve-$name.log" | head -1 | cut -c1-220
+  if [ "$rc" -ne 0 ] && [ "$serve_rc" -eq 0 ]; then
+    serve_rc=$rc
+  fi
 }
 
 # `ARMS` picks which arms each round runs; `default` means "do not set the arm
 # variable at all", which is how the shipping default face gets measured.
-ARMS=${ARMS:-"off on"}
+expected_runs=0
 for i in $(seq 1 "$ROUNDS"); do
   for arm in $ARMS; do
+    expected_runs=$((expected_runs + 1))
     case "$arm" in
       off) serve_arm off-r$i 0 ;;
       on) serve_arm on-r$i 1 ;;
@@ -101,7 +135,22 @@ for i in $(seq 1 "$ROUNDS"); do
 done
 
 echo "################ 2/3 id strings and steady per arm ################"
-python3 "$TOOLS/serve_arm_sum.py" "$OUT"
+sum_out=$(python3 "$TOOLS/serve_arm_sum.py" "$OUT")
+sum_rc=$?
+printf '%s\n' "$sum_out"
 
 echo "################ result files ################"
 ls -l "$OUT"
+
+ids_identical=0
+if [ "$expected_runs" -gt 0 ] \
+  && ! printf '%s\n' "$sum_out" | grep -q '(no stats line)' \
+  && printf '%s\n' "$sum_out" | grep -qE "^id strings: IDENTICAL across ${expected_runs} runs$"; then
+  ids_identical=1
+fi
+if [ "$serve_rc" -eq 0 ] && [ "$sum_rc" -eq 0 ] && [ "$ids_identical" -eq 1 ]; then
+  echo "VERDICT: PASS serve_arm label=$LABEL arm=$ARM rounds=$ROUNDS identity=$OUT/identity.json"
+else
+  echo "VERDICT: FAIL serve_arm label=$LABEL arm=$ARM serve_rc=$serve_rc sum_rc=$sum_rc ids_identical=$ids_identical identity=$OUT/identity.json"
+  exit 1
+fi

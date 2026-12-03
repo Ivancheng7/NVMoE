@@ -139,17 +139,27 @@ pub fn write_done(
     itl_ms: f64,
     stop_reason: &str,
     generated_ids: &[i64],
+    cached_tokens: usize,
 ) -> Result<(), Box<dyn Error>> {
     let generated_ids = generated_ids
         .iter()
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    writeln!(
-        writer,
-        "DONE {request_id} STAT {completion_tokens} {tokens_per_second:.6} 0 0 {prompt_tokens} {} {ttft_ms:.3} {itl_ms:.3} {stop_reason} ids={generated_ids}",
-        usize::from(length_limited)
-    )?;
+    let cached_tokens = cached_tokens.min(prompt_tokens);
+    if cached_tokens > 0 {
+        writeln!(
+            writer,
+            "DONE {request_id} STAT {completion_tokens} {tokens_per_second:.6} 0 0 {prompt_tokens} {} {ttft_ms:.3} {itl_ms:.3} {stop_reason} ids={generated_ids} cached={cached_tokens}",
+            usize::from(length_limited)
+        )?;
+    } else {
+        writeln!(
+            writer,
+            "DONE {request_id} STAT {completion_tokens} {tokens_per_second:.6} 0 0 {prompt_tokens} {} {ttft_ms:.3} {itl_ms:.3} {stop_reason} ids={generated_ids}",
+            usize::from(length_limited)
+        )?;
+    }
     writer.flush()?;
     Ok(())
 }
@@ -184,10 +194,42 @@ mod tests {
         let mut output = Vec::new();
         write_ready(&mut output).unwrap();
         write_data(&mut output, "2", "好".as_bytes()).unwrap();
-        write_done(&mut output, "2", 1, 2.5, 9, false, 400.0, 0.0, "eos", &[42]).unwrap();
+        write_done(
+            &mut output,
+            "2",
+            1,
+            2.5,
+            9,
+            false,
+            400.0,
+            0.0,
+            "eos",
+            &[42],
+            0,
+        )
+        .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "\u{1}\u{1}READY\u{1}\u{1}\nSTAT 0 0 0 0\nDATA 2 3\n好\nDONE 2 STAT 1 2.500000 0 0 9 0 400.000 0.000 eos ids=42\n"
+        );
+        let mut cached_out = Vec::new();
+        write_done(
+            &mut cached_out,
+            "3",
+            2,
+            4.0,
+            9,
+            false,
+            120.0,
+            12.5,
+            "eos",
+            &[42, 43],
+            6,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(cached_out).unwrap(),
+            "DONE 3 STAT 2 4.000000 0 0 9 0 120.000 12.500 eos ids=42,43 cached=6\n"
         );
     }
 

@@ -1,5 +1,73 @@
 use super::*;
 
+pub(crate) struct FlashExpertTrace {
+    pub(crate) input_fp8: Vec<u8>,
+    pub(crate) input_scale: Vec<u8>,
+    pub(crate) w1: Vec<u16>,
+    pub(crate) w3: Vec<u16>,
+    pub(crate) swiglu: Vec<u16>,
+    pub(crate) w2_input_fp8: Vec<u8>,
+    pub(crate) w2_input_scale: Vec<u8>,
+    pub(crate) output: Vec<u16>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RoutedLaneTimeline {
+    pub(crate) submit_ns: u64,
+    pub(crate) read_start_ns: u64,
+    pub(crate) read_end_ns: u64,
+    pub(crate) h2d_enqueued_ns: u64,
+    pub(crate) kernel_enqueued_ns: u64,
+    pub(crate) d2h_enqueued_ns: u64,
+    pub(crate) complete_ns: u64,
+    pub(crate) h2d_event_ns: u64,
+    pub(crate) kernel_event_ns: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct RoutedQd4Timeline {
+    pub(crate) lanes: [Option<RoutedLaneTimeline>; v4_router::V4_TOPK],
+    pub(crate) canonical_reduction_start_ns: u64,
+    pub(crate) canonical_reduction_end_ns: u64,
+}
+
+impl RoutedQd4Timeline {
+    pub(crate) fn as_json(&self) -> serde_json::Value {
+        let lanes = self
+            .lanes
+            .iter()
+            .map(|lane| {
+                lane.as_ref().map(|lane| {
+                    serde_json::json!({
+                        "submit_ns": lane.submit_ns,
+                        "read": {"start_ns": lane.read_start_ns, "end_ns": lane.read_end_ns},
+                        "h2d_enqueued_ns": lane.h2d_enqueued_ns,
+                        "kernel_enqueued_ns": lane.kernel_enqueued_ns,
+                        "d2h_enqueued_ns": lane.d2h_enqueued_ns,
+                        "complete_ns": lane.complete_ns,
+                        "h2d_event_ns": lane.h2d_event_ns,
+                        "kernel_event_ns": lane.kernel_event_ns,
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "lanes": lanes,
+            "canonical_reduction": {
+                "start_ns": self.canonical_reduction_start_ns,
+                "end_ns": self.canonical_reduction_end_ns,
+            },
+        })
+    }
+}
+
+pub(crate) struct RoutedLaneExecution {
+    pub(crate) read_ns: u64,
+    pub(crate) h2d_ns: u64,
+    pub(crate) kernel_ns: u64,
+    pub(crate) timeline: Option<RoutedLaneTimeline>,
+}
+
 #[derive(Default)]
 pub(crate) struct RouterTelemetry {
     pub(crate) alloc_h2d_sync_ns: u64,

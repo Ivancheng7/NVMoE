@@ -270,59 +270,6 @@ pub(crate) fn launch_v4_fp4_matvec_mma(
     Ok(())
 }
 
-pub(crate) fn launch_v4_fp4_tilelang_ref(
-    reference: &v4_tilelang_ref::TilelangFp4Reference,
-    stream: &CudaStream,
-    input: &DeviceBuffer<u8>,
-    input_scales: &DeviceBuffer<u8>,
-    packed: &DeviceBuffer<u8>,
-    scales: &DeviceBuffer<u8>,
-    output: &mut DeviceBuffer<u16>,
-    rows: usize,
-    out_features: usize,
-    in_features: usize,
-) -> Result<(), Box<dyn Error>> {
-    if rows == 0
-        || rows > v4_expert::V4_MAX_EXPERT_ROWS
-        || input.len() != rows * in_features
-        || input_scales.len() != rows * in_features / v4_state::FP8_BLOCK
-        || packed.len() != out_features * in_features / 2
-        || scales.len() != out_features * in_features / 32
-        || output.len() != rows * out_features
-    {
-        return Err("TileLang reference buffers disagree with the locked expert layout".into());
-    }
-    let kernel = reference.for_dimensions(out_features, in_features)?;
-    let (block_x, block_y, block_z) = kernel.block();
-    let mut input_ptr = input.cu_deviceptr();
-    let mut packed_ptr = packed.cu_deviceptr();
-    let mut output_ptr = output.cu_deviceptr();
-    let mut input_scales_ptr = input_scales.cu_deviceptr();
-    let mut scales_ptr = scales.cu_deviceptr();
-    let mut rows_u32 = u32::try_from(rows)?;
-    let mut arguments = [
-        (&mut input_ptr as *mut _) as *mut std::ffi::c_void,
-        (&mut packed_ptr as *mut _) as *mut std::ffi::c_void,
-        (&mut output_ptr as *mut _) as *mut std::ffi::c_void,
-        (&mut input_scales_ptr as *mut _) as *mut std::ffi::c_void,
-        (&mut scales_ptr as *mut _) as *mut std::ffi::c_void,
-        (&mut rows_u32 as *mut _) as *mut std::ffi::c_void,
-    ];
-    // SAFETY: `v4_tilelang_ref` has already validated the exact raw ABI and
-    // PTX identity. These six local values remain alive through submission.
-    unsafe {
-        cuda_core::launch_kernel_on_stream(
-            kernel.function(),
-            (kernel.grid_x(), kernel.grid_y_for_rows(rows)?, 1),
-            (block_x, block_y, block_z),
-            kernel.dynamic_shared_bytes(),
-            stream,
-            &mut arguments,
-        )
-    }?;
-    Ok(())
-}
-
 pub(crate) fn launch_v4_swiglu_route(
     module: &kernels::LoadedModule,
     stream: &CudaStream,

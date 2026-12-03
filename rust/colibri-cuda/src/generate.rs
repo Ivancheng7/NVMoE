@@ -744,12 +744,8 @@ fn warmup_flash_serve_resident<'module>(
         .flatten()
         .map(|entry| entry.raw.resident_bytes)
         .sum();
-    let resident_budget_bytes = flash_b1_resident_budget_bytes_with_existing(
-        spec,
-        1,
-        resident_bytes,
-        vram_headroom_bytes,
-    )?;
+    let resident_budget_bytes =
+        flash_b1_resident_budget_bytes_with_existing(spec, 1, resident_bytes, vram_headroom_bytes)?;
     if resident_budget_bytes > resident_bytes {
         let host_cache = std::sync::Arc::new(std::sync::Mutex::new(
             fixed_host_cache::FixedHostCache::from_env(spec.layers)?,
@@ -1261,9 +1257,7 @@ fn apply_prefix_kv_cache_lookup(
                 .device_model_kv
                 .as_ref()
                 .is_some_and(|dkv| dkv.matches_resident_prefix(&hit.token_ids, &cached_persistent));
-        if !gpu_kv_prefix_reused
-            && let Some(dkv) = res.device_model_kv.as_mut()
-        {
+        if !gpu_kv_prefix_reused && let Some(dkv) = res.device_model_kv.as_mut() {
             dkv.reset();
         }
         request.persistent = cached_persistent;
@@ -1610,21 +1604,23 @@ pub(crate) fn run_v4_b2_generate_arm<'module>(
             // forces a clean reset on the next request.
             dkv.mark_dirty();
         }
-        let chunk = b2_prompt_chunk_span(flash_b1_prompt_chunk, MAX_BATCHED_PREFILL_CHUNK, &request);
+        let chunk =
+            b2_prompt_chunk_span(flash_b1_prompt_chunk, MAX_BATCHED_PREFILL_CHUNK, &request);
         if parity_stop_after_layer.is_some() && chunk != 1 {
             return Err("Flash parity stop requires one position per layer pass".into());
         }
-        let token_ids = (0..chunk)
-            .map(|offset| {
-                let absolute = request
-                    .position
-                    .checked_add(offset)
-                    .ok_or("B2 token position overflow")?;
-                request.input_ids.get(absolute).copied().ok_or_else(|| {
-                    "B2 request has no input token at its active position".into()
+        let token_ids =
+            (0..chunk)
+                .map(|offset| {
+                    let absolute = request
+                        .position
+                        .checked_add(offset)
+                        .ok_or("B2 token position overflow")?;
+                    request.input_ids.get(absolute).copied().ok_or_else(|| {
+                        "B2 request has no input token at its active position".into()
+                    })
                 })
-            })
-            .collect::<Result<Vec<i64>, Box<dyn Error>>>()?;
+                .collect::<Result<Vec<i64>, Box<dyn Error>>>()?;
         let mut hidden_rows: Vec<Vec<u16>> = Vec::with_capacity(chunk);
         for &token_id in &token_ids {
             let (hidden, initial_state_source_bytes) =
@@ -1716,7 +1712,9 @@ pub(crate) fn run_v4_b2_generate_arm<'module>(
                     let prefetched =
                         flash_b1_prefetch_worker_result(layer, scheduled_layer, prefetched)?;
                     if prefetched.layer != layer {
-                        return Err("Flash B1 fixed prefetch worker returned the wrong layer".into());
+                        return Err(
+                            "Flash B1 fixed prefetch worker returned the wrong layer".into()
+                        );
                     }
                     let window_worker_ns = prefetched
                         .worker_end_ns
@@ -1861,13 +1859,12 @@ pub(crate) fn run_v4_b2_generate_arm<'module>(
                 if let Some(vram_cache) = cleanup.res.vram_expert_cache.as_mut() {
                     let effective_resident_layers =
                         resident_layer_count + usize::from(!from_resident && will_be_resident);
-                    let effective_resident_bytes = resident_bytes.saturating_add(
-                        if !from_resident && will_be_resident {
+                    let effective_resident_bytes =
+                        resident_bytes.saturating_add(if !from_resident && will_be_resident {
                             layer_guard.loaded().raw.resident_bytes
                         } else {
                             0
-                        },
-                    );
+                        });
                     let reserve = compute_vram_cache_reserve(
                         spec,
                         resident_enabled,
@@ -1902,7 +1899,11 @@ pub(crate) fn run_v4_b2_generate_arm<'module>(
                         &mut request.persistent,
                         cleanup.res.compressor_scratch.as_mut(),
                         routed_slot_scratch,
-                        cleanup.res.attention_device_scratch.as_mut().expect("checked"),
+                        cleanup
+                            .res
+                            .attention_device_scratch
+                            .as_mut()
+                            .expect("checked"),
                         cleanup
                             .res
                             .device_model_kv
@@ -1947,7 +1948,11 @@ pub(crate) fn run_v4_b2_generate_arm<'module>(
                         &mut request.persistent,
                         cleanup.res.compressor_scratch.as_mut(),
                         routed_slot_scratch,
-                        cleanup.res.attention_device_scratch.as_mut().expect("checked"),
+                        cleanup
+                            .res
+                            .attention_device_scratch
+                            .as_mut()
+                            .expect("checked"),
                         cleanup
                             .res
                             .device_model_kv
@@ -2090,7 +2095,8 @@ pub(crate) fn run_v4_b2_generate_arm<'module>(
             } else {
                 "generated"
             };
-            let ordered_layer_digest_sha256 = B2LayerDigest::ordered_chain_sha256(&digests[offset])?;
+            let ordered_layer_digest_sha256 =
+                B2LayerDigest::ordered_chain_sha256(&digests[offset])?;
             request.hidden = std::mem::take(&mut hidden_rows[offset]);
             request.tokens.push(serde_json::json!({
                 "token_position": request.position,
@@ -2498,8 +2504,8 @@ pub(crate) fn run_real_v4_flash_serve(
     } else {
         FIXED_SWAP_RESERVE_BYTES
     };
-    let unallocated_reserve = batched_ffn_remaining_reserve_bytes(spec, None, true)
-        .saturating_add(fixed_swap_reserve);
+    let unallocated_reserve =
+        batched_ffn_remaining_reserve_bytes(spec, None, true).saturating_add(fixed_swap_reserve);
     let live_vram_budget = vram_budget
         .refresh_available_for_expert_cache(device_available_bytes()?, unallocated_reserve);
     flash_resources.init_vram_expert_cache(context, spec, &live_vram_budget, unallocated_reserve);
@@ -2684,6 +2690,7 @@ pub(crate) fn run_real_v4_flash_serve(
                 }
                 Ok(())
             };
+        let prefix_skipped_before = flash_resources.prefix_cache.skipped_tokens_total();
         let serve_vram_stats_before = flash_resources
             .vram_expert_cache
             .as_ref()
@@ -2796,11 +2803,14 @@ pub(crate) fn run_real_v4_flash_serve(
             serve_prefetch_delta,
         );
         let serve_prefetch_mode = flash_resources.prefetch_mode_name();
+        let cached_prompt_tokens = flash_resources
+            .prefix_cache
+            .skipped_tokens_total()
+            .saturating_sub(prefix_skipped_before)
+            .min(prompt_ids.len());
         if phase_sink.is_enabled() {
-            let phase_profile = flash_b1_request_phase_profile_json(
-                &arm.request.flash_b1_phase,
-                arm.duration_ns,
-            )?;
+            let phase_profile =
+                flash_b1_request_phase_profile_json(&arm.request.flash_b1_phase, arm.duration_ns)?;
             phase_sink.record(&serde_json::json!({
                 "event": "serve_request",
                 "schema": "colibri-deepseek-v4-flash-0731-base-v1",
@@ -2821,6 +2831,7 @@ pub(crate) fn run_real_v4_flash_serve(
                     "used_bytes": flash_resources.prefix_cache.used_bytes(),
                     "max_bytes": flash_resources.prefix_cache.max_bytes(),
                     "hits": flash_resources.prefix_cache.hits(),
+                    "cached_prompt_tokens": cached_prompt_tokens,
                     "skipped_tokens_total": flash_resources.prefix_cache.skipped_tokens_total(),
                 },
                 "vram_expert_cache": serve_vram_cache_json,
@@ -2842,6 +2853,7 @@ pub(crate) fn run_real_v4_flash_serve(
             itl_ms,
             b2_generate_stop_reason(stop),
             &request.generated_ids,
+            cached_prompt_tokens,
         )?;
     }
 }

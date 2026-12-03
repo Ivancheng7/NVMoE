@@ -257,7 +257,6 @@ fn flash_router_cublas_arm_is_flash_scoped_and_opt_in() {
 #[test]
 fn flash_fp4_accum_arms_are_flash_scoped_with_reproducible_default() {
     let block32 = std::ffi::OsStr::new("block32");
-    let tilelang_ref = std::ffi::OsStr::new("tilelang_ref");
     let fp8_mma = std::ffi::OsStr::new("fp8_mma");
     assert_eq!(
         flash_fp4_accum_arm_for(&v4_spec::FLASH_0731, None).unwrap(),
@@ -272,20 +271,19 @@ fn flash_fp4_accum_arms_are_flash_scoped_with_reproducible_default() {
         FlashFp4AccumArm::Current
     );
     assert_eq!(
-        flash_fp4_accum_arm_for(&v4_spec::FLASH_0731, Some(tilelang_ref)).unwrap(),
-        FlashFp4AccumArm::TilelangRef
-    );
-    assert_eq!(
-        flash_fp4_accum_arm_for(&v4_spec::PRO, Some(tilelang_ref)).unwrap(),
-        FlashFp4AccumArm::Current
-    );
-    assert_eq!(
         flash_fp4_accum_arm_for(&v4_spec::FLASH_0731, Some(fp8_mma)).unwrap(),
         FlashFp4AccumArm::Fp8Mma
     );
     assert_eq!(
         flash_fp4_accum_arm_for(&v4_spec::PRO, Some(fp8_mma)).unwrap(),
         FlashFp4AccumArm::Current
+    );
+    assert!(
+        flash_fp4_accum_arm_for(
+            &v4_spec::FLASH_0731,
+            Some(std::ffi::OsStr::new("tilelang_ref"))
+        )
+        .is_err()
     );
     assert!(
         flash_fp4_accum_arm_for(&v4_spec::FLASH_0731, Some(std::ffi::OsStr::new("other"))).is_err()
@@ -1475,22 +1473,6 @@ fn b2_row_set_keeps_router_metadata_request_local_and_conserves_ledgers() {
 }
 
 #[test]
-fn qd4_stationary_gate_schedule_and_f32_audit_are_strict() {
-    let schedule = (0..4)
-        .flat_map(|pair| {
-            if qd4_stationary_control_first(pair) {
-                ['A', 'B']
-            } else {
-                ['B', 'A']
-            }
-        })
-        .collect::<String>();
-    assert_eq!(schedule, "ABBABAAB");
-    assert!(qd4_gate_f32_bits_equal(&[0.0, f32::NAN], &[0.0, f32::NAN]));
-    assert!(!qd4_gate_f32_bits_equal(&[0.0], &[-0.0]));
-}
-
-#[test]
 fn greedy_id_schedule_stops_on_eos_or_max_new_tokens() {
     assert_eq!(greedy_forward_tokens(1, 0).unwrap(), 1);
     assert_eq!(greedy_forward_tokens(1, 1).unwrap(), 1);
@@ -1968,77 +1950,6 @@ fn device_attention_h2d_accounting_uses_constructed_rope_lut_bytes() {
 }
 
 #[test]
-fn stationary_qd4_is_exclusive_and_has_a_fixed_lane_reserve() {
-    assert_eq!(qd4_lane_count(false), 0);
-    assert_eq!(qd4_lane_count(true), V4_QD4_LANES);
-    assert!(validate_qd4_lane_reserve(V4_QD4_PINNED_HOST_BYTES, V4_QD4_DEVICE_BYTES).is_ok());
-    assert!(validate_qd4_lane_reserve(V4_QD4_PINNED_HOST_BYTES - 1, V4_QD4_DEVICE_BYTES).is_err());
-    assert!(validate_qd4_lane_reserve(V4_QD4_PINNED_HOST_BYTES, V4_QD4_DEVICE_BYTES - 1).is_err());
-    assert_eq!(qd4_expected_routed_loads(61, 5).unwrap(), 1_830);
-    assert_eq!(
-        qd4_expected_routed_loads(61, greedy_forward_tokens(5, 3).unwrap()).unwrap(),
-        2_562
-    );
-}
-
-#[test]
-fn qd4_immutable_cache_reserve_is_exact_and_bounded() {
-    assert_eq!(V4_QD4_IMMUTABLE_EXPERT_CACHE_SLOTS, 32);
-    assert_eq!(
-        V4_QD4_IMMUTABLE_EXPERT_CACHE_HOST_BYTES,
-        V4_QD4_IMMUTABLE_EXPERT_CACHE_SLOTS
-            * (v4_expert::V4_ROUTED_EXPERT_BYTES
-                + v4_expert::V4_HIDDEN * std::mem::size_of::<u16>()
-                + v4_expert::V4_HIDDEN * std::mem::size_of::<f32>())
-    );
-    assert!(V4_QD4_IMMUTABLE_EXPERT_CACHE_DEVICE_BYTES > V4_QD4_IMMUTABLE_EXPERT_CACHE_HOST_BYTES);
-}
-
-#[test]
-fn qd4_immutable_cache_five_row_plan_is_request_scoped_and_canonical() {
-    let routes = [
-        [0_u16, 1, 2, 3, 4, 5],
-        [6, 7, 8, 9, 10, 11],
-        [12, 13, 14, 15, 16, 17],
-        [18, 19, 20, 21, 22, 23],
-        [24, 25, 26, 27, 28, 29],
-    ];
-    let revision = v4_state::REVISION;
-    let layer = 3_usize;
-    let plan = routes
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|&expert| (revision, layer, expert))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let union = plan.iter().flatten().copied().collect::<BTreeSet<_>>();
-
-    assert_eq!(union.len(), 5 * v4_router::V4_TOPK);
-    assert!(union.len() <= V4_QD4_IMMUTABLE_EXPERT_CACHE_SLOTS);
-    assert_eq!(
-        plan.iter()
-            .map(|row| row.iter().map(|key| key.2).collect::<Vec<_>>())
-            .collect::<Vec<_>>(),
-        routes.iter().map(|row| row.to_vec()).collect::<Vec<_>>()
-    );
-    assert_ne!(plan[0][0], (revision, layer + 1, routes[0][0]));
-    assert_ne!(plan[0][0], ("other-revision", layer, routes[0][0]));
-}
-
-#[test]
-fn generic_qd4_immutable_cache_accounting_mixes_prefill_hits_and_decode_loads() {
-    let prefill_route_executions = qd4_expected_routed_loads(61, 5).unwrap();
-    let cached_prefill_source_loads = 61 * v4_router::V4_TOPK;
-    let cached_prefill_hits = prefill_route_executions - cached_prefill_source_loads;
-    let decode_source_loads = 122 * v4_router::V4_TOPK;
-
-    assert_eq!(cached_prefill_source_loads + cached_prefill_hits, 1_830);
-    assert_eq!(cached_prefill_source_loads + decode_source_loads, 1_098);
-}
-
-#[test]
 fn flash_b1_prefetch_schedule_loads_each_future_layer_once_in_order() {
     let scheduled = (0..4)
         .map(|layer| flash_b1_prefetch_next_layer(layer, 4).unwrap())
@@ -2415,67 +2326,6 @@ fn source_identity_rechecks_manifest_and_sources() {
     assert!(validate_source_identity(&identity, &manifest, &binary).is_err());
     assert!(validate_source_identity("missing", &manifest, &binary).is_err());
     std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn routed_qd4_lane_budget_is_exact() {
-    assert_eq!(
-        v4_expert::V4_ROUTED_EXPERT_BYTES,
-        3 * 11_010_048 + 3 * 688_128
-    );
-    assert_eq!(4 * v4_expert::V4_ROUTED_EXPERT_BYTES, 140_378_112);
-}
-
-#[test]
-fn qd4_supervisor_reaps_six_jobs_and_propagates_error_and_panic() {
-    let completed = run_supervised_qd4_batches(
-        vec![(); 4],
-        1,
-        std::time::Duration::from_millis(100),
-        None,
-        |_| Ok(()),
-        |_, _, job| Ok(job.route_slot),
-        |_, batch| {
-            let mut slots = batch.completions;
-            slots.sort_unstable();
-            Ok(slots)
-        },
-    )
-    .unwrap();
-    assert_eq!(completed, [vec![0, 1, 2, 3, 4, 5]]);
-
-    let error = run_supervised_qd4_batches(
-        vec![(); 4],
-        1,
-        std::time::Duration::from_millis(100),
-        None,
-        |_| Ok(()),
-        |_, _, job| {
-            if job.route_slot == 2 {
-                Err("injected lane error".into())
-            } else {
-                Ok(job.route_slot)
-            }
-        },
-        |_, _| Ok(()),
-    )
-    .unwrap_err();
-    assert!(error.contains("injected lane error"));
-
-    let panic = run_supervised_qd4_batches(
-        vec![(); 4],
-        1,
-        std::time::Duration::from_millis(20),
-        None,
-        |_| Ok(()),
-        |_, _, job| {
-            assert_ne!(job.route_slot, 2, "injected lane panic");
-            Ok(job.route_slot)
-        },
-        |_, _| Ok(()),
-    )
-    .unwrap_err();
-    assert!(panic.contains("panicked"));
 }
 
 #[test]
@@ -5562,24 +5412,24 @@ fn module_c_p2_mhc_sinkhorn_block_parallel_matches_scalar_bit_exact() {
 fn p0_incremental_token_decoder_multibyte_utf8_emoji_and_o1_window() {
     // Byte-level BPE style mock tokenizer where tokens map to raw UTF-8 byte fragments.
     let vocab: Vec<&[u8]> = vec![
-        b"Hello",             // 0
-        b" ",                 // 1
-        b"world",             // 2
-        b"!",                 // 3
-        &[0xE4],              // 4: byte 1/3 of '你' (E4 BD A0)
-        &[0xBD, 0xA0],        // 5: bytes 2..3 of '你'
-        &[0xE5, 0xA5],        // 6: bytes 1..2 of '好' (E5 A5 BD)
-        &[0xBD],              // 7: byte 3/3 of '好'
-        &[0xE4, 0xB8, 0x96],  // 8: full '世'
-        &[0xE7],              // 9: byte 1/3 of '界' (E7 95 8C)
-        &[0x95],              // 10: byte 2/3 of '界'
-        &[0x8C],              // 11: byte 3/3 of '界'
-        &[0xF0, 0x9F],        // 12: bytes 1..2 of '🚀' (F0 9F 9A 80)
-        &[0x9A],              // 13: byte 3/4 of '🚀'
-        &[0x80, 0xF0],        // 14: byte 4/4 of '🚀' + byte 1/4 of '🎉' (F0 9F 8E 89)
-        &[0x9F, 0x8E],        // 15: bytes 2..3 of '🎉'
-        &[0x89],              // 16: byte 4/4 of '🎉'
-        &[0xFF],              // 17: stray invalid UTF-8 byte
+        b"Hello",            // 0
+        b" ",                // 1
+        b"world",            // 2
+        b"!",                // 3
+        &[0xE4],             // 4: byte 1/3 of '你' (E4 BD A0)
+        &[0xBD, 0xA0],       // 5: bytes 2..3 of '你'
+        &[0xE5, 0xA5],       // 6: bytes 1..2 of '好' (E5 A5 BD)
+        &[0xBD],             // 7: byte 3/3 of '好'
+        &[0xE4, 0xB8, 0x96], // 8: full '世'
+        &[0xE7],             // 9: byte 1/3 of '界' (E7 95 8C)
+        &[0x95],             // 10: byte 2/3 of '界'
+        &[0x8C],             // 11: byte 3/3 of '界'
+        &[0xF0, 0x9F],       // 12: bytes 1..2 of '🚀' (F0 9F 9A 80)
+        &[0x9A],             // 13: byte 3/4 of '🚀'
+        &[0x80, 0xF0],       // 14: byte 4/4 of '🚀' + byte 1/4 of '🎉' (F0 9F 8E 89)
+        &[0x9F, 0x8E],       // 15: bytes 2..3 of '🎉'
+        &[0x89],             // 16: byte 4/4 of '🎉'
+        &[0xFF],             // 17: stray invalid UTF-8 byte
     ];
     let decode_bytes = |ids: &[i64]| -> Result<String, &'static str> {
         let mut raw = Vec::new();
@@ -5806,4 +5656,2207 @@ fn p0_honest_physical_nvme_routed_read_accounting() {
         physical.total_physical_routed_read_bytes(None),
         (4 * expert_bytes) as u64
     );
+}
+
+// =========================================================================
+// P0 Guardrails: 5-Class Adversarial Numerical Inputs + PAGE_POISON Slot Tests
+// =========================================================================
+
+const PAGE_POISON_F32: f32 = 100.0;
+const PAGE_POISON_BF16: u16 = 0x42c8; // exact BF16 encoding of +100.0f32
+
+#[derive(Clone, Copy, Debug)]
+enum AdversarialClass {
+    NearMax,
+    NearZero,
+    MixedScale,
+    AllZeros,
+    AllSame,
+}
+
+impl AdversarialClass {
+    const ALL: [Self; 5] = [
+        Self::NearMax,
+        Self::NearZero,
+        Self::MixedScale,
+        Self::AllZeros,
+        Self::AllSame,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::NearMax => "near_max",
+            Self::NearZero => "near_zero",
+            Self::MixedScale => "mixed_scale",
+            Self::AllZeros => "all_zeros",
+            Self::AllSame => "all_same",
+        }
+    }
+}
+
+fn adversarial_base_unit(seed: u64, index: usize) -> f32 {
+    let mut x = seed.wrapping_add((index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ 0xbf58_476d_1ce4_e5b9;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    // Map deterministically into [-1.0, 1.0] avoiding exact 0 so scaling is non-trivial.
+    let bucket = ((x % 250) as i32) - 125;
+    let nonzero = if bucket == 0 { 1 } else { bucket };
+    (nonzero as f32) / 125.0_f32
+}
+
+fn adversarial_value_f32(class: AdversarialClass, near_max_scale: f32, seed: u64, i: usize) -> f32 {
+    let base = adversarial_base_unit(seed, i);
+    match class {
+        AdversarialClass::NearMax => base * near_max_scale,
+        AdversarialClass::NearZero => base * 1e-6_f32,
+        AdversarialClass::MixedScale => {
+            let scale = if (i ^ (i >> 3) ^ (seed as usize)) & 1 == 0 {
+                1e3_f32
+            } else {
+                1e-3_f32
+            };
+            base * scale
+        }
+        AdversarialClass::AllZeros => 0.0_f32,
+        AdversarialClass::AllSame => 0.5_f32,
+    }
+}
+
+fn adversarial_vec_f32(
+    class: AdversarialClass,
+    len: usize,
+    near_max_scale: f32,
+    seed: u64,
+) -> Vec<f32> {
+    (0..len)
+        .map(|i| adversarial_value_f32(class, near_max_scale, seed, i))
+        .collect()
+}
+
+fn adversarial_vec_bf16(
+    class: AdversarialClass,
+    len: usize,
+    near_max_scale: f32,
+    seed: u64,
+) -> Vec<u16> {
+    (0..len)
+        .map(|i| v4_router::f32_to_bf16_rne(adversarial_value_f32(class, near_max_scale, seed, i)))
+        .collect()
+}
+
+fn bf16_ulp_distance(left: u16, right: u16) -> u16 {
+    let ordered = |bits: u16| -> u16 {
+        let mag = bits & 0x7fff;
+        if (bits & 0x8000) == 0 {
+            0x8000_u16.wrapping_add(mag)
+        } else {
+            0x8000_u16.wrapping_sub(mag)
+        }
+    };
+    ordered(left).abs_diff(ordered(right))
+}
+
+fn ref_decode_e8m0fnu(bits: u8) -> f32 {
+    match bits {
+        0 => f32::from_bits(1 << 22),
+        255 => f32::NAN,
+        exponent => f32::from_bits((exponent as u32) << 23),
+    }
+}
+
+fn ref_decode_fp4_nibble(nibble: u8) -> f32 {
+    const LUT: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+    LUT[(nibble & 0x0f) as usize]
+}
+
+fn ref_fp4_block32_row(
+    fp8_row: &[u8],
+    act_scales_row: &[u8],
+    packed_weights: &[u8],
+    w_scales: &[u8],
+    in_features: usize,
+    out_features: usize,
+) -> Vec<u16> {
+    let act_blocks = in_features / 128;
+    let mut out = vec![0_u16; out_features];
+    for output_row in 0..out_features {
+        let packed_row = output_row * (in_features / 2);
+        let scale_row = output_row * (in_features / 32);
+        let mut acc = 0.0_f32;
+        for act_block in 0..act_blocks {
+            let act_scale = ref_decode_e8m0fnu(act_scales_row[act_block]);
+            for sub in 0..4_usize {
+                // Match the 8-lane butterfly tree in `reduce_fp4_block32_x4`:
+                // 8 lanes own 4 contiguous elements each; xor 4/2/1 then (p0+p2)+(p1+p3).
+                let mut lanes = [[0.0_f32; 4]; 8];
+                for lane in 0..8_usize {
+                    let col_base = act_block * 128 + sub * 32 + lane * 4;
+                    let pk_base = packed_row + act_block * 64 + sub * 16 + lane * 2;
+                    let b0 = packed_weights[pk_base];
+                    let b1 = packed_weights[pk_base + 1];
+                    let ws = [
+                        ref_decode_fp4_nibble(b0 & 0x0f),
+                        ref_decode_fp4_nibble(b0 >> 4),
+                        ref_decode_fp4_nibble(b1 & 0x0f),
+                        ref_decode_fp4_nibble(b1 >> 4),
+                    ];
+                    for c in 0..4_usize {
+                        lanes[lane][c] = ref_decode_e4m3fn(fp8_row[col_base + c]) * ws[c];
+                    }
+                }
+                let mut p = [0.0_f32; 4];
+                for c in 0..4_usize {
+                    let a0 = lanes[0][c] + lanes[4][c];
+                    let a1 = lanes[1][c] + lanes[5][c];
+                    let a2 = lanes[2][c] + lanes[6][c];
+                    let a3 = lanes[3][c] + lanes[7][c];
+                    p[c] = (a0 + a2) + (a1 + a3);
+                }
+                let block_dot = (p[0] + p[2]) + (p[1] + p[3]);
+                let w_scale = ref_decode_e8m0fnu(w_scales[scale_row + act_block * 4 + sub]);
+                acc += block_dot * act_scale * w_scale;
+            }
+        }
+        out[output_row] = v4_router::f32_to_bf16_rne(acc);
+    }
+    out
+}
+
+fn ref_mhc_sinkhorn_row(
+    input: &[u16],
+    mixes: &[f32],
+    hc_scale: &[f32],
+    hc_base: &[f32],
+    h: usize,
+) -> ([f32; 4], [f32; 4], [f32; 16], Vec<u16>) {
+    const EPS: f32 = 1e-6;
+    let mut pre = [0.0_f32; 4];
+    let mut post = [0.0_f32; 4];
+    for i in 0..4 {
+        pre[i] = 1.0 / (1.0 + libm::expf(-(mixes[i] * hc_scale[0] + hc_base[i]))) + EPS;
+        post[i] = 2.0 / (1.0 + libm::expf(-(mixes[4 + i] * hc_scale[1] + hc_base[4 + i])));
+    }
+    let mut comb = [0.0_f32; 16];
+    for i in 0..4 {
+        let mut max = f32::NEG_INFINITY;
+        for j in 0..4 {
+            let v = mixes[8 + i * 4 + j] * hc_scale[2] + hc_base[8 + i * 4 + j];
+            comb[i * 4 + j] = v;
+            max = max.max(v);
+        }
+        let mut vals = [0.0_f32; 4];
+        for j in 0..4 {
+            let e = libm::expf(comb[i * 4 + j] - max);
+            comb[i * 4 + j] = e;
+            vals[j] = e;
+        }
+        let sum = tilelang_sum4!(vals[0], vals[1], vals[2], vals[3]);
+        for j in 0..4 {
+            comb[i * 4 + j] = comb[i * 4 + j] / sum + EPS;
+        }
+    }
+    for step in 0..20 {
+        for j in 0..4 {
+            let sum = tilelang_sum4!(comb[j], comb[4 + j], comb[8 + j], comb[12 + j]);
+            for i in 0..4 {
+                comb[i * 4 + j] /= sum + EPS;
+            }
+        }
+        if step != 19 {
+            for i in 0..4 {
+                let sum = tilelang_sum4!(
+                    comb[i * 4],
+                    comb[i * 4 + 1],
+                    comb[i * 4 + 2],
+                    comb[i * 4 + 3]
+                );
+                for j in 0..4 {
+                    comb[i * 4 + j] /= sum + EPS;
+                }
+            }
+        }
+    }
+    let mut collapsed = vec![0_u16; h];
+    for col in 0..h {
+        let lanes = [
+            input[col],
+            input[h + col],
+            input[2 * h + col],
+            input[3 * h + col],
+        ];
+        let (_, _, _, val) = flash_hc_serial_sum4(pre, lanes);
+        collapsed[col] = v4_router::f32_to_bf16_rne(val);
+    }
+    (pre, post, comb, collapsed)
+}
+
+#[test]
+fn p0_adversarial_fp4_block32_five_classes() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+
+    let in_features = 256_usize;
+    let out_features = 32_usize;
+    let act_blocks = in_features / 128;
+    let active_rows = 5_usize; // crosses 4-row tile + 1-row tail
+    let cap_rows = 8_usize; // trailing rows 5..8 will hold PAGE_POISON
+
+    let packed: Vec<u8> = (0..out_features * in_features / 2)
+        .map(|i| ((i.wrapping_mul(73).wrapping_add(19)) & 0xff) as u8)
+        .collect();
+    let w_scales: Vec<u8> = (0..out_features * in_features / 32)
+        .map(|i| 122 + (i % 9) as u8) // 2^-5 .. 2^3, keeps 1e30 activations finite in FP32/BF16
+        .collect();
+    let packed_dev = DeviceBuffer::from_host(&stream, &packed).unwrap();
+    let w_scales_dev = DeviceBuffer::from_host(&stream, &w_scales).unwrap();
+
+    for class in AdversarialClass::ALL {
+        // Use 1e30 for near_max (matching autokernel Stage 3 for BF16); with w_scale <= 8,
+        // outputs stay strictly finite in BF16 (~1e33 < 3.39e38).
+        let input_active = adversarial_vec_bf16(
+            class,
+            active_rows * in_features,
+            1e30_f32,
+            0x101 ^ (class as u64),
+        );
+        let in_dev = DeviceBuffer::from_host(&stream, &input_active).unwrap();
+        let mut fp8_dev = DeviceBuffer::<u8>::zeroed(&stream, input_active.len()).unwrap();
+        let mut sc_dev = DeviceBuffer::<u8>::zeroed(&stream, active_rows * act_blocks).unwrap();
+        launch_v4_activation_quantize_raw(&module, &stream, &in_dev, &mut fp8_dev, &mut sc_dev)
+            .unwrap();
+        let fp8_host = fp8_dev.to_host_vec(&stream).unwrap();
+        let sc_host = sc_dev.to_host_vec(&stream).unwrap();
+
+        // Activation quantizer must never emit E4M3FN NaN (0x7f/0xff) or E8M0 NaN (0xff).
+        assert!(
+            fp8_host.iter().all(|&b| (b & 0x7f) != 0x7f),
+            "fp4 quantizer emitted E4M3FN NaN on class={}",
+            class.name()
+        );
+        assert!(
+            sc_host.iter().all(|&s| s != 0xff),
+            "fp4 quantizer emitted E8M0 NaN scale on class={}",
+            class.name()
+        );
+
+        // Single-row GPU truth + CPU reference comparison.
+        let mut single_all = Vec::with_capacity(active_rows * out_features);
+        for row in 0..active_rows {
+            let row_fp8 = &fp8_host[row * in_features..(row + 1) * in_features];
+            let row_sc = &sc_host[row * act_blocks..(row + 1) * act_blocks];
+            let cpu_ref = ref_fp4_block32_row(
+                row_fp8,
+                row_sc,
+                &packed,
+                &w_scales,
+                in_features,
+                out_features,
+            );
+            let r_fp8 = DeviceBuffer::from_host(&stream, row_fp8).unwrap();
+            let r_sc = DeviceBuffer::from_host(&stream, row_sc).unwrap();
+            let mut r_out = DeviceBuffer::<u16>::zeroed(&stream, out_features).unwrap();
+            launch_v4_fp4_matvec_block32(
+                &module,
+                &stream,
+                &r_fp8,
+                &r_sc,
+                &packed_dev,
+                &w_scales_dev,
+                &mut r_out,
+                1,
+                out_features,
+                in_features,
+            )
+            .unwrap();
+            let gpu_row = r_out.to_host_vec(&stream).unwrap();
+            for col in 0..out_features {
+                let got_f = v4_router::bf16_to_f32(gpu_row[col]);
+                let exp_f = v4_router::bf16_to_f32(cpu_ref[col]);
+                assert!(
+                    got_f.is_finite(),
+                    "FP4 block32 produced non-finite {got_f} on class={} row={row} col={col}",
+                    class.name()
+                );
+                if matches!(class, AdversarialClass::AllZeros) {
+                    assert_eq!(
+                        gpu_row[col] & 0x7fff,
+                        0,
+                        "FP4 block32 all_zeros produced non-zero 0x{:04x} at row={row} col={col}",
+                        gpu_row[col]
+                    );
+                } else {
+                    let ulp = bf16_ulp_distance(gpu_row[col], cpu_ref[col]);
+                    assert!(
+                        ulp <= 1,
+                        "FP4 block32 drift on class={} row={row} col={col}: got={got_f} (0x{:04x}) exp={exp_f} (0x{:04x}) ulp={ulp}",
+                        class.name(),
+                        gpu_row[col],
+                        cpu_ref[col]
+                    );
+                }
+            }
+            single_all.extend(gpu_row);
+        }
+
+        // Batched `matvec_v4_fp4_block32` must match single-row 100% bit-exact.
+        let mut batched_out =
+            DeviceBuffer::<u16>::zeroed(&stream, active_rows * out_features).unwrap();
+        launch_v4_fp4_matvec_block32_batched(
+            &module,
+            &stream,
+            &fp8_dev,
+            &sc_dev,
+            &packed_dev,
+            &w_scales_dev,
+            &mut batched_out,
+            active_rows,
+            out_features,
+            in_features,
+        )
+        .unwrap();
+        assert_eq!(
+            batched_out.to_host_vec(&stream).unwrap(),
+            single_all,
+            "batched FP4 block32 drifted from single-row on class={}",
+            class.name()
+        );
+
+        // Capacity-aware `matvec_v4_fp4_block32_rows`: park finite poison in rows 5..8
+        // and verify active rows 0..5 match single-row bit-exact while trailing output slots stay untouched.
+        let mut cap_fp8 = vec![0x7e_u8; cap_rows * in_features]; // +448.0 E4M3FN poison
+        cap_fp8[..fp8_host.len()].copy_from_slice(&fp8_host);
+        let mut cap_sc = vec![140_u8; cap_rows * act_blocks]; // 2^13 scale poison
+        cap_sc[..sc_host.len()].copy_from_slice(&sc_host);
+        let cap_fp8_dev = DeviceBuffer::from_host(&stream, &cap_fp8).unwrap();
+        let cap_sc_dev = DeviceBuffer::from_host(&stream, &cap_sc).unwrap();
+        let sentinel_out = vec![PAGE_POISON_BF16; cap_rows * out_features];
+        let mut cap_out_dev = DeviceBuffer::from_host(&stream, &sentinel_out).unwrap();
+        let threads = (active_rows.div_ceil(4) * out_features * 32) as u32;
+        unsafe {
+            module
+                .matvec_v4_fp4_block32_rows(
+                    &stream,
+                    LaunchConfig::for_num_elems(threads),
+                    &cap_fp8_dev,
+                    &cap_sc_dev,
+                    &packed_dev,
+                    &w_scales_dev,
+                    &mut cap_out_dev,
+                    active_rows as u32,
+                    in_features as u32,
+                    out_features as u32,
+                )
+                .unwrap();
+        }
+        let cap_got = cap_out_dev.to_host_vec(&stream).unwrap();
+        assert_eq!(
+            &cap_got[..active_rows * out_features],
+            &single_all[..],
+            "capacity-aware FP4 block32_rows drifted on class={}",
+            class.name()
+        );
+        assert!(
+            cap_got[active_rows * out_features..]
+                .iter()
+                .all(|&b| b == PAGE_POISON_BF16),
+            "matvec_v4_fp4_block32_rows wrote past active_rows on class={}",
+            class.name()
+        );
+    }
+}
+
+#[test]
+fn p0_adversarial_rmsnorm_learned_five_classes() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+
+    let width = 4_096_usize;
+    let norm_host: Vec<u16> = (0..width)
+        .map(|i| v4_router::f32_to_bf16_rne(0.5 + ((i % 19) as f32) * 0.0625))
+        .collect();
+    let norm_dev = DeviceBuffer::from_host(&stream, &norm_host).unwrap();
+
+    // Test all 5 adversarial classes with finite-square near_max (1e16 so x^2 * 4096 < f32::MAX)
+    // PLUS extreme near_max (1e30 where x^2 overflows to +Inf and __nv_rsqrtf(+Inf) == 0.0).
+    for (label, input_host) in AdversarialClass::ALL
+        .into_iter()
+        .map(|class| {
+            (
+                class.name().to_owned(),
+                adversarial_vec_bf16(class, width, 1e16_f32, 0x202 ^ (class as u64)),
+            )
+        })
+        .chain(std::iter::once((
+            "near_max_1e30_inf_square".to_owned(),
+            adversarial_vec_bf16(AdversarialClass::NearMax, width, 1e30_f32, 0x299),
+        )))
+    {
+        // 1. Generic learned `rmsnorm_v4_bf16` vs CPU `rmsnorm_bf16_width`.
+        let cpu_generic = v4_router::rmsnorm_bf16_width(&input_host, &norm_host, width).unwrap();
+        let gpu_generic = step_l0_rmsnorm(&module, &stream, &input_host, &norm_dev, width).unwrap();
+
+        // 2. Production Flash-0731 4096-wide `rmsnorm_flash_learned_4096_bf16` vs host tree.
+        let in_dev = DeviceBuffer::from_host(&stream, &input_host).unwrap();
+        let mut flash_out = DeviceBuffer::<u16>::zeroed(&stream, width).unwrap();
+        let mut trace_dev = DeviceBuffer::<f32>::zeroed(&stream, 3).unwrap();
+        step_flash_learned_rmsnorm_4096_device_into(
+            &module,
+            &stream,
+            &in_dev,
+            &norm_dev,
+            &mut flash_out,
+            &mut trace_dev,
+        )
+        .unwrap();
+        let gpu_flash = flash_out.to_host_vec(&stream).unwrap();
+        let trace = trace_dev.to_host_vec(&stream).unwrap();
+        let (_, _, cpu_flash_inv) = flash_pytorch_210_rmsnorm_tree(&input_host);
+        let cpu_flash: Vec<u16> = input_host
+            .iter()
+            .zip(&norm_host)
+            .map(|(&x, &w)| {
+                v4_router::f32_to_bf16_rne(
+                    v4_router::bf16_to_f32(x) * cpu_flash_inv * v4_router::bf16_to_f32(w),
+                )
+            })
+            .collect();
+
+        assert!(
+            !trace.iter().any(|v| v.is_nan()),
+            "Flash RMSNorm trace emitted NaN on {label}: {trace:?}"
+        );
+        assert!(
+            trace[2].is_finite(),
+            "Flash RMSNorm inv_rms must stay finite on {label}, got {}",
+            trace[2]
+        );
+
+        for i in 0..width {
+            let g_val = v4_router::bf16_to_f32(gpu_generic[i]);
+            let f_val = v4_router::bf16_to_f32(gpu_flash[i]);
+            assert!(
+                g_val.is_finite(),
+                "rmsnorm_v4_bf16 emitted non-finite {g_val} (0x{:04x}) on {label} col={i}",
+                gpu_generic[i]
+            );
+            assert!(
+                f_val.is_finite(),
+                "rmsnorm_flash_learned_4096_bf16 emitted non-finite {f_val} (0x{:04x}) on {label} col={i}",
+                gpu_flash[i]
+            );
+            if label == "all_zeros" || label == "near_max_1e30_inf_square" {
+                assert_eq!(
+                    gpu_generic[i] & 0x7fff,
+                    0,
+                    "rmsnorm_v4_bf16 expected clean 0 on {label} col={i}, got 0x{:04x}",
+                    gpu_generic[i]
+                );
+                assert_eq!(
+                    gpu_flash[i] & 0x7fff,
+                    0,
+                    "rmsnorm_flash_learned_4096_bf16 expected clean 0 on {label} col={i}, got 0x{:04x}",
+                    gpu_flash[i]
+                );
+            } else {
+                assert!(
+                    bf16_ulp_distance(gpu_generic[i], cpu_generic[i]) <= 1,
+                    "rmsnorm_v4_bf16 drift on {label} col={i}: got=0x{:04x} exp=0x{:04x}",
+                    gpu_generic[i],
+                    cpu_generic[i]
+                );
+                assert!(
+                    bf16_ulp_distance(gpu_flash[i], cpu_flash[i]) <= 1,
+                    "rmsnorm_flash_learned_4096_bf16 drift on {label} col={i}: got=0x{:04x} exp=0x{:04x}",
+                    gpu_flash[i],
+                    cpu_flash[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn p0_adversarial_rmsnorm_unit_rms_five_classes() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+
+    let width = v4_state::Q_HEAD_DIM; // 512, matching production q_norm
+    let empty_norm = DeviceBuffer::<u16>::zeroed(&stream, 0).unwrap();
+
+    // True BF16 unit-RMS reference (exact sqrt, not 16-iteration Newton).
+    let ref_unit_rms = |input: &[u16]| -> Vec<u16> {
+        let mut sq_sum = 0.0_f32;
+        for &bits in input {
+            let v = v4_router::bf16_to_f32(bits);
+            sq_sum += v4_router::bf16_to_f32(v4_router::f32_to_bf16_rne(v * v));
+        }
+        let mean = v4_router::bf16_to_f32(v4_router::f32_to_bf16_rne(sq_sum / width as f32));
+        let mean_eps = v4_router::bf16_to_f32(v4_router::f32_to_bf16_rne(mean + 1e-6_f32));
+        let inv = v4_router::bf16_to_f32(v4_router::f32_to_bf16_rne(1.0_f32 / mean_eps.sqrt()));
+        input
+            .iter()
+            .map(|&bits| v4_router::f32_to_bf16_rne(v4_router::bf16_to_f32(bits) * inv))
+            .collect()
+    };
+
+    for class in AdversarialClass::ALL {
+        // 60000.0 (FP16 near_max): square = 3.6e9, strictly finite in BF16/FP32.
+        let input_host = adversarial_vec_bf16(class, width, 60_000.0_f32, 0x303 ^ (class as u64));
+        let expected = ref_unit_rms(&input_host);
+        let actual = step_l0_rmsnorm(&module, &stream, &input_host, &empty_norm, width).unwrap();
+        for i in 0..width {
+            let got_f = v4_router::bf16_to_f32(actual[i]);
+            let exp_f = v4_router::bf16_to_f32(expected[i]);
+            assert!(
+                got_f.is_finite(),
+                "unit_rms rmsnorm_v4_bf16 emitted non-finite {got_f} on class={} col={i}",
+                class.name()
+            );
+            let ulp = bf16_ulp_distance(actual[i], expected[i]);
+            assert!(
+                ulp <= 2,
+                "unit_rms rmsnorm_v4_bf16 drift on class={} col={i}: got={got_f} (0x{:04x}) exp={exp_f} (0x{:04x}) ulp={ulp}",
+                class.name(),
+                actual[i],
+                expected[i]
+            );
+        }
+    }
+
+    // Extreme finite-square (1e16 -> sq=1e32) and +Inf-square (1e30 -> sq=+Inf,
+    // 1.0 / __nv_sqrtf(+Inf) == 0.0) must match exact IEEE sqrt with zero NaN.
+    for (label, scale) in [
+        ("near_max_1e16", 1e16_f32),
+        ("near_max_1e30_inf_sq", 1e30_f32),
+    ] {
+        let input_host = adversarial_vec_bf16(
+            AdversarialClass::NearMax,
+            width,
+            scale,
+            0x303 ^ (scale.to_bits() as u64),
+        );
+        let expected = ref_unit_rms(&input_host);
+        let actual = step_l0_rmsnorm(&module, &stream, &input_host, &empty_norm, width).unwrap();
+        for i in 0..width {
+            let got_f = v4_router::bf16_to_f32(actual[i]);
+            let exp_f = v4_router::bf16_to_f32(expected[i]);
+            assert!(
+                got_f.is_finite(),
+                "unit_rms rmsnorm_v4_bf16 emitted non-finite {got_f} on {label} col={i}"
+            );
+            if scale >= 1e30_f32 {
+                assert_eq!(
+                    got_f, 0.0,
+                    "unit_rms rmsnorm_v4_bf16 +Inf square must yield clean 0.0 on {label} col={i}, got {got_f}"
+                );
+            } else {
+                let ulp = bf16_ulp_distance(actual[i], expected[i]);
+                assert!(
+                    ulp <= 2,
+                    "unit_rms rmsnorm_v4_bf16 drift on {label} col={i}: got={got_f} (0x{:04x}) exp={exp_f} (0x{:04x}) ulp={ulp}",
+                    actual[i],
+                    expected[i]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn p0_adversarial_indexer_topk_five_classes() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+
+    let ref_topk = |scores: &[f32], valid: usize, topk: usize, offset: u32| -> Vec<i32> {
+        let mut pairs: Vec<(f32, usize)> = scores[..valid]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(k, s)| (s, k))
+            .collect();
+        pairs.sort_by(|&(sa, ka), &(sb, kb)| {
+            if sa > sb {
+                std::cmp::Ordering::Less
+            } else if sa < sb {
+                std::cmp::Ordering::Greater
+            } else {
+                ka.cmp(&kb)
+            }
+        });
+        pairs
+            .into_iter()
+            .take(topk)
+            .map(|(_, k)| (offset as usize + k) as i32)
+            .collect()
+    };
+
+    // Exercise BOTH <=1024 shared-memory bitonic path and >1024 streaming Batcher-merge path,
+    // with poisoned tail entries beyond `valid` (`PAGE_POISON_F32`, `f32::MAX`, `f32::NAN`).
+    for &(path_label, valid, keys, topk) in &[
+        ("bitonic_le1024", 400_usize, 512_usize, 128_usize),
+        ("streaming_gt1024", 2_048_usize, 2_500_usize, 512_usize),
+    ] {
+        for class in AdversarialClass::ALL {
+            let mut scores =
+                adversarial_vec_f32(class, keys, 1e30_f32, 0x404 ^ (class as u64) ^ keys as u64);
+            // Inject extreme exact boundaries inside valid span for NearMax / NearZero / AllZeros.
+            match class {
+                AdversarialClass::NearMax => {
+                    scores[valid - 1] = f32::MAX;
+                    scores[valid / 2] = -f32::MAX;
+                    scores[7] = f32::MAX; // tie at f32::MAX must prefer key 7 before valid-1
+                }
+                AdversarialClass::NearZero => {
+                    scores[0] = f32::MIN_POSITIVE;
+                    scores[1] = -f32::MIN_POSITIVE;
+                    scores[valid - 1] = f32::from_bits(1); // smallest positive subnormal
+                }
+                AdversarialClass::AllZeros => {
+                    for (idx, s) in scores[..valid].iter_mut().enumerate() {
+                        *s = if idx % 2 == 0 { -0.0_f32 } else { 0.0_f32 };
+                    }
+                }
+                _ => {}
+            }
+            // Park PAGE_POISON, f32::MAX, and f32::NAN strictly past `valid` to prove out-of-range
+            // keys are never read, never selected, and never trigger spurious NONFINITE abort.
+            for (tail_off, slot) in scores[valid..keys].iter_mut().enumerate() {
+                *slot = match tail_off % 3 {
+                    0 => PAGE_POISON_F32,
+                    1 => f32::MAX,
+                    _ => f32::NAN,
+                };
+            }
+
+            let expected = ref_topk(&scores, valid, topk, 128);
+            let scores_dev = DeviceBuffer::from_host(&stream, &scores).unwrap();
+            let valid_dev = DeviceBuffer::from_host(&stream, &[valid as u32]).unwrap();
+            let mut out_dev = DeviceBuffer::<i32>::zeroed(&stream, topk).unwrap();
+            unsafe {
+                module
+                    .indexer_topk_v4_f32(
+                        &stream,
+                        indexer_topk_launch_config(1).unwrap(),
+                        &scores_dev,
+                        &valid_dev,
+                        &mut out_dev,
+                        1,
+                        keys as u32,
+                        topk as u32,
+                        128,
+                    )
+                    .unwrap();
+            }
+            let actual = out_dev.to_host_vec(&stream).unwrap();
+            assert_eq!(
+                actual,
+                expected,
+                "indexer_topk_v4_f32 mismatch on {path_label} class={}",
+                class.name()
+            );
+            assert!(
+                actual
+                    .iter()
+                    .all(|&id| id >= 128 && (id as usize) < 128 + valid),
+                "indexer_topk_v4_f32 selected out-of-range/poisoned key on {path_label} class={}",
+                class.name()
+            );
+            if matches!(
+                class,
+                AdversarialClass::AllZeros | AdversarialClass::AllSame
+            ) {
+                let deterministic_low: Vec<i32> = (0..topk).map(|k| (128 + k) as i32).collect();
+                assert_eq!(
+                    actual,
+                    deterministic_low,
+                    "tie-break failed on {path_label} class={}",
+                    class.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn p0_adversarial_mhc_sinkhorn_five_classes() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+
+    let rows = 2_usize;
+    let h = v4_spec::FLASH_0731.hidden; // 4096
+    let scale_host = vec![0.15_f32, 0.25, 0.35];
+    let base_host: Vec<f32> = (0..v4_state::MIX)
+        .map(|i| (i as f32) * 0.03 - 0.3)
+        .collect();
+    let scale_dev = DeviceBuffer::from_host(&stream, &scale_host).unwrap();
+    let base_dev = DeviceBuffer::from_host(&stream, &base_host).unwrap();
+
+    for class in AdversarialClass::ALL {
+        let input_host = adversarial_vec_bf16(
+            class,
+            rows * v4_state::HC * h,
+            1e16_f32,
+            0x505 ^ (class as u64),
+        );
+        let mixes_host = adversarial_vec_f32(
+            class,
+            rows * v4_state::MIX,
+            1e30_f32,
+            0x606 ^ (class as u64),
+        );
+
+        let input_dev = DeviceBuffer::from_host(&stream, &input_host).unwrap();
+        let mixes_dev = DeviceBuffer::from_host(&stream, &mixes_host).unwrap();
+
+        let mut pre_s = DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC).unwrap();
+        let mut post_s = DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC).unwrap();
+        let mut comb_s =
+            DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC * v4_state::HC).unwrap();
+        let mut col_s = DeviceBuffer::<u16>::zeroed(&stream, rows * h).unwrap();
+        let mut trace_s =
+            DeviceBuffer::<f32>::zeroed(&stream, rows * 41 * v4_state::HC * v4_state::HC).unwrap();
+
+        let mut pre_b = DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC).unwrap();
+        let mut post_b = DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC).unwrap();
+        let mut comb_b =
+            DeviceBuffer::<f32>::zeroed(&stream, rows * v4_state::HC * v4_state::HC).unwrap();
+        let mut col_b = DeviceBuffer::<u16>::zeroed(&stream, rows * h).unwrap();
+        let mut trace_b =
+            DeviceBuffer::<f32>::zeroed(&stream, rows * 41 * v4_state::HC * v4_state::HC).unwrap();
+
+        unsafe {
+            module
+                .mhc_sinkhorn_v4_bf16(
+                    &stream,
+                    LaunchConfig::for_num_elems(rows as u32),
+                    &input_dev,
+                    &mixes_dev,
+                    &scale_dev,
+                    &base_dev,
+                    &mut pre_s,
+                    &mut post_s,
+                    &mut comb_s,
+                    &mut col_s,
+                    &mut trace_s,
+                )
+                .unwrap();
+            module
+                .mhc_sinkhorn_block_v4_bf16(
+                    &stream,
+                    LaunchConfig {
+                        grid_dim: (rows as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &input_dev,
+                    &mixes_dev,
+                    &scale_dev,
+                    &base_dev,
+                    &mut pre_b,
+                    &mut post_b,
+                    &mut comb_b,
+                    &mut col_b,
+                    &mut trace_b,
+                )
+                .unwrap();
+        }
+
+        let pre_s = pre_s.to_host_vec(&stream).unwrap();
+        let post_s = post_s.to_host_vec(&stream).unwrap();
+        let comb_s = comb_s.to_host_vec(&stream).unwrap();
+        let col_s = col_s.to_host_vec(&stream).unwrap();
+        let trace_s = trace_s.to_host_vec(&stream).unwrap();
+
+        let pre_b = pre_b.to_host_vec(&stream).unwrap();
+        let post_b = post_b.to_host_vec(&stream).unwrap();
+        let comb_b = comb_b.to_host_vec(&stream).unwrap();
+        let col_b = col_b.to_host_vec(&stream).unwrap();
+        let trace_b = trace_b.to_host_vec(&stream).unwrap();
+
+        // 1. Block-parallel kernel must match scalar kernel 100% bit-exact.
+        assert!(
+            first_f32_bits_mismatch(&pre_s, &pre_b).is_none(),
+            "mhc_sinkhorn pre mismatch on class={}",
+            class.name()
+        );
+        assert!(
+            first_f32_bits_mismatch(&post_s, &post_b).is_none(),
+            "mhc_sinkhorn post mismatch on class={}",
+            class.name()
+        );
+        assert!(
+            first_f32_bits_mismatch(&comb_s, &comb_b).is_none(),
+            "mhc_sinkhorn comb mismatch on class={}",
+            class.name()
+        );
+        assert_eq!(
+            col_s,
+            col_b,
+            "mhc_sinkhorn collapsed mismatch on class={}",
+            class.name()
+        );
+        assert!(
+            first_f32_bits_mismatch(&trace_s, &trace_b).is_none(),
+            "mhc_sinkhorn trace mismatch on class={}",
+            class.name()
+        );
+
+        // 2. Strict finiteness + Sinkhorn invariants + CPU reference agreement.
+        assert!(
+            pre_b
+                .iter()
+                .chain(&post_b)
+                .chain(&comb_b)
+                .chain(&trace_b)
+                .all(|v| v.is_finite()),
+            "mhc_sinkhorn emitted NaN/Inf on class={}",
+            class.name()
+        );
+        assert!(
+            col_b.iter().all(|&b| v4_router::bf16_to_f32(b).is_finite()),
+            "mhc_sinkhorn collapsed emitted NaN/Inf on class={}",
+            class.name()
+        );
+
+        for row in 0..rows {
+            let (exp_pre, exp_post, exp_comb, exp_col) = ref_mhc_sinkhorn_row(
+                &input_host[row * v4_state::HC * h..(row + 1) * v4_state::HC * h],
+                &mixes_host[row * v4_state::MIX..(row + 1) * v4_state::MIX],
+                &scale_host,
+                &base_host,
+                h,
+            );
+            for i in 0..4 {
+                let got_pre = pre_b[row * 4 + i];
+                let got_post = post_b[row * 4 + i];
+                assert!(
+                    got_pre > 0.0 && got_pre <= 1.0 + 2e-6,
+                    "pre out of bounds on class={}: {got_pre}",
+                    class.name()
+                );
+                assert!(
+                    (0.0..=2.0).contains(&got_post),
+                    "post out of bounds on class={}: {got_post}",
+                    class.name()
+                );
+                assert!(
+                    (got_pre - exp_pre[i]).abs() <= 1e-5,
+                    "pre drift on class={} row={row} i={i}: got={got_pre} exp={}",
+                    class.name(),
+                    exp_pre[i]
+                );
+                assert!(
+                    (got_post - exp_post[i]).abs() <= 1e-5,
+                    "post drift on class={} row={row} i={i}: got={got_post} exp={}",
+                    class.name(),
+                    exp_post[i]
+                );
+            }
+            for j in 0..4 {
+                let col_sum: f32 = (0..4).map(|i| comb_b[row * 16 + i * 4 + j]).sum();
+                assert!(
+                    (0.99..=1.001).contains(&col_sum),
+                    "Sinkhorn column {j} sum drifted on class={}: {col_sum}",
+                    class.name()
+                );
+            }
+            for k in 0..16 {
+                let got = comb_b[row * 16 + k];
+                assert!(
+                    (0.0..=1.0).contains(&got),
+                    "Sinkhorn comb entry out of [0,1] on class={}: {got}",
+                    class.name()
+                );
+                assert!(
+                    (got - exp_comb[k]).abs() <= 1e-5,
+                    "Sinkhorn comb drift on class={} row={row} k={k}: got={got} exp={}",
+                    class.name(),
+                    exp_comb[k]
+                );
+            }
+            let got_col = &col_b[row * h..(row + 1) * h];
+            if matches!(class, AdversarialClass::AllZeros) {
+                assert!(
+                    got_col.iter().all(|&b| (b & 0x7fff) == 0),
+                    "mhc_sinkhorn all_zeros collapsed non-zero"
+                );
+            } else {
+                for c in 0..h {
+                    assert!(
+                        bf16_ulp_distance(got_col[c], exp_col[c]) <= 1,
+                        "mhc_sinkhorn collapsed drift on class={} row={row} col={c}: got=0x{:04x} exp=0x{:04x}",
+                        class.name(),
+                        got_col[c],
+                        exp_col[c]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn p0_adversarial_final_head_matvec_five_classes() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+
+    let in_features = 256_usize;
+    let out_features = 135_usize; // crosses 128-row shared-memory tile + 7-row partial tail
+    let grid_x = out_features.div_ceil(128) as u32;
+
+    for (label, input, weight, expect_finite) in AdversarialClass::ALL
+        .into_iter()
+        .map(|class| {
+            // For finite near_max, use 60000.0 * 60000.0 * 256 = 9.2e11 (strictly finite in FP32).
+            let inp =
+                adversarial_vec_bf16(class, in_features, 60_000.0_f32, 0x707 ^ (class as u64));
+            let wgt = adversarial_vec_bf16(
+                class,
+                out_features * in_features,
+                60_000.0_f32,
+                0x808 ^ (class as u64),
+            );
+            (class.name().to_owned(), inp, wgt, true)
+        })
+        .chain(std::iter::once((
+            "near_max_1e30_overflow".to_owned(),
+            adversarial_vec_bf16(AdversarialClass::NearMax, in_features, 1e30_f32, 0x799),
+            adversarial_vec_bf16(
+                AdversarialClass::NearMax,
+                out_features * in_features,
+                1e30_f32,
+                0x899,
+            ),
+            false,
+        )))
+    {
+        let in_dev = DeviceBuffer::from_host(&stream, &input).unwrap();
+        let w_dev = DeviceBuffer::from_host(&stream, &weight).unwrap();
+        let mut out_dev = DeviceBuffer::<f32>::zeroed(&stream, out_features).unwrap();
+        unsafe {
+            module
+                .matvec_bf16_canonical_v4(
+                    &stream,
+                    LaunchConfig {
+                        grid_dim: (grid_x, 1, 1),
+                        block_dim: (128, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &in_dev,
+                    &w_dev,
+                    &mut out_dev,
+                    in_features as u32,
+                    out_features as u32,
+                )
+                .unwrap();
+        }
+        let got = out_dev.to_host_vec(&stream).unwrap();
+        for row in 0..out_features {
+            let expected = v4_state::canonical_final_head_row_dot(
+                &input,
+                &weight[row * in_features..(row + 1) * in_features],
+            );
+            if expect_finite {
+                assert!(
+                    got[row].is_finite(),
+                    "matvec_bf16_canonical_v4 emitted non-finite {} on {label} row={row}",
+                    got[row]
+                );
+            }
+            if expected.is_nan() {
+                assert!(
+                    got[row].is_nan(),
+                    "matvec_bf16_canonical_v4 masked NaN to {} on {label} row={row}",
+                    got[row]
+                );
+            } else {
+                assert_eq!(
+                    got[row].to_bits(),
+                    expected.to_bits(),
+                    "matvec_bf16_canonical_v4 bit mismatch on {label} row={row}: got={} exp={}",
+                    got[row],
+                    expected
+                );
+            }
+            if label == "all_zeros" {
+                assert_eq!(got[row].to_bits(), 0, "all_zeros logit must be +0.0");
+            }
+        }
+    }
+
+    // Certified streamed head status flags: verify NaN and overflow rows raise explicit flags
+    // while clean finite rows stay 0.
+    let small_in = 64_usize;
+    let small_out = 4_usize;
+    let inp = vec![v4_router::f32_to_bf16_rne(1.0); small_in];
+    let mut w = vec![v4_router::f32_to_bf16_rne(0.25); small_out * small_in];
+    // Row 0: clean finite.
+    // Row 1: qNaN BF16 weight (0x7fc0).
+    w[small_in] = 0x7fc0;
+    // Row 2: overflow to +Inf via BF16 max (0x7f7f ~ 3.3895e38) summed twice.
+    w[2 * small_in] = 0x7f7f;
+    w[2 * small_in + 1] = 0x7f7f;
+    // Row 3: negative finite.
+    for col in 0..small_in {
+        w[3 * small_in + col] = v4_router::f32_to_bf16_rne(-0.5);
+    }
+    let in_d = DeviceBuffer::from_host(&stream, &inp).unwrap();
+    let w_d = DeviceBuffer::from_host(&stream, &w).unwrap();
+    let mut out_d = DeviceBuffer::<f32>::zeroed(&stream, small_out).unwrap();
+    let mut sumabs_d = DeviceBuffer::<f32>::zeroed(&stream, small_out).unwrap();
+    let mut status_d = DeviceBuffer::<u32>::zeroed(&stream, small_out).unwrap();
+    unsafe {
+        module
+            .matvec_bf16_streamed(
+                &stream,
+                LaunchConfig::for_num_elems((small_out * 32) as u32),
+                &in_d,
+                &w_d,
+                &mut out_d,
+                &mut sumabs_d,
+                &mut status_d,
+                small_in as u32,
+                small_out as u32,
+            )
+            .unwrap();
+    }
+    let logits = out_d.to_host_vec(&stream).unwrap();
+    let status = status_d.to_host_vec(&stream).unwrap();
+    assert_eq!(status[0], 0, "clean row 0 raised status");
+    assert_ne!(
+        status[1] & CERTIFIED_HEAD_NONFINITE,
+        0,
+        "NaN row 1 failed to raise CERTIFIED_HEAD_NONFINITE"
+    );
+    assert!(logits[1].is_nan(), "NaN row 1 must stay NaN");
+    assert_ne!(
+        status[2] & (CERTIFIED_HEAD_NONFINITE | CERTIFIED_HEAD_OVERFLOW),
+        0,
+        "overflow row 2 failed to raise NONFINITE/OVERFLOW"
+    );
+    assert!(logits[2].is_infinite(), "overflow row 2 must be infinite");
+    assert_eq!(status[3], 0, "clean negative row 3 raised status");
+}
+
+#[test]
+fn p0_adversarial_final_head_argmax_nan_and_extreme_boundaries() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+
+    // 1. GPU `matvec_bf16_canonical_v4` boundary rows:
+    //    row 0 = qNaN weight, row 1 = (+Inf)+(-Inf)=NaN from finite BF16,
+    //    row 2 & row 3 = exact huge finite tie, row 4 = large negative finite.
+    let in_features = 64_usize;
+    let out_features = 5_usize;
+    let mut input = vec![v4_router::f32_to_bf16_rne(1.0); in_features];
+    input[0] = v4_router::f32_to_bf16_rne(1e30_f32);
+    input[1] = v4_router::f32_to_bf16_rne(-1e30_f32);
+    let mut weight = vec![0_u16; out_features * in_features];
+    // Row 0: explicit BF16 qNaN at col 2.
+    weight[2] = 0x7fc0;
+    // Row 1: finite BF16 weights -> (+1e30 * 1e30) + (-1e30 * 1e30) = (+Inf) + (-Inf) = NaN.
+    weight[in_features] = v4_router::f32_to_bf16_rne(1e30_f32);
+    weight[in_features + 1] = v4_router::f32_to_bf16_rne(1e30_f32);
+    // Row 2 & Row 3: exact tie at +1e34 (finite).
+    weight[2 * in_features + 2] = v4_router::f32_to_bf16_rne(1e34_f32);
+    weight[3 * in_features + 2] = v4_router::f32_to_bf16_rne(1e34_f32);
+    // Row 4: large negative finite (-1e34).
+    weight[4 * in_features + 2] = v4_router::f32_to_bf16_rne(-1e34_f32);
+
+    let in_d = DeviceBuffer::from_host(&stream, &input).unwrap();
+    let w_d = DeviceBuffer::from_host(&stream, &weight).unwrap();
+    let mut logits_d = DeviceBuffer::<f32>::zeroed(&stream, out_features).unwrap();
+    unsafe {
+        module
+            .matvec_bf16_canonical_v4(
+                &stream,
+                LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &in_d,
+                &w_d,
+                &mut logits_d,
+                in_features as u32,
+                out_features as u32,
+            )
+            .unwrap();
+    }
+    let gpu_logits = logits_d.to_host_vec(&stream).unwrap();
+    assert!(gpu_logits[0].is_nan(), "row 0 qNaN must propagate as NaN");
+    assert!(
+        gpu_logits[1].is_nan(),
+        "row 1 (+Inf)+(-Inf) must propagate as NaN, got {}",
+        gpu_logits[1]
+    );
+    assert!(gpu_logits[2].is_finite() && gpu_logits[2] > 1e33);
+    assert_eq!(gpu_logits[2].to_bits(), gpu_logits[3].to_bits());
+    assert!(gpu_logits[4].is_finite() && gpu_logits[4] < -1e33);
+
+    // 2. `v4_state::final_hc_head_cpu` input guard + tie + negative-only + NaN-at-token-0 check.
+    let hc = v4_state::HC;
+    let dim = 4_usize;
+    let one_bf16 = v4_router::f32_to_bf16_rne(1.0);
+    let pre = [0.25_f32; v4_state::HC];
+    let norm = vec![1.0_f32; dim];
+
+    // Non-finite input must be rejected immediately with Err.
+    let mut nan_hidden = vec![one_bf16; hc * dim];
+    nan_hidden[0] = 0x7fc0;
+    assert!(
+        v4_state::final_hc_head_cpu(&nan_hidden, 1, hc, dim, &pre, &norm, &vec![1.0; dim], 1)
+            .is_err()
+    );
+
+    // All-same / all-zero ties must break deterministically to lowest token ID (0).
+    let zero_hidden = vec![0_u16; hc * dim];
+    let zero_out = v4_state::final_hc_head_cpu(
+        &zero_hidden,
+        1,
+        hc,
+        dim,
+        &pre,
+        &norm,
+        &vec![0.5; 4 * dim],
+        4,
+    )
+    .unwrap();
+    assert_eq!(zero_out.argmax, vec![0]);
+
+    // Negative-only finite logits must select the least-negative token (token 2).
+    let pos_hidden = vec![one_bf16; hc * dim];
+    let neg_head = [
+        -10.0_f32, -10.0, -10.0, -10.0, // token 0: -40
+        -5.0, -5.0, -5.0, -5.0, // token 1: -20
+        -0.25, -0.25, -0.25, -0.25, // token 2: -1 (winner)
+        -8.0, -8.0, -8.0, -8.0, // token 3: -32
+    ];
+    let neg_out =
+        v4_state::final_hc_head_cpu(&pos_hidden, 1, hc, dim, &pre, &norm, &neg_head, 4).unwrap();
+    assert_eq!(neg_out.argmax, vec![2]);
+
+    // Finite inputs whose dot product overflows (+Inf)+(-Inf)=NaN at token 0 while token 1 is
+    // finite positive (+4.0): final head MUST NOT silently emit argmax=0 pointing to a NaN logit!
+    let mut opposite_hidden = vec![0_u16; hc * dim];
+    for copy in 0..hc {
+        opposite_hidden[copy * dim] = v4_router::f32_to_bf16_rne(2.0);
+        opposite_hidden[copy * dim + 1] = v4_router::f32_to_bf16_rne(-2.0);
+    }
+    let overflow_head = [
+        3.0e38_f32, 3.0e38, 0.0, 0.0, // token 0: (+Inf) + (-Inf) = NaN
+        1.0, -1.0, 0.0, 0.0, // token 1: finite positive (~+2.83)
+    ];
+    let out =
+        v4_state::final_hc_head_cpu(&opposite_hidden, 1, hc, dim, &pre, &norm, &overflow_head, 2)
+            .expect("final_hc_head_cpu should select finite token 1 when token 0 is NaN");
+    assert!(out.logits_f32[0].is_nan());
+    assert!(
+        out.logits_f32[out.argmax[0]].is_finite(),
+        "final_hc_head_cpu silently selected non-finite token {} (logit={}) when finite token 1 (logit={}) existed",
+        out.argmax[0],
+        out.logits_f32[out.argmax[0]],
+        out.logits_f32[1]
+    );
+    assert_eq!(out.argmax, vec![1]);
+
+    // When every vocab row overflows to NaN, final_hc_head_cpu must fail closed with Err.
+    let all_nan_head = [
+        3.0e38_f32, 3.0e38, 0.0, 0.0, // token 0: (+Inf) + (-Inf) = NaN
+        3.0e38_f32, 3.0e38, 0.0, 0.0, // token 1: (+Inf) + (-Inf) = NaN
+    ];
+    assert!(
+        v4_state::final_hc_head_cpu(&opposite_hidden, 1, hc, dim, &pre, &norm, &all_nan_head, 2)
+            .is_err(),
+        "final_hc_head_cpu must reject rows with no finite logits"
+    );
+
+    // 3. Shared `v4_state::argmax_finite_f32` (used by all 5 CPU/GPU final-head paths)
+    //    on the GPU boundary logits [qNaN, (+Inf)+(-Inf), +1e34, +1e34, -1e34].
+    assert_eq!(
+        v4_state::argmax_finite_f32(&gpu_logits, "gpu boundary").unwrap(),
+        2,
+        "argmax_finite_f32 must skip leading NaNs and break finite ties to lowest id"
+    );
+    assert_eq!(
+        v4_state::argmax_finite_f32(&[f32::INFINITY, f32::NAN, -10.0, f32::NEG_INFINITY], "inf")
+            .unwrap(),
+        2
+    );
+    assert!(
+        v4_state::argmax_finite_f32(
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            "all non-finite"
+        )
+        .is_err()
+    );
+    assert!(v4_state::argmax_finite_f32(&[], "empty").is_err());
+}
+
+#[test]
+fn p0_page_poison_device_kv_cache_window_csa4_hca128() {
+    assert_eq!(v4_router::bf16_to_f32(PAGE_POISON_BF16), PAGE_POISON_F32);
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+    let spec = &v4_spec::FLASH_0731;
+    let heads = spec.q_heads; // 64
+    let dim = v4_state::Q_HEAD_DIM; // 512
+
+    // Peaked positive-biased query (scale ~4.0, matching autokernel/bench.py) so any accidental
+    // read of +100.0 poisoned KV slots produces huge softmax scores and drastic output drift.
+    let q_host: Vec<u16> = (0..heads * dim)
+        .map(|i| {
+            let v = 0.5 + (((i * 17 + 3) % 13) as f32) * 0.25;
+            v4_router::f32_to_bf16_rne(v)
+        })
+        .collect();
+    let sink_host: Vec<f32> = (0..heads).map(|h| -1.0 - (h % 5) as f32 * 0.125).collect();
+    let q_dev = DeviceBuffer::from_host(&stream, &q_host).unwrap();
+    let sink_dev = DeviceBuffer::from_host(&stream, &sink_host).unwrap();
+
+    let make_kv_row = |pos: usize, salt: usize| -> Vec<u16> {
+        (0..dim)
+            .map(|c| {
+                let v = (((pos * 31 + c * 7 + salt) % 29) as f32 - 14.0) * 0.031_25;
+                v4_router::f32_to_bf16_rne(v)
+            })
+            .collect()
+    };
+    let make_idx_row = |comp: usize| -> Vec<u16> {
+        (0..128)
+            .map(|c| {
+                let v = (((comp * 19 + c * 5) % 23) as f32 - 11.0) * 0.0625;
+                v4_router::f32_to_bf16_rne(v)
+            })
+            .collect()
+    };
+
+    let run_both_attn =
+        |kv_buf: &DeviceBuffer<u16>, topk: &[i32], per_row: usize| -> (Vec<u16>, Vec<u16>) {
+            let topk_dev = DeviceBuffer::from_host(&stream, topk).unwrap();
+            let mut out_ref = DeviceBuffer::<u16>::zeroed(&stream, q_host.len()).unwrap();
+            let mut out_reuse = DeviceBuffer::<u16>::zeroed(&stream, q_host.len()).unwrap();
+            let mut scratch =
+                SparseAttentionScoreReuseScratch::new_for_heads(&stream, 1, heads, per_row)
+                    .unwrap();
+            step_sparse_attention_device_into(
+                &module,
+                &stream,
+                &q_dev,
+                kv_buf,
+                &sink_dev,
+                &topk_dev,
+                &mut out_ref,
+                per_row,
+            )
+            .unwrap();
+            step_sparse_attention_score_reuse_device_into(
+                &module,
+                &stream,
+                &q_dev,
+                kv_buf,
+                &sink_dev,
+                &topk_dev,
+                &mut out_reuse,
+                &mut scratch,
+                per_row,
+            )
+            .unwrap();
+            (
+                out_ref.to_host_vec(&stream).unwrap(),
+                out_reuse.to_host_vec(&stream).unwrap(),
+            )
+        };
+
+    // 1. Pre-wrap unwritten raw slots (6..128) + unused compressed & indexer tail slots filled
+    //    with PAGE_POISON_BF16 (+100.0) across WindowOnly (L0), Csa4 (L2), and Hca128 (L3).
+    for (label, layer, ratio) in [
+        ("WindowOnly_L0", 0_usize, 0_usize),
+        ("Csa4_L2", 2_usize, 4_usize),
+        ("Hca128_L3", 3_usize, 128_usize),
+    ] {
+        let mut clean = DeviceLayerKvCache::new_for_context(&stream, spec, layer, 512).unwrap();
+        let mut poisoned = DeviceLayerKvCache::new_for_context(&stream, spec, layer, 512).unwrap();
+        let poison_cache = vec![PAGE_POISON_BF16; poisoned.cache.len()];
+        poisoned
+            .cache
+            .copy_from_host(&stream, &poison_cache)
+            .unwrap();
+        if !poisoned.indexer_kv_bf16.is_empty() {
+            let poison_idx = vec![PAGE_POISON_BF16; poisoned.indexer_kv_bf16.len()];
+            poisoned
+                .indexer_kv_bf16
+                .copy_from_host(&stream, &poison_idx)
+                .unwrap();
+        }
+
+        // Write 6 real raw rows (pos 0..6), leaving raw slots 6..128 poisoned.
+        for pos in 0..6_usize {
+            let row_dev = DeviceBuffer::from_host(&stream, &make_kv_row(pos, layer)).unwrap();
+            clean
+                .append_kv_row_from_device(&stream, pos, &row_dev)
+                .unwrap();
+            poisoned
+                .append_kv_row_from_device(&stream, pos, &row_dev)
+                .unwrap();
+        }
+        if ratio == 4 {
+            // At pos=5, 1 compressed row (comp_idx=0) exists; slots 1.. remain poisoned.
+            let comp_dev = DeviceBuffer::from_host(&stream, &make_kv_row(0, 99)).unwrap();
+            let idx_dev = DeviceBuffer::from_host(&stream, &make_idx_row(0)).unwrap();
+            clean
+                .append_compressed_kv_row_from_device(&stream, 0, &comp_dev)
+                .unwrap();
+            poisoned
+                .append_compressed_kv_row_from_device(&stream, 0, &comp_dev)
+                .unwrap();
+            clean
+                .append_indexer_kv_row_from_device(&stream, 0, &idx_dev)
+                .unwrap();
+            poisoned
+                .append_indexer_kv_row_from_device(&stream, 0, &idx_dev)
+                .unwrap();
+        }
+        stream.synchronize().unwrap();
+
+        let topk = match ratio {
+            0 => {
+                let (indices, per_row) =
+                    v4_state::window_topk_cpu(1, 5, v4_state::KV_WINDOW).unwrap();
+                v4_state::SparseTopk {
+                    indices,
+                    rows: 1,
+                    per_row,
+                    window_per_row: per_row,
+                    compressed_per_row: 0,
+                }
+            }
+            4 => v4_state::build_csa_sparse_topk(
+                &[1.0_f32],
+                1,
+                1,
+                &[1],
+                5,
+                v4_state::KV_WINDOW,
+                v4_state::INDEX_TOPK,
+            )
+            .unwrap(),
+            128 => v4_state::build_hca_sparse_topk(1, 5, v4_state::KV_WINDOW, 128).unwrap(),
+            _ => unreachable!(),
+        };
+        let (clean_ref, clean_reuse) = run_both_attn(&clean.cache, &topk.indices, topk.per_row);
+        let (pois_ref, pois_reuse) = run_both_attn(&poisoned.cache, &topk.indices, topk.per_row);
+        assert_eq!(clean_ref, clean_reuse, "{label}: clean ref vs score-reuse");
+        assert_eq!(
+            pois_ref, clean_ref,
+            "{label}: PAGE_POISON in unwritten slots polluted sparse_attn_v4_bf16"
+        );
+        assert_eq!(
+            pois_reuse, clean_reuse,
+            "{label}: PAGE_POISON in unwritten slots polluted score-reuse sparse attention"
+        );
+
+        // Falsification canary: an off-by-one topk touching unwritten raw slot 6 MUST explode
+        // on the poisoned cache, proving the poison sits in live physical GPU memory.
+        let mut buggy_topk = topk.indices.clone();
+        buggy_topk[6] = 6; // replace -1 sentinel with poisoned raw slot 6
+        let (_, buggy_out) = run_both_attn(&poisoned.cache, &buggy_topk, topk.per_row);
+        let max_poison_val = buggy_out
+            .iter()
+            .map(|&b| v4_router::bf16_to_f32(b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            buggy_out != clean_reuse && max_poison_val > 50.0,
+            "{label}: falsification canary failed — poisoned slot 6 did not explode attention output (max={max_poison_val})"
+        );
+    }
+
+    // 2. Post-wrap ring overwrite + CSA4/HCA128 compressed & indexer tails + GPU indexer path.
+    let csa4_layer = 2_usize;
+    let mut csa_clean =
+        DeviceLayerKvCache::new_for_context(&stream, spec, csa4_layer, 512).unwrap();
+    let mut csa_pois = DeviceLayerKvCache::new_for_context(&stream, spec, csa4_layer, 512).unwrap();
+    csa_pois
+        .cache
+        .copy_from_host(&stream, &vec![PAGE_POISON_BF16; csa_pois.cache.len()])
+        .unwrap();
+    csa_pois
+        .indexer_kv_bf16
+        .copy_from_host(
+            &stream,
+            &vec![PAGE_POISON_BF16; csa_pois.indexer_kv_bf16.len()],
+        )
+        .unwrap();
+    let csa_pos = 140_usize; // wraps raw ring (141 rows > 128), 35 compressed rows (0..35), tail 35.. poisoned
+    for pos in 0..=csa_pos {
+        let row_dev = DeviceBuffer::from_host(&stream, &make_kv_row(pos, 200)).unwrap();
+        csa_clean
+            .append_kv_row_from_device(&stream, pos, &row_dev)
+            .unwrap();
+        csa_pois
+            .append_kv_row_from_device(&stream, pos, &row_dev)
+            .unwrap();
+        if (pos + 1) % 4 == 0 {
+            let comp_idx = pos / 4;
+            let comp_dev = DeviceBuffer::from_host(&stream, &make_kv_row(comp_idx, 300)).unwrap();
+            let idx_dev = DeviceBuffer::from_host(&stream, &make_idx_row(comp_idx)).unwrap();
+            csa_clean
+                .append_compressed_kv_row_from_device(&stream, comp_idx, &comp_dev)
+                .unwrap();
+            csa_pois
+                .append_compressed_kv_row_from_device(&stream, comp_idx, &comp_dev)
+                .unwrap();
+            csa_clean
+                .append_indexer_kv_row_from_device(&stream, comp_idx, &idx_dev)
+                .unwrap();
+            csa_pois
+                .append_indexer_kv_row_from_device(&stream, comp_idx, &idx_dev)
+                .unwrap();
+        }
+    }
+    stream.synchronize().unwrap();
+
+    let valid_comp = (csa_pos + 1) / 4; // 35
+    let idx_q_host = vec![1.0_f32; 64 * 128];
+    let idx_w_host = vec![0.1_f32; 64];
+    let idx_q_dev = DeviceBuffer::from_host(&stream, &idx_q_host).unwrap();
+    let idx_w_dev = DeviceBuffer::from_host(&stream, &idx_w_host).unwrap();
+    let mut scores_clean_dev = DeviceBuffer::<f32>::zeroed(&stream, valid_comp).unwrap();
+    let mut scores_pois_dev = DeviceBuffer::<f32>::zeroed(&stream, valid_comp).unwrap();
+    unsafe {
+        module
+            .indexer_scores_v4_bf16_kv(
+                &stream,
+                LaunchConfig::for_num_elems(valid_comp as u32),
+                &idx_q_dev,
+                &csa_clean.indexer_kv_bf16,
+                &idx_w_dev,
+                &mut scores_clean_dev,
+                1,
+                64,
+                128,
+                valid_comp as u32,
+            )
+            .unwrap();
+        module
+            .indexer_scores_v4_bf16_kv(
+                &stream,
+                LaunchConfig::for_num_elems(valid_comp as u32),
+                &idx_q_dev,
+                &csa_pois.indexer_kv_bf16,
+                &idx_w_dev,
+                &mut scores_pois_dev,
+                1,
+                64,
+                128,
+                valid_comp as u32,
+            )
+            .unwrap();
+    }
+    let scores_clean = scores_clean_dev.to_host_vec(&stream).unwrap();
+    let scores_pois = scores_pois_dev.to_host_vec(&stream).unwrap();
+    assert!(
+        first_f32_bits_mismatch(&scores_clean, &scores_pois).is_none(),
+        "poisoned indexer tail polluted indexer_scores_v4_bf16_kv"
+    );
+
+    // Falsification canary on indexer tail: reading `valid_comp + 1` keys hits poisoned row 35.
+    let mut buggy_idx_scores = DeviceBuffer::<f32>::zeroed(&stream, valid_comp + 1).unwrap();
+    unsafe {
+        module
+            .indexer_scores_v4_bf16_kv(
+                &stream,
+                LaunchConfig::for_num_elems((valid_comp + 1) as u32),
+                &idx_q_dev,
+                &csa_pois.indexer_kv_bf16,
+                &idx_w_dev,
+                &mut buggy_idx_scores,
+                1,
+                64,
+                128,
+                (valid_comp + 1) as u32,
+            )
+            .unwrap();
+    }
+    let buggy_scores_host = buggy_idx_scores.to_host_vec(&stream).unwrap();
+    assert!(
+        buggy_scores_host[valid_comp] > 10_000.0,
+        "indexer tail falsification canary failed: score[35]={}",
+        buggy_scores_host[valid_comp]
+    );
+
+    let csa_topk = v4_state::build_csa_sparse_topk(
+        &scores_pois,
+        1,
+        valid_comp,
+        &[valid_comp],
+        csa_pos,
+        v4_state::KV_WINDOW,
+        v4_state::INDEX_TOPK,
+    )
+    .unwrap();
+    let (_, csa_clean_out) = run_both_attn(&csa_clean.cache, &csa_topk.indices, csa_topk.per_row);
+    let (_, csa_pois_out) = run_both_attn(&csa_pois.cache, &csa_topk.indices, csa_topk.per_row);
+    assert_eq!(
+        csa_pois_out, csa_clean_out,
+        "post-wrap CSA4 sparse attention observed poisoned compressed tail"
+    );
+
+    // HCA128 at pos=260: 2 compressed rows (0, 1), compressed tail 2.. poisoned.
+    let hca_layer = 3_usize;
+    let mut hca_clean = DeviceLayerKvCache::new_for_context(&stream, spec, hca_layer, 512).unwrap();
+    let mut hca_pois = DeviceLayerKvCache::new_for_context(&stream, spec, hca_layer, 512).unwrap();
+    hca_pois
+        .cache
+        .copy_from_host(&stream, &vec![PAGE_POISON_BF16; hca_pois.cache.len()])
+        .unwrap();
+    let hca_pos = 260_usize;
+    for pos in 0..=hca_pos {
+        let row_dev = DeviceBuffer::from_host(&stream, &make_kv_row(pos, 400)).unwrap();
+        hca_clean
+            .append_kv_row_from_device(&stream, pos, &row_dev)
+            .unwrap();
+        hca_pois
+            .append_kv_row_from_device(&stream, pos, &row_dev)
+            .unwrap();
+        if (pos + 1) % 128 == 0 {
+            let comp_idx = pos / 128;
+            let comp_dev = DeviceBuffer::from_host(&stream, &make_kv_row(comp_idx, 500)).unwrap();
+            hca_clean
+                .append_compressed_kv_row_from_device(&stream, comp_idx, &comp_dev)
+                .unwrap();
+            hca_pois
+                .append_compressed_kv_row_from_device(&stream, comp_idx, &comp_dev)
+                .unwrap();
+        }
+    }
+    stream.synchronize().unwrap();
+    let hca_topk = v4_state::build_hca_sparse_topk(1, hca_pos, v4_state::KV_WINDOW, 128).unwrap();
+    let (_, hca_clean_out) = run_both_attn(&hca_clean.cache, &hca_topk.indices, hca_topk.per_row);
+    let (_, hca_pois_out) = run_both_attn(&hca_pois.cache, &hca_topk.indices, hca_topk.per_row);
+    assert_eq!(
+        hca_pois_out, hca_clean_out,
+        "post-wrap HCA128 sparse attention observed poisoned compressed tail"
+    );
+
+    // 3. `DeviceModelKvCache` full-model reset + resync must scrub all poisoned unwritten/tail slots.
+    let mut model_kv = DeviceModelKvCache::new_for_context(&stream, spec, 256).unwrap();
+    let mut short_host = v4_state::V4SerialPersistentState::new_for_spec(spec, 8, 1).unwrap();
+    for layer in [0_usize, 2, 3] {
+        let dl = model_kv.layer_mut(layer).unwrap();
+        dl.cache
+            .copy_from_host(&stream, &vec![PAGE_POISON_BF16; dl.cache.len()])
+            .unwrap();
+        if !dl.indexer_kv_bf16.is_empty() {
+            dl.indexer_kv_bf16
+                .copy_from_host(&stream, &vec![PAGE_POISON_BF16; dl.indexer_kv_bf16.len()])
+                .unwrap();
+        }
+        short_host
+            .with_layer_mut(layer, |st| {
+                for pos in 0..3_usize {
+                    st.append_kv_row(pos, &make_kv_row(pos, layer + 10))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    model_kv.reset();
+    for layer in [0_usize, 2, 3] {
+        let dl = model_kv.layer_mut(layer).unwrap();
+        dl.ensure_synced_before_row(&stream, short_host.layer(layer).unwrap())
+            .unwrap();
+        let cache_after = dl.cache.to_host_vec(&stream).unwrap();
+        assert!(
+            cache_after[3 * dim..].iter().all(|&b| b == 0),
+            "DeviceModelKvCache layer {layer} left residual PAGE_POISON after reset+resync"
+        );
+        if !dl.indexer_kv_bf16.is_empty() {
+            let idx_after = dl.indexer_kv_bf16.to_host_vec(&stream).unwrap();
+            assert!(
+                idx_after.iter().all(|&b| b == 0),
+                "DeviceModelKvCache layer {layer} left residual indexer PAGE_POISON after reset+resync"
+            );
+        }
+    }
+}
+
+#[test]
+fn p0_page_poison_prefix_kv_cache_tail_and_isolation() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let stream = context.default_stream();
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+    let spec = &v4_spec::FLASH_0731;
+    let dim = v4_state::Q_HEAD_DIM;
+    let heads = spec.q_heads;
+    let csa4_layer = 2_usize;
+
+    let clean_row = |pos: usize| -> Vec<u16> {
+        (0..dim)
+            .map(|c| {
+                v4_router::f32_to_bf16_rne((((pos * 23 + c * 7) % 31) as f32 - 15.0) * 0.03125)
+            })
+            .collect()
+    };
+    let clean_idx = |comp: usize| -> Vec<u16> {
+        (0..128)
+            .map(|c| v4_router::f32_to_bf16_rne((((comp * 13 + c * 3) % 19) as f32 - 9.0) * 0.0625))
+            .collect()
+    };
+    let poison_row = vec![PAGE_POISON_BF16; dim];
+    let poison_idx = vec![PAGE_POISON_BF16; 128];
+
+    // Prefix A: clean 4-token prefix [10, 20, 30, 40] (with 1 CSA4 compressed + indexer row).
+    let mut state_a = v4_state::V4SerialPersistentState::new_for_spec(spec, 8, 1).unwrap();
+    for layer in [0_usize, csa4_layer, 3] {
+        state_a
+            .with_layer_mut(layer, |st| {
+                for pos in 0..4_usize {
+                    st.append_kv_row(pos, &clean_row(pos))?;
+                }
+                if layer == csa4_layer {
+                    st.append_compressed_kv_row(0, &clean_row(100))?;
+                    st.append_indexer_kv_row(0, &clean_idx(0))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let digest_a = state_a.semantic_digest();
+    let hidden_a = vec![v4_router::f32_to_bf16_rne(0.25); 16];
+
+    // Sibling prefix B: diverges at token 4 ([10, 20, 30, 99]), filled with PAGE_POISON.
+    let mut state_b = v4_state::V4SerialPersistentState::new_for_spec(spec, 8, 1).unwrap();
+    for layer in [0_usize, csa4_layer, 3] {
+        state_b
+            .with_layer_mut(layer, |st| {
+                for pos in 0..4_usize {
+                    st.append_kv_row(pos, &poison_row)?;
+                }
+                if layer == csa4_layer {
+                    st.append_compressed_kv_row(0, &poison_row)?;
+                    st.append_indexer_kv_row(0, &poison_idx)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let hidden_b = vec![PAGE_POISON_BF16; 16];
+
+    // Longer extension C: [10, 20, 30, 40, 50, 60, 70, 80] with PAGE_POISON appended at pos 4..8
+    // and compressed/indexer slot 1 poisoned!
+    let mut state_c = state_a.clone();
+    state_c.expand_for_context(16).unwrap();
+    for layer in [0_usize, csa4_layer, 3] {
+        state_c
+            .with_layer_mut(layer, |st| {
+                for pos in 4..8_usize {
+                    st.append_kv_row(pos, &poison_row)?;
+                }
+                if layer == csa4_layer {
+                    st.append_compressed_kv_row(1, &poison_row)?;
+                    st.append_indexer_kv_row(1, &poison_idx)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let hidden_c = vec![PAGE_POISON_BF16; 16];
+
+    let mut cache = PrefixKvCache::new(8);
+    cache.insert(vec![10, 20, 30, 40], state_a.clone(), hidden_a.clone());
+    cache.insert(vec![10, 20, 30, 99], state_b, hidden_b);
+    cache.insert(
+        vec![10, 20, 30, 40, 50, 60, 70, 80],
+        state_c.clone(),
+        hidden_c,
+    );
+
+    // 1. Lookup for `[10, 20, 30, 40, 77]` must hit clean A, never sibling B or extension C.
+    let mut hit_a = cache.lookup(&[10, 20, 30, 40, 77]).unwrap();
+    assert_eq!(hit_a.prefix_len, 4);
+    assert_eq!(hit_a.token_ids, vec![10, 20, 30, 40]);
+    assert_eq!(hit_a.last_hidden, hidden_a);
+    assert_eq!(hit_a.persistent.semantic_digest(), digest_a);
+    for layer in [0_usize, csa4_layer, 3] {
+        assert!(
+            hit_a
+                .persistent
+                .layer(layer)
+                .unwrap()
+                .bits_equal(state_a.layer(layer).unwrap())
+        );
+    }
+
+    // 2. Caller mutates & expands returned snapshot with PAGE_POISON -> cached A stays pristine.
+    hit_a.persistent.expand_for_context(256).unwrap();
+    hit_a
+        .persistent
+        .with_layer_mut(csa4_layer, |st| {
+            for pos in 4..8_usize {
+                st.append_kv_row(pos, &poison_row)?;
+            }
+            st.append_compressed_kv_row(1, &poison_row)?;
+            st.append_indexer_kv_row(1, &poison_idx)?;
+            Ok(())
+        })
+        .unwrap();
+    let hit_a_again = cache.lookup(&[10, 20, 30, 40, 88]).unwrap();
+    assert_eq!(hit_a_again.persistent.semantic_digest(), digest_a);
+    assert_eq!(
+        hit_a_again
+            .persistent
+            .layer(csa4_layer)
+            .unwrap()
+            .committed_kv_rows(),
+        4
+    );
+    assert!(
+        !hit_a_again
+            .persistent
+            .layer(csa4_layer)
+            .unwrap()
+            .attention_cache_bf16()
+            .contains(&PAGE_POISON_BF16),
+        "cached PrefixKvCache entry was polluted by caller mutation or sibling poison"
+    );
+
+    // 3. Rewind/truncation on GPU `DeviceLayerKvCache`:
+    //    First sync GPU to longer poisoned request C (8 tokens, rows 4..8 & comp/idx slot 1 = 100.0),
+    //    verify poison is live on GPU, then rewind via `reset() + ensure_synced_before_row()` to
+    //    shorter hit A (4 tokens) and assert bit-exact attention + indexer parity with fresh clean GPU cache.
+    let mut reused_gpu =
+        DeviceLayerKvCache::new_for_context(&stream, spec, csa4_layer, 256).unwrap();
+    reused_gpu
+        .ensure_synced_before_row(&stream, state_c.layer(csa4_layer).unwrap())
+        .unwrap();
+
+    // Falsification canary: confirm poison IS present on GPU during request C before rewind.
+    let q_host = vec![v4_router::f32_to_bf16_rne(1.0); heads * dim];
+    let sink_host = vec![-1.0_f32; heads];
+    let q_dev = DeviceBuffer::from_host(&stream, &q_host).unwrap();
+    let sink_dev = DeviceBuffer::from_host(&stream, &sink_host).unwrap();
+    let topk_c = v4_state::build_csa_sparse_topk(
+        &[1.0_f32, 2.0],
+        1,
+        2,
+        &[2],
+        7,
+        v4_state::KV_WINDOW,
+        v4_state::INDEX_TOPK,
+    )
+    .unwrap();
+    let topk_c_dev = DeviceBuffer::from_host(&stream, &topk_c.indices).unwrap();
+    let mut out_c = DeviceBuffer::<u16>::zeroed(&stream, q_host.len()).unwrap();
+    let mut scratch_c =
+        SparseAttentionScoreReuseScratch::new_for_heads(&stream, 1, heads, topk_c.per_row).unwrap();
+    step_sparse_attention_score_reuse_device_into(
+        &module,
+        &stream,
+        &q_dev,
+        &reused_gpu.cache,
+        &sink_dev,
+        &topk_c_dev,
+        &mut out_c,
+        &mut scratch_c,
+        topk_c.per_row,
+    )
+    .unwrap();
+    let max_c = out_c
+        .to_host_vec(&stream)
+        .unwrap()
+        .into_iter()
+        .map(|b| v4_router::bf16_to_f32(b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_c > 50.0,
+        "pre-rewind falsification canary failed: poisoned request C output max={max_c}"
+    );
+
+    // Now rewind `reused_gpu` to shorter clean prefix hit A.
+    reused_gpu.reset();
+    reused_gpu
+        .ensure_synced_before_row(&stream, hit_a_again.persistent.layer(csa4_layer).unwrap())
+        .unwrap();
+    let mut fresh_gpu =
+        DeviceLayerKvCache::new_for_context(&stream, spec, csa4_layer, 256).unwrap();
+    fresh_gpu
+        .ensure_synced_before_row(&stream, state_a.layer(csa4_layer).unwrap())
+        .unwrap();
+
+    // Verify all tail slots past A's 4 raw rows and 1 compressed/indexer row were scrubbed to 0.
+    let reused_cache_host = reused_gpu.cache.to_host_vec(&stream).unwrap();
+    let reused_idx_host = reused_gpu.indexer_kv_bf16.to_host_vec(&stream).unwrap();
+    assert!(
+        reused_cache_host[4 * dim..v4_state::KV_WINDOW * dim]
+            .iter()
+            .all(|&b| b == 0),
+        "rewind to shorter prefix hit left raw tail poison"
+    );
+    assert!(
+        reused_cache_host[(v4_state::KV_WINDOW + 1) * dim..]
+            .iter()
+            .all(|&b| b == 0),
+        "rewind to shorter prefix hit left compressed tail poison"
+    );
+    assert!(
+        reused_idx_host[128..].iter().all(|&b| b == 0),
+        "rewind to shorter prefix hit left indexer tail poison"
+    );
+
+    // Sparse attention on rewound GPU cache must be 100% bit-exact with fresh clean GPU cache.
+    let topk_a = v4_state::build_csa_sparse_topk(
+        &[1.0_f32],
+        1,
+        1,
+        &[1],
+        3,
+        v4_state::KV_WINDOW,
+        v4_state::INDEX_TOPK,
+    )
+    .unwrap();
+    let topk_a_dev = DeviceBuffer::from_host(&stream, &topk_a.indices).unwrap();
+    let mut out_reused = DeviceBuffer::<u16>::zeroed(&stream, q_host.len()).unwrap();
+    let mut out_fresh = DeviceBuffer::<u16>::zeroed(&stream, q_host.len()).unwrap();
+    let mut scratch_a =
+        SparseAttentionScoreReuseScratch::new_for_heads(&stream, 1, heads, topk_a.per_row).unwrap();
+    step_sparse_attention_score_reuse_device_into(
+        &module,
+        &stream,
+        &q_dev,
+        &reused_gpu.cache,
+        &sink_dev,
+        &topk_a_dev,
+        &mut out_reused,
+        &mut scratch_a,
+        topk_a.per_row,
+    )
+    .unwrap();
+    step_sparse_attention_score_reuse_device_into(
+        &module,
+        &stream,
+        &q_dev,
+        &fresh_gpu.cache,
+        &sink_dev,
+        &topk_a_dev,
+        &mut out_fresh,
+        &mut scratch_a,
+        topk_a.per_row,
+    )
+    .unwrap();
+    assert_eq!(
+        out_reused.to_host_vec(&stream).unwrap(),
+        out_fresh.to_host_vec(&stream).unwrap(),
+        "rewound PrefixKvCache GPU attention drifted from fresh clean baseline"
+    );
+}
+
+#[test]
+fn p0_page_poison_vram_l1_expert_cache_unused_evicted_and_adjacent_slots() {
+    let context = CudaContext::new(0).expect("create CUDA context");
+    let main_stream = context.default_stream();
+    let stream_a = context.new_stream().expect("create stream A");
+    let stream_b = context.new_stream().expect("create stream B");
+    let module = kernels::load(&context).expect("load embedded Rust PTX");
+    let spec = &v4_spec::FLASH_0731;
+    let [w1_b, w1s_b, w2_b, w2s_b, w3_b, w3s_b] = routed_lane_bytes(spec);
+
+    let make_clean_lane = |seed: u8| -> RoutedReadLane {
+        let mut lane = RoutedReadLane::new(&context, spec).expect("alloc pinned lane");
+        let gen_w = |len: usize, salt: u8| -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    let h = i.wrapping_mul(31).wrapping_add(i >> 7)
+                        ^ (usize::from(seed) * 17)
+                        ^ (usize::from(salt) * 13);
+                    (h & 0xff) as u8
+                })
+                .collect()
+        };
+        let gen_s = |len: usize, salt: u8| -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    124_u8 + ((i.wrapping_add(usize::from(seed) + usize::from(salt))) % 5) as u8
+                })
+                .collect()
+        };
+        lane.fill_from_parts_for_test(
+            &gen_w(w1_b, 1),
+            &gen_s(w1s_b, 2),
+            &gen_w(w2_b, 3),
+            &gen_s(w2s_b, 4),
+            &gen_w(w3_b, 5),
+            &gen_s(w3s_b, 6),
+        );
+        lane
+    };
+
+    // Finite PAGE_POISON expert weights: FP4 nibbles 0x77 (+6.0, +6.0) with E8M0 scale 134 (2^7 = 128.0)
+    // -> effective +768.0 per weight (large finite poison, neither 0.0 nor NaN).
+    let make_poison_lane = || -> RoutedReadLane {
+        let mut lane = RoutedReadLane::new(&context, spec).expect("alloc poison lane");
+        lane.fill_from_parts_for_test(
+            &vec![0x77_u8; w1_b],
+            &vec![134_u8; w1s_b],
+            &vec![0x77_u8; w2_b],
+            &vec![134_u8; w2s_b],
+            &vec![0x77_u8; w3_b],
+            &vec![134_u8; w3s_b],
+        );
+        lane
+    };
+
+    let lane_a = make_clean_lane(1);
+    let lane_poison = make_poison_lane();
+    let lane_b = make_clean_lane(2);
+    let lane_d = make_clean_lane(4);
+    let lane_e = make_clean_lane(5);
+
+    // Prepare quantized FP8 activation input (positive-biased so poison lane produces huge finite output).
+    let row_bf16: Vec<u16> = (0..spec.hidden)
+        .map(|col| v4_router::f32_to_bf16_rne(0.25 + ((col % 17) as f32) * 0.031_25))
+        .collect();
+    let row_bf16_dev = DeviceBuffer::from_host(&main_stream, &row_bf16).unwrap();
+    let mut row_fp8 = DeviceBuffer::<u8>::zeroed(&main_stream, spec.hidden).unwrap();
+    let mut row_scales =
+        DeviceBuffer::<u8>::zeroed(&main_stream, spec.hidden / v4_state::FP8_BLOCK).unwrap();
+    launch_v4_activation_quantize_raw(
+        &module,
+        &main_stream,
+        &row_bf16_dev,
+        &mut row_fp8,
+        &mut row_scales,
+    )
+    .unwrap();
+    let input_ready = context.new_event(None).unwrap();
+    input_ready.record(&main_stream).unwrap();
+
+    let mut slot_ref = ExpertSlot::new_empty_for(spec, &context, &module, &stream_a).unwrap();
+    let mut slot_a = ExpertSlot::new_empty_for(spec, &context, &module, &stream_a).unwrap();
+    let mut slot_b = ExpertSlot::new_empty_for(spec, &context, &module, &stream_b).unwrap();
+    let route_weight = 0.75_f32;
+
+    let run_baseline = |slot: &mut ExpertSlot<'_>, lane: &RoutedReadLane| -> Vec<u32> {
+        slot.upload_lane_async(lane).unwrap();
+        slot.execute_prequantized_device_no_d2h(&row_fp8, &row_scales, &input_ready, route_weight)
+            .unwrap();
+        slot.complete.synchronize().unwrap();
+        slot.output
+            .to_host_vec(&slot.stream)
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    };
+
+    let ref_a = run_baseline(&mut slot_ref, &lane_a);
+    let ref_b = run_baseline(&mut slot_ref, &lane_b);
+    let ref_d = run_baseline(&mut slot_ref, &lane_d);
+    let ref_e = run_baseline(&mut slot_ref, &lane_e);
+    assert_ne!(ref_a, ref_b);
+    assert_ne!(ref_b, ref_d);
+    assert_ne!(ref_d, ref_e);
+
+    let run_with_weights =
+        |slot: &mut ExpertSlot<'_>, weights: ExpertDeviceWeightsRef<'_>| -> Vec<u32> {
+            slot.execute_prequantized_device_no_d2h_with_weights(
+                &row_fp8,
+                &row_scales,
+                &input_ready,
+                route_weight,
+                weights,
+            )
+            .unwrap();
+            slot.complete.synchronize().unwrap();
+            slot.output
+                .to_host_vec(&slot.stream)
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+
+    // 3-slot real GPU VRAM L1 cache (max_slots=3 -> probation_reserve=1, protected_cap=2).
+    let mut cache = VramRoutedExpertCache::new(&context, spec, 3, 0, 0, Some(3));
+
+    // 1. Fill slot 0 = clean A, slot 1 = POISON P, slot 2 = clean B.
+    let mut fill_a = match cache.prepare_access(0, 0, VramAccessMode::Decode, &stream_a) {
+        VramPreparedAccess::AdmitFill(l) => l,
+        _ => panic!("expected AdmitFill for expert A"),
+    };
+    slot_a.stream.wait(fill_a.last_use_event()).unwrap();
+    slot_a
+        .upload_lane_async_into(&lane_a, fill_a.slot_mut())
+        .unwrap();
+    assert_eq!(run_with_weights(&mut slot_a, fill_a.weights_ref()), ref_a);
+    cache.commit_fill(fill_a, &slot_a.stream).unwrap();
+
+    let mut fill_p = match cache.prepare_access(0, 1, VramAccessMode::Decode, &stream_b) {
+        VramPreparedAccess::AdmitFill(l) => l,
+        _ => panic!("expected AdmitFill for poison expert P"),
+    };
+    slot_b.stream.wait(fill_p.last_use_event()).unwrap();
+    slot_b
+        .upload_lane_async_into(&lane_poison, fill_p.slot_mut())
+        .unwrap();
+    let poison_out_bits = run_with_weights(&mut slot_b, fill_p.weights_ref());
+    cache.commit_fill(fill_p, &slot_b.stream).unwrap();
+
+    // Falsification canary: poison expert P in slot 1 MUST diverge drastically from clean experts.
+    let poison_max = poison_out_bits
+        .iter()
+        .map(|&bits| f32::from_bits(bits).abs())
+        .fold(0.0_f32, f32::max);
+    let clean_max = ref_a
+        .iter()
+        .map(|&bits| f32::from_bits(bits).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        poison_out_bits != ref_a && poison_max > clean_max * 10.0 + 100.0,
+        "VRAM L1 poison canary failed: poison_max={poison_max} clean_max={clean_max}"
+    );
+
+    let mut fill_b = match cache.prepare_access(0, 2, VramAccessMode::Decode, &stream_a) {
+        VramPreparedAccess::AdmitFill(l) => l,
+        _ => panic!("expected AdmitFill for expert B"),
+    };
+    slot_a.stream.wait(fill_b.last_use_event()).unwrap();
+    slot_a
+        .upload_lane_async_into(&lane_b, fill_b.slot_mut())
+        .unwrap();
+    assert_eq!(run_with_weights(&mut slot_a, fill_b.weights_ref()), ref_b);
+    cache.commit_fill(fill_b, &slot_a.stream).unwrap();
+
+    // Hit A and B while adjacent slot 1 holds live poison -> promotes A and B to Protected
+    // and confirms 100% bit-exact isolation from adjacent slot 1.
+    for &(eid, expected) in &[(0_u16, &ref_a), (2_u16, &ref_b)] {
+        let hit = match cache.prepare_access(0, eid, VramAccessMode::Decode, &stream_b) {
+            VramPreparedAccess::Hit(l) => l,
+            _ => panic!("expected Hit for clean expert {eid}"),
+        };
+        slot_b.stream.wait(hit.last_use_event()).unwrap();
+        assert_eq!(
+            &run_with_weights(&mut slot_b, hit.weights_ref()),
+            expected,
+            "adjacent poisoned slot contaminated Hit for expert {eid}"
+        );
+        cache.release_hit(hit, &slot_b.stream).unwrap();
+    }
+
+    // 2. Evict Probation poison slot 1 for expert C (eid=3), write partial poison bytes directly
+    //    into the slot, then abort_fill: neither evicted P nor aborted C may become resident,
+    //    and adjacent slots A & B must stay bit-exact.
+    let mut fill_c = match cache.prepare_access(0, 3, VramAccessMode::Decode, &stream_a) {
+        VramPreparedAccess::AdmitFill(l) => l,
+        _ => panic!("expected AdmitFill evicting Probation poison slot 1"),
+    };
+    slot_a.stream.wait(fill_c.last_use_event()).unwrap();
+    fill_c
+        .slot_mut()
+        .w1
+        .copy_from_host(&slot_a.stream, &vec![0x77_u8; w1_b])
+        .unwrap();
+    fill_c
+        .slot_mut()
+        .w1_scale
+        .copy_from_host(&slot_a.stream, &vec![134_u8; w1s_b])
+        .unwrap();
+    cache.abort_fill(fill_c, &slot_a.stream).unwrap();
+    assert!(
+        !cache.is_resident(0, 1),
+        "evicted poison expert P still resident"
+    );
+    assert!(
+        !cache.is_resident(0, 3),
+        "aborted expert C exposed as resident"
+    );
+    assert_eq!(cache.allocated_slots(), 3);
+    assert_eq!(cache.stats().aborted_fills, 1);
+
+    // 3. Reclaim the poisoned free slot 1 for expert D (eid=4): full upload must overwrite all
+    //    prior poison bytes and match `ref_d` 100% bit-exact on both Fill and cross-stream Hit.
+    let mut fill_d = match cache.prepare_access(0, 4, VramAccessMode::Decode, &stream_a) {
+        VramPreparedAccess::AdmitFill(l) => l,
+        _ => panic!("expected AdmitFill reclaiming poisoned free slot 1"),
+    };
+    assert_eq!(
+        cache.allocated_slots(),
+        3,
+        "must reuse free slot 1 rather than allocating a 4th slot"
+    );
+    slot_a.stream.wait(fill_d.last_use_event()).unwrap();
+    slot_a
+        .upload_lane_async_into(&lane_d, fill_d.slot_mut())
+        .unwrap();
+    assert_eq!(
+        run_with_weights(&mut slot_a, fill_d.weights_ref()),
+        ref_d,
+        "residual poison contaminated reclaimed slot during Fill"
+    );
+    cache.commit_fill(fill_d, &slot_a.stream).unwrap();
+
+    let hit_d = match cache.prepare_access(0, 4, VramAccessMode::Decode, &stream_b) {
+        VramPreparedAccess::Hit(l) => l,
+        _ => panic!("expected Hit for reclaimed expert D"),
+    };
+    slot_b.stream.wait(hit_d.last_use_event()).unwrap();
+    assert_eq!(
+        run_with_weights(&mut slot_b, hit_d.weights_ref()),
+        ref_d,
+        "residual poison contaminated cross-stream Hit on reclaimed slot"
+    );
+    cache.release_hit(hit_d, &slot_b.stream).unwrap();
+
+    // 4. Bypass (miss) path when all 3 slots are pinned: pre-poison temporary bypass `ExpertSlot`
+    //    buffers before uploading `lane_e`, verify Bypass output matches `ref_e` bit-exact and
+    //    leaves pinned resident slots A, B, D completely untouched.
+    let pin_a = match cache.prepare_access(0, 0, VramAccessMode::Decode, &stream_a) {
+        VramPreparedAccess::Hit(l) => l,
+        _ => panic!("expected pin Hit A"),
+    };
+    let pin_b = match cache.prepare_access(0, 2, VramAccessMode::Decode, &stream_a) {
+        VramPreparedAccess::Hit(l) => l,
+        _ => panic!("expected pin Hit B"),
+    };
+    let pin_d = match cache.prepare_access(0, 4, VramAccessMode::Decode, &stream_a) {
+        VramPreparedAccess::Hit(l) => l,
+        _ => panic!("expected pin Hit D"),
+    };
+    assert!(matches!(
+        cache.prepare_access(0, 5, VramAccessMode::Decode, &stream_b),
+        VramPreparedAccess::Bypass
+    ));
+    // Pre-poison bypass slot's own device buffers before uploading clean `lane_e`.
+    slot_b.upload_lane_async(&lane_poison).unwrap();
+    slot_b.stream.synchronize().unwrap();
+    let bypass_got = run_baseline(&mut slot_b, &lane_e);
+    assert_eq!(
+        bypass_got, ref_e,
+        "Bypass path retained residual poison bytes"
+    );
+
+    // Pinned resident slots must still evaluate 100% bit-exact after Bypass.
+    slot_a.stream.wait(pin_a.last_use_event()).unwrap();
+    assert_eq!(run_with_weights(&mut slot_a, pin_a.weights_ref()), ref_a);
+    slot_a.stream.wait(pin_b.last_use_event()).unwrap();
+    assert_eq!(run_with_weights(&mut slot_a, pin_b.weights_ref()), ref_b);
+    slot_a.stream.wait(pin_d.last_use_event()).unwrap();
+    assert_eq!(run_with_weights(&mut slot_a, pin_d.weights_ref()), ref_d);
+    cache.release_hit(pin_a, &slot_a.stream).unwrap();
+    cache.release_hit(pin_b, &slot_a.stream).unwrap();
+    cache.release_hit(pin_d, &slot_a.stream).unwrap();
 }

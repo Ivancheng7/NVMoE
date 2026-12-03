@@ -4,6 +4,15 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["cuda"]
+cuda = []
+
+[[bin]]
+name = "colibri-cuda"
+path = "src/main.rs"
+required-features = ["cuda"]
+
 [dependencies]
 cuda-core = { git = "https://github.com/NVlabs/cuda-oxide.git", rev = "8d02eac17e56d5ed5ad3713fc498a2591d810919" }
 cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git", rev = "8d02eac17e56d5ed5ad3713fc498a2591d810919" }

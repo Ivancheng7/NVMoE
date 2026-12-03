@@ -1064,8 +1064,8 @@ impl VramRoutedExpertCache {
                 VramPreparedAccess::AdmitFill(VramFillLease::new(slot_idx, slot))
             }
             PolicyDecision::AdmitAlloc { slot_idx } => {
-                let physical =
-                    physical.expect("prepare_access_with(can_alloc=false) cannot return AdmitAlloc");
+                let physical = physical
+                    .expect("prepare_access_with(can_alloc=false) cannot return AdmitAlloc");
                 debug_assert_eq!(slot_idx, self.slots.len());
                 self.slots.push(None);
                 VramPreparedAccess::AdmitFill(VramFillLease::new(
@@ -1514,7 +1514,8 @@ mod tests {
                 bypassed_key = Some(key(2, e));
             }
         }
-        let bypassed_key = bypassed_key.expect("expected prefill bypasses once Probation has freq=2");
+        let bypassed_key =
+            bypassed_key.expect("expected prefill bypasses once Probation has freq=2");
         assert_eq!(
             policy.frequency(bypassed_key),
             0,
@@ -1693,7 +1694,12 @@ mod tests {
         assert_eq!(policy.stats().aborted_fills, 1);
 
         let reclaimed = policy.prepare_access(key(0, 100), VramAccessMode::Decode, true);
-        assert_eq!(reclaimed, PolicyDecision::AdmitReuse { slot_idx: evicted_slot });
+        assert_eq!(
+            reclaimed,
+            PolicyDecision::AdmitReuse {
+                slot_idx: evicted_slot
+            }
+        );
         policy.commit_fill(evicted_slot);
         assert_eq!(policy.lookup_resident_slot(key(0, 100)), Some(evicted_slot));
         for s in pinned_slots {
@@ -1721,9 +1727,7 @@ mod tests {
             let gen_weights = |len: usize, salt: u8| -> Vec<u8> {
                 (0..len)
                     .map(|i| {
-                        ((i.wrapping_mul(31)
-                            ^ (usize::from(seed) * 17)
-                            ^ (usize::from(salt) * 13))
+                        ((i.wrapping_mul(31) ^ (usize::from(seed) * 17) ^ (usize::from(salt) * 13))
                             & 0xff) as u8
                     })
                     .collect()
@@ -2004,8 +2008,7 @@ mod tests {
 
         // 7. Exhausted VRAM headroom stops probing `cuMemGetInfo_v2()` on subsequent misses
         // until `refresh_max_slots_from_live_vram` resets it.
-        let mut tight =
-            VramRoutedExpertCache::new(&context, spec, 4, usize::MAX / 2, 0, Some(4));
+        let mut tight = VramRoutedExpertCache::new(&context, spec, 4, usize::MAX / 2, 0, Some(4));
         assert!(matches!(
             tight.prepare_access(0, 10, VramAccessMode::Decode, &main_stream),
             VramPreparedAccess::Bypass

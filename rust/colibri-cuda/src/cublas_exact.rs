@@ -128,12 +128,7 @@ impl CublasExact {
         }
         let requested = requested.canonicalize()?;
         let actual_sha256 = sha256_file(&requested)?;
-        if actual_sha256 != LIBRARY_SHA256 {
-            return Err(format!(
-                "pinned cuBLAS library SHA-256 drift: expected {LIBRARY_SHA256}, got {actual_sha256}"
-            )
-            .into());
-        }
+        validate_library_sha256(&actual_sha256)?;
         let library = Library::open(&requested)?;
         let create = unsafe {
             std::mem::transmute::<*mut c_void, CublasCreate>(library.symbol(b"cublasCreate_v2\0")?)
@@ -172,15 +167,7 @@ impl CublasExact {
         };
         let dladdr_path = resolved_symbol_path(symbols.sgemm as *const c_void)?;
         let maps_path = resolved_maps_path(&requested)?;
-        if dladdr_path != requested || maps_path != requested {
-            return Err(format!(
-                "cuBLAS resolved-path mismatch: requested={}, dladdr={}, maps={}",
-                requested.display(),
-                dladdr_path.display(),
-                maps_path.display()
-            )
-            .into());
-        }
+        validate_resolved_paths(&requested, &dladdr_path, &maps_path)?;
 
         let mut handle = std::ptr::null_mut();
         check(unsafe { create(&mut handle) }, "cublasCreate_v2")?;
@@ -197,14 +184,11 @@ impl CublasExact {
             }
             return Err(error);
         }
-        if version != EXPECTED_VERSION {
+        if let Err(error) = validate_library_version(version) {
             unsafe {
                 (symbols.destroy)(handle);
             }
-            return Err(format!(
-                "cuBLAS version drift: expected {EXPECTED_VERSION}, got {version}"
-            )
-            .into());
+            return Err(error);
         }
         Ok(Self {
             _library: library,
@@ -236,18 +220,10 @@ impl CublasExact {
         m: usize,
         k: usize,
     ) -> Result<(), Box<dyn Error>> {
-        if workspace.is_null()
-            || workspace_bytes != WORKSPACE_BYTES
-            || weight.is_null()
-            || input.is_null()
-            || output.is_null()
-            || m == 0
-            || k == 0
-        {
+        if workspace.is_null() || weight.is_null() || input.is_null() || output.is_null() {
             return Err("cuBLAS exact SGEMM buffer/geometry contract mismatch".into());
         }
-        let m = c_int::try_from(m)?;
-        let k = c_int::try_from(k)?;
+        let (m, k) = validate_sgemm_mn1_geometry(workspace_bytes, m, k)?;
         check(
             unsafe { (self.symbols.set_stream)(self.handle, stream) },
             "cublasSetStream_v2",
@@ -370,12 +346,60 @@ fn sha256_file(path: &Path) -> Result<String, Box<dyn Error>> {
     Ok(digest.to_ascii_lowercase())
 }
 
-fn require_absolute_path(path: &Path) -> Result<(), Box<dyn Error>> {
+pub fn require_absolute_path(path: &Path) -> Result<(), Box<dyn Error>> {
     if path.is_absolute() {
         Ok(())
     } else {
         Err("COLIBRI_CUBLAS_EXACT_LIB must be an absolute path".into())
     }
+}
+
+pub fn validate_library_sha256(actual_sha256: &str) -> Result<(), Box<dyn Error>> {
+    if actual_sha256 == LIBRARY_SHA256 {
+        Ok(())
+    } else {
+        Err(format!(
+            "pinned cuBLAS library SHA-256 drift: expected {LIBRARY_SHA256}, got {actual_sha256}"
+        )
+        .into())
+    }
+}
+
+pub fn validate_library_version(version: i32) -> Result<(), Box<dyn Error>> {
+    if version == EXPECTED_VERSION {
+        Ok(())
+    } else {
+        Err(format!("cuBLAS version drift: expected {EXPECTED_VERSION}, got {version}").into())
+    }
+}
+
+pub fn validate_resolved_paths(
+    requested: &Path,
+    dladdr_path: &Path,
+    maps_path: &Path,
+) -> Result<(), Box<dyn Error>> {
+    if dladdr_path == requested && maps_path == requested {
+        Ok(())
+    } else {
+        Err(format!(
+            "cuBLAS resolved-path mismatch: requested={}, dladdr={}, maps={}",
+            requested.display(),
+            dladdr_path.display(),
+            maps_path.display()
+        )
+        .into())
+    }
+}
+
+pub fn validate_sgemm_mn1_geometry(
+    workspace_bytes: usize,
+    m: usize,
+    k: usize,
+) -> Result<(c_int, c_int), Box<dyn Error>> {
+    if workspace_bytes != WORKSPACE_BYTES || m == 0 || k == 0 {
+        return Err("cuBLAS exact SGEMM buffer/geometry contract mismatch".into());
+    }
+    Ok((c_int::try_from(m)?, c_int::try_from(k)?))
 }
 
 #[cfg(test)]

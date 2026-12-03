@@ -189,15 +189,16 @@ mod kernels {
         best
     }
 
+    #[inline(always)]
     fn sqrt_newton(value: f32) -> f32 {
         if value <= 0.0 {
             return 0.0;
         }
-        let mut estimate = if value < 1.0 { 1.0 } else { value };
-        for _ in 0..16 {
-            estimate = 0.5 * (estimate + value / estimate);
-        }
-        estimate
+        // SAFETY: libdevice `__nv_sqrtf` implements IEEE-754 RN sqrt across the
+        // full positive finite f32 domain (subnormals through `f32::MAX`), maps
+        // `+Inf -> +Inf` (preventing `+Inf/+Inf = NaN` in reciprocal paths),
+        // and propagates `NaN`.
+        unsafe { __nv_sqrtf(value) }
     }
 
     fn pytorch_square_sum_bf16(input: &[u16], start: usize, width: usize) -> f32 {

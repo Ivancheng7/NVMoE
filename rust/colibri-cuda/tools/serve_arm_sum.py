@@ -31,9 +31,11 @@ def id_string(path):
     return None
 
 
-def main():
-    directory = sys.argv[1]
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    directory = args[0]
     rows = []
+    missing_stats = 0
     for path in sorted(glob.glob(f"{directory}/serve-*.log")):
         name = os.path.basename(path)
         match = ARM_FILE.match(name)
@@ -42,6 +44,7 @@ def main():
         arm, round_no = match.group(1), int(match.group(2))
         parsed = serve_steady(path)
         if parsed is None:
+            missing_stats += 1
             print(f"{name}: (no stats line)")
             continue
         tokens, first, steady = parsed
@@ -52,8 +55,14 @@ def main():
         print(f"{arm:<5} {round_no:>5} {tokens:>7} {first:>8.2f} {steady:>9.3f}")
 
     ids = [row[5] for row in rows]
-    unique = sorted({value for value in ids if value is not None})
-    if len(unique) == 1:
+    non_null_ids = [value for value in ids if value is not None]
+    unique = sorted(set(non_null_ids))
+    if not rows or missing_stats > 0 or len(non_null_ids) != len(rows):
+        print(
+            f"\nid strings: INCOMPLETE "
+            f"(valid_ids={len(non_null_ids)}, rows={len(rows)}, missing_stats={missing_stats})"
+        )
+    elif len(unique) == 1:
         print(f"\nid strings: IDENTICAL across {len(rows)} runs")
         print(f"  ids={unique[0]}")
     else:

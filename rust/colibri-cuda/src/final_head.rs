@@ -570,17 +570,10 @@ pub(crate) fn step_flash_final_head_gpu_exact(
             std::mem::size_of::<f32>(),
         )?;
     }
-    let (&first_logit, tail) = logits
-        .split_first()
-        .ok_or("Flash final-head logits are empty")?;
-    let mut argmax = 0_usize;
-    let mut max_logit = first_logit;
-    for (offset, &logit) in tail.iter().enumerate() {
-        if logit > max_logit {
-            argmax = offset + 1;
-            max_logit = logit;
-        }
+    if logits.is_empty() {
+        return Err("Flash final-head logits are empty".into());
     }
+    let argmax = v4_state::argmax_finite_f32(&logits, "Flash final-head")?;
     if let Some((_, manifest)) = official.as_ref() {
         if manifest["argmax"].as_u64() != Some(u64::try_from(argmax)?) {
             return Err(format!("Flash final-head argmax mismatch actual={argmax}").into());
@@ -674,17 +667,6 @@ fn final_hc_collapse_and_norm_cpu(
         );
     }
     Ok((collapsed_bf16, normalized_bf16))
-}
-
-fn argmax_finite_f32(logits: &[f32], context: &str) -> Result<usize, Box<dyn Error>> {
-    let mut best: Option<(usize, f32)> = None;
-    for (token, &logit) in logits.iter().enumerate() {
-        if logit.is_finite() && best.is_none_or(|(_, best_logit)| logit > best_logit) {
-            best = Some((token, logit));
-        }
-    }
-    best.map(|(token, _)| token)
-        .ok_or_else(|| format!("{context} logits contain no finite values").into())
 }
 
 /// Resident BF16 Final Head sharing the primary `CudaContext` (~1.01 GiB VRAM,
@@ -805,7 +787,7 @@ impl<'a> FlashBf16ResidentFinalHead<'a> {
         }
         self.stream.synchronize()?;
         let logits = self.logits_host.as_slice().to_vec();
-        let best = argmax_finite_f32(&logits, "Flash BF16 resident final-head")?;
+        let best = v4_state::argmax_finite_f32(&logits, "Flash BF16 resident final-head")?;
         Ok(v4_state::FinalHeadCpuRun {
             output: v4_state::FinalHeadOutput {
                 collapsed_bf16,
@@ -1048,7 +1030,7 @@ impl FlashDsparkFinalHeadGpuWorkspace {
         final_head_candidate_observe_device_free(&mut free_min)?;
         let logits_ms = logits_started.elapsed().as_secs_f64() * 1_000.0;
         let logits = logits_device.to_host_vec(&self.stream)?;
-        let argmax = argmax_finite_f32(&logits, "Flash DSpark final-head")?;
+        let argmax = v4_state::argmax_finite_f32(&logits, "Flash DSpark final-head")?;
         if let Some((directory, manifest)) = official.as_ref() {
             let expected = final_head_candidate_official_tensor(
                 directory,

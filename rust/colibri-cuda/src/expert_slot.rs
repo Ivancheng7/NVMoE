@@ -224,7 +224,6 @@ impl Drop for RoutedWorkerPool {
 pub(crate) struct ExpertSlot<'a> {
     pub(crate) spec: &'static v4_spec::V4Spec,
     pub(crate) fp4_accum_arm: FlashFp4AccumArm,
-    pub(crate) tilelang_ref: Option<v4_tilelang_ref::TilelangFp4Reference>,
     pub(crate) module: &'a kernels::LoadedModule,
     pub(crate) stream: std::sync::Arc<CudaStream>,
     pub(crate) w1_host: Option<PinnedHostBuffer<u8>>,
@@ -795,18 +794,6 @@ impl<'a> ExpertSlot<'a> {
         weight_h2d_end.synchronize()?;
         let weight_h2d_ms = weight_h2d_start.elapsed_ms(&weight_h2d_end)? as f64;
         let fp4_accum_arm = flash_fp4_accum_arm(spec)?;
-        let tilelang_ref = if fp4_accum_arm == FlashFp4AccumArm::TilelangRef {
-            let model_dir = v4_model_dir_for(spec)?;
-            let reference_dir = v4_tilelang_ref::reference_dir_from_env()?;
-            Some(v4_tilelang_ref::load_for_flash(
-                context,
-                spec,
-                &model_dir,
-                &reference_dir,
-            )?)
-        } else {
-            None
-        };
         let input_quantized = unsafe { DeviceBuffer::uninitialized_async(stream, spec.hidden)? };
         let (input_fp8, input_fp8_scales, routed_fp8, routed_fp8_scales) =
             if fp4_accum_arm.uses_raw_fp8() {
@@ -840,7 +827,6 @@ impl<'a> ExpertSlot<'a> {
         Ok(Self {
             spec,
             fp4_accum_arm,
-            tilelang_ref,
             module,
             stream: stream.clone(),
             w1_host: Some(w1_host),
@@ -1154,8 +1140,14 @@ impl<'a> ExpertSlot<'a> {
         module: &'a kernels::LoadedModule,
         stream: &std::sync::Arc<CudaStream>,
     ) -> Result<Self, Box<dyn Error>> {
-        let [w1_bytes, w1_scale_bytes, w2_bytes, w2_scale_bytes, w3_bytes, w3_scale_bytes] =
-            routed_lane_bytes(spec);
+        let [
+            w1_bytes,
+            w1_scale_bytes,
+            w2_bytes,
+            w2_scale_bytes,
+            w3_bytes,
+            w3_scale_bytes,
+        ] = routed_lane_bytes(spec);
         // Fast fan-out / VRAM-cache paths read through `RoutedReadLane` and never
         // touch per-slot `w*_host` buffers; keeping them `None` avoids 12.75 MiB
         // (76.5 MiB across 6 lanes) of unused page-locked host RAM. Legacy
@@ -1170,18 +1162,6 @@ impl<'a> ExpertSlot<'a> {
         let w3_device = unsafe { DeviceBuffer::uninitialized_async(stream, w3_bytes)? };
         let w3_scale_device = unsafe { DeviceBuffer::uninitialized_async(stream, w3_scale_bytes)? };
         let fp4_accum_arm = flash_fp4_accum_arm(spec)?;
-        let tilelang_ref = if fp4_accum_arm == FlashFp4AccumArm::TilelangRef {
-            let model_dir = v4_model_dir_for(spec)?;
-            let reference_dir = v4_tilelang_ref::reference_dir_from_env()?;
-            Some(v4_tilelang_ref::load_for_flash(
-                context,
-                spec,
-                &model_dir,
-                &reference_dir,
-            )?)
-        } else {
-            None
-        };
         let input_quantized = unsafe { DeviceBuffer::uninitialized_async(stream, spec.hidden)? };
         let (input_fp8, input_fp8_scales, routed_fp8, routed_fp8_scales) =
             if fp4_accum_arm.uses_raw_fp8() {
@@ -1219,7 +1199,6 @@ impl<'a> ExpertSlot<'a> {
         Ok(Self {
             spec,
             fp4_accum_arm,
-            tilelang_ref,
             module,
             stream: stream.clone(),
             w1_host: None,
@@ -1471,36 +1450,6 @@ impl<'a> ExpertSlot<'a> {
                         self.spec.hidden,
                     )?;
                 }
-                FlashFp4AccumArm::TilelangRef => {
-                    let reference = self
-                        .tilelang_ref
-                        .as_ref()
-                        .ok_or("tilelang_ref arm lost its validated reference")?;
-                    launch_v4_fp4_tilelang_ref(
-                        reference,
-                        &self.stream,
-                        input_fp8,
-                        input_scales,
-                        &self.w1_device,
-                        &self.w1_scale_device,
-                        &mut self.gate,
-                        1,
-                        self.spec.moe_intermediate,
-                        self.spec.hidden,
-                    )?;
-                    launch_v4_fp4_tilelang_ref(
-                        reference,
-                        &self.stream,
-                        input_fp8,
-                        input_scales,
-                        &self.w3_device,
-                        &self.w3_scale_device,
-                        &mut self.up,
-                        1,
-                        self.spec.moe_intermediate,
-                        self.spec.hidden,
-                    )?;
-                }
                 FlashFp4AccumArm::Fp8Mma => {
                     launch_v4_fp4_matvec_mma(
                         self.module,
@@ -1598,20 +1547,6 @@ impl<'a> ExpertSlot<'a> {
             match self.fp4_accum_arm {
                 FlashFp4AccumArm::Block32 => launch_v4_fp4_matvec_block32(
                     self.module,
-                    &self.stream,
-                    routed_fp8,
-                    routed_scales,
-                    &self.w2_device,
-                    &self.w2_scale_device,
-                    &mut self.output_bf16,
-                    1,
-                    self.spec.hidden,
-                    self.spec.moe_intermediate,
-                )?,
-                FlashFp4AccumArm::TilelangRef => launch_v4_fp4_tilelang_ref(
-                    self.tilelang_ref
-                        .as_ref()
-                        .ok_or("tilelang_ref arm lost its validated reference")?,
                     &self.stream,
                     routed_fp8,
                     routed_scales,
@@ -1780,36 +1715,6 @@ impl<'a> ExpertSlot<'a> {
                     self.spec.hidden,
                 )?;
             }
-            FlashFp4AccumArm::TilelangRef => {
-                let reference = self
-                    .tilelang_ref
-                    .as_ref()
-                    .ok_or("tilelang_ref arm lost its validated reference")?;
-                launch_v4_fp4_tilelang_ref(
-                    reference,
-                    &self.stream,
-                    input_fp8,
-                    input_scales,
-                    w1,
-                    w1_scale,
-                    &mut self.gate,
-                    1,
-                    self.spec.moe_intermediate,
-                    self.spec.hidden,
-                )?;
-                launch_v4_fp4_tilelang_ref(
-                    reference,
-                    &self.stream,
-                    input_fp8,
-                    input_scales,
-                    w3,
-                    w3_scale,
-                    &mut self.up,
-                    1,
-                    self.spec.moe_intermediate,
-                    self.spec.hidden,
-                )?;
-            }
             FlashFp4AccumArm::Fp8Mma => {
                 launch_v4_fp4_matvec_mma(
                     self.module,
@@ -1874,20 +1779,6 @@ impl<'a> ExpertSlot<'a> {
         match self.fp4_accum_arm {
             FlashFp4AccumArm::Block32 => launch_v4_fp4_matvec_block32(
                 self.module,
-                &self.stream,
-                routed_fp8,
-                routed_scales,
-                w2,
-                w2_scale,
-                &mut self.output_bf16,
-                1,
-                self.spec.hidden,
-                self.spec.moe_intermediate,
-            )?,
-            FlashFp4AccumArm::TilelangRef => launch_v4_fp4_tilelang_ref(
-                self.tilelang_ref
-                    .as_ref()
-                    .ok_or("tilelang_ref arm lost its validated reference")?,
                 &self.stream,
                 routed_fp8,
                 routed_scales,
@@ -2178,11 +2069,5 @@ impl<'a> ExpertSlot<'a> {
         self.w3_scale_device
             .copy_from_device_async(&source.w3_scale_device, stream)?;
         Ok(())
-    }
-
-    pub(crate) fn finish_qd4_loan(&self) -> Result<bool, Box<dyn Error>> {
-        self.complete.record(&self.stream)?;
-        self.complete.synchronize()?;
-        Ok(true)
     }
 }

@@ -40,33 +40,6 @@ pub(crate) fn device_attention_expected_h2d_bytes(
         )
         .ok_or("device attention H2D byte count overflow".into())
 }
-pub(crate) const V4_QD4_PINNED_HOST_BYTES: usize = V4_QD4_LANES
-    * (v4_expert::V4_ROUTED_EXPERT_BYTES
-        + v4_expert::V4_HIDDEN * std::mem::size_of::<u16>()
-        + v4_expert::V4_HIDDEN * std::mem::size_of::<f32>());
-pub(crate) const V4_QD4_DEVICE_BYTES: usize = V4_QD4_LANES
-    * (v4_expert::V4_ROUTED_EXPERT_BYTES
-        + v4_expert::V4_HIDDEN * std::mem::size_of::<u16>()
-        + v4_expert::V4_HIDDEN * std::mem::size_of::<f32>()
-        + 3 * v4_expert::V4_EXPERT_INTERMEDIATE * std::mem::size_of::<u16>()
-        + v4_expert::V4_EXPERT_INTERMEDIATE * std::mem::size_of::<f32>()
-        + v4_expert::V4_HIDDEN * std::mem::size_of::<u16>()
-        + v4_expert::V4_HIDDEN * std::mem::size_of::<f32>());
-pub(crate) const V4_QD4_IMMUTABLE_EXPERT_CACHE_SLOTS: usize = 32;
-pub(crate) const V4_QD4_IMMUTABLE_EXPERT_CACHE_HOST_BYTES: usize =
-    V4_QD4_IMMUTABLE_EXPERT_CACHE_SLOTS
-        * (v4_expert::V4_ROUTED_EXPERT_BYTES
-            + v4_expert::V4_HIDDEN * std::mem::size_of::<u16>()
-            + v4_expert::V4_HIDDEN * std::mem::size_of::<f32>());
-pub(crate) const V4_QD4_IMMUTABLE_EXPERT_CACHE_DEVICE_BYTES: usize =
-    V4_QD4_IMMUTABLE_EXPERT_CACHE_SLOTS
-        * (v4_expert::V4_ROUTED_EXPERT_BYTES
-            + v4_expert::V4_HIDDEN * std::mem::size_of::<u16>()
-            + v4_expert::V4_HIDDEN * std::mem::size_of::<f32>()
-            + 3 * v4_expert::V4_EXPERT_INTERMEDIATE * std::mem::size_of::<u16>()
-            + v4_expert::V4_EXPERT_INTERMEDIATE * std::mem::size_of::<f32>()
-            + v4_expert::V4_HIDDEN * std::mem::size_of::<u16>()
-            + v4_expert::V4_HIDDEN * std::mem::size_of::<f32>());
 
 impl DeviceRequestScratchGeometry {
     pub(crate) fn new(

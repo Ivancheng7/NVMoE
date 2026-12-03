@@ -206,9 +206,7 @@ pub(crate) fn parse_v4_cross_layer_prefetch(value: Option<&std::ffi::OsStr>) -> 
 /// Reads `COLIBRI_V4_CROSS_LAYER_PREFETCH`, defaulting to enabled (`L0..2` deterministic `tid2eid`).
 /// Supports `1`/`true`/`on`/`hash_only` (enabled) and `0`/`false`/`off` (disabled).
 pub(crate) fn v4_cross_layer_prefetch() -> bool {
-    parse_v4_cross_layer_prefetch(
-        std::env::var_os("COLIBRI_V4_CROSS_LAYER_PREFETCH").as_deref(),
-    )
+    parse_v4_cross_layer_prefetch(std::env::var_os("COLIBRI_V4_CROSS_LAYER_PREFETCH").as_deref())
 }
 
 pub(crate) fn parse_v4_prefetch_cap(value: Option<&std::ffi::OsStr>) -> usize {

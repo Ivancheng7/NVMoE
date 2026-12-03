@@ -4,22 +4,20 @@
 #![recursion_limit = "256"]
 #![feature(core_float_math)]
 
+mod arch_preflight;
 #[allow(dead_code)]
 mod cublas_exact;
 mod safetensors;
-mod v4_certified;
 mod v4_chat;
 mod v4_expert;
-mod v4_federated;
 mod v4_fp4;
 mod v4_router;
 mod v4_serve;
 mod v4_spec;
 mod v4_state;
-mod v4_tilelang_ref;
 mod v4_tokenizer;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::io::Write;
 
@@ -65,18 +63,9 @@ mod launch_wrappers;
 mod layer_loading;
 mod layer_ops;
 mod layer_rows;
-mod loopback_wire;
 mod phase_profiles;
-#[allow(dead_code)]
-mod qd4;
-#[allow(dead_code)]
-mod qd4_gates;
-#[allow(dead_code)]
-mod qd4_routed;
 mod run_records;
 mod slice_checks;
-#[allow(dead_code)]
-mod v4_loopback;
 mod vram_expert_cache;
 
 // Keep the existing call sites in this file working after the moves.
@@ -100,17 +89,9 @@ use launch_wrappers::*;
 use layer_loading::*;
 use layer_ops::*;
 use layer_rows::*;
-use loopback_wire::*;
-#[allow(unused_imports)]
-use qd4::*;
-#[allow(unused_imports)]
-use qd4_gates::*;
-#[allow(unused_imports)]
-use qd4_routed::*;
+use phase_profiles::median_p95_ms;
 use run_records::*;
 use slice_checks::*;
-#[allow(unused_imports)]
-use v4_loopback::*;
 use vram_expert_cache::*;
 
 // DeepSeek-V4-Flash E2M1 nibbles converted exactly to raw E4M3 bytes.
@@ -138,6 +119,48 @@ const fn v4_fp4_pair_to_e4m3x2(packed: u8) -> u16 {
 // pasted here at compile time.
 include!("kernels_module.rs");
 
+fn preflight_cuda_compute_capability() -> Result<(), String> {
+    let mut device: sys::CUdevice = 0;
+    // SAFETY: `CudaContext::new(0)` retains and binds the primary context on
+    // the calling thread; `device` is a valid out-pointer.
+    let status = unsafe { sys::cuCtxGetDevice(&mut device) };
+    if status != sys::cudaError_enum_CUDA_SUCCESS {
+        return Err(format!("cuCtxGetDevice failed with CUresult={status}"));
+    }
+    let mut major: std::os::raw::c_int = 0;
+    let mut minor: std::os::raw::c_int = 0;
+    // SAFETY: `device` is the active context's handle returned above and
+    // `major`/`minor` are valid out-pointers.
+    let status_major = unsafe {
+        sys::cuDeviceGetAttribute(
+            &mut major,
+            sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+            device,
+        )
+    };
+    if status_major != sys::cudaError_enum_CUDA_SUCCESS {
+        return Err(format!(
+            "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MAJOR) failed with CUresult={status_major}"
+        ));
+    }
+    let status_minor = unsafe {
+        sys::cuDeviceGetAttribute(
+            &mut minor,
+            sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+            device,
+        )
+    };
+    if status_minor != sys::cudaError_enum_CUDA_SUCCESS {
+        return Err(format!(
+            "cuDeviceGetAttribute(COMPUTE_CAPABILITY_MINOR) failed with CUresult={status_minor}"
+        ));
+    }
+    let allow_unverified = arch_preflight::allow_unverified_arch_from_os(
+        std::env::var_os(arch_preflight::ALLOW_UNVERIFIED_ARCH_ENV).as_deref(),
+    );
+    arch_preflight::validate_compute_capability(major, minor, allow_unverified)
+}
+
 fn main() {
     validate_flash_parity_stop_mode().expect("validate Flash parity L0 stop mode");
     // The DSpark speculative-decoding arm was removed in commit 93423d8 (2026-10-01);
@@ -150,6 +173,9 @@ fn main() {
     }
 
     let context = CudaContext::new(0).expect("create CUDA context");
+    if let Err(message) = preflight_cuda_compute_capability() {
+        panic!("CUDA compute capability preflight failed: {message}");
+    }
     let stream = context.default_stream();
     let module = kernels::load(&context).expect("load embedded Rust PTX");
 

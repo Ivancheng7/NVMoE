@@ -417,3 +417,24 @@ pub(crate) fn stationary_final_phase_profile_json(
         top_level_attributed_ns,
     ))
 }
+
+pub(crate) fn median_p95_ms(samples: &[u64]) -> (f64, f64) {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let middle = sorted.len() / 2;
+    let median = (sorted[middle - 1] as f64 + sorted[middle] as f64) / 2.0;
+    let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1] as f64;
+    (median / 1_000_000.0, p95 / 1_000_000.0)
+}
+
+#[cfg(test)]
+pub(crate) fn median_u64(samples: &[u64]) -> u64 {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        sorted[middle - 1].saturating_add(sorted[middle]) / 2
+    } else {
+        sorted[middle]
+    }
+}

@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NVMoE Commit 6634a71 改动示意图</title>
+<style>
+:root{
+  --bg:#f6f4ee; --bg2:#efece3; --card:#fffdf9; --ink:#1f1f1c; --ink2:#4a473f;
+  --muted:#76705f; --line:#e2dbcb; --line2:#d3c9b4;
+  --ok:#238256; --ok-bg:#e9f7ef; --err:#cc3d28; --err-bg:#fdf0ed;
+  --warn:#b57610; --primary:#2569a8; --primary-bg:#eaf3fb;
+  --shadow:0 1px 1px rgba(60,50,30,.04), 0 10px 30px -18px rgba(60,45,20,.35);
+  --radius:14px;
+}
+[data-theme="dark"]{
+  --bg:#12130f; --bg2:#191a15; --card:#1c1d18; --ink:#ece9df; --ink2:#c3bfb2;
+  --muted:#8f8a7b; --line:#2c2d26; --line2:#3a3b32;
+  --ok:#4fc48c; --ok-bg:#14281e; --err:#ff7a52; --err-bg:#2a1712;
+  --warn:#e8b03f; --primary:#5aa6e0; --primary-bg:#142332;
+  --shadow:0 1px 1px rgba(0,0,0,.4), 0 14px 40px -22px rgba(0,0,0,.9);
+}
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--ink);
+  font-family:"PingFang SC","Microsoft YaHei","Segoe UI",system-ui,-apple-system,sans-serif;
+  line-height:1.6; font-size:14px; -webkit-font-smoothing:antialiased;
+}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.wrap{max-width:1160px;margin:0 auto;padding:24px 22px 48px}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:14px;padding-bottom:18px;border-bottom:1px solid var(--line)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.chip{font-size:12px;padding:4px 10px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--muted)}
+.chip.ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,var(--line));background:var(--ok-bg);font-weight:600}
+.chip.primary{color:var(--primary);border-color:color-mix(in srgb,var(--primary) 35%,var(--line));background:var(--primary-bg);font-weight:600}
+button.theme-btn{cursor:pointer;font-size:12px;padding:5px 12px;border-radius:999px;border:1px solid var(--line2);background:var(--card);color:var(--ink)}
+h1{margin:6px 0 4px;font-size:22px;letter-spacing:-.01em}
+h2{margin:0;font-size:15px}
+.sub{color:var(--muted);font-size:12.5px;margin:0}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin:18px 0}
+@media(max-width:860px){.kpis{grid-template-columns:repeat(2,1fr)}}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px;box-shadow:var(--shadow)}
+.kpi .label{font-size:12px;color:var(--muted)}
+.kpi .val{font-size:24px;font-weight:800;margin:4px 0 2px;font-variant-numeric:tabular-nums}
+.kpi .meta{font-size:11.5px;color:var(--muted)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:18px;box-shadow:var(--shadow);margin-bottom:18px}
+.card-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px}
+.seg{display:inline-flex;background:var(--bg2);border:1px solid var(--line);border-radius:10px;padding:3px;gap:2px}
+.seg button{border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:600;padding:5px 11px;border-radius:7px;cursor:pointer}
+.seg button.active{background:var(--primary);color:#fff}
+.svg-wrap{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:12px;overflow-x:auto}
+.svg-node{cursor:pointer;transition:opacity .2s}
+.svg-node:hover{opacity:.92}
+.node-selected rect.box{stroke-width:2.6px !important}
+.inspector{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:14px;padding:14px 16px;background:var(--bg);border:1px solid var(--line);border-radius:12px;font-size:12.5px}
+@media(max-width:760px){.inspector{grid-template-columns:1fr}}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+@media(max-width:920px){.grid2{grid-template-columns:1fr}}
+.ab-row{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
+.ab-row.hl{border-color:var(--ok);background:color-mix(in srgb,var(--ok-bg) 45%,var(--bg))}
+.ab-top{display:flex;justify-content:space-between;gap:8px;font-size:12.5px;margin-bottom:6px}
+.bar-line{display:grid;grid-template-columns:62px 1fr 74px;align-items:center;gap:8px;font-size:12px;margin-top:4px}
+.track{height:10px;border-radius:999px;background:var(--card);border:1px solid var(--line);overflow:hidden;display:flex}
+.fill{height:100%;transition:width .35s cubic-bezier(.22,1,.36,1)}
+.file-list{max-height:385px;overflow-y:auto;padding-right:4px}
+.file-item{background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;margin-bottom:7px;font-size:12px}
+.file-top{display:flex;justify-content:space-between;gap:8px;margin-bottom:5px}
+select{background:var(--bg);color:var(--ink);border:1px solid var(--line2);border-radius:8px;padding:4px 9px;font-size:12px}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--muted);margin-top:8px}
+.dot{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+footer{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px 18px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;font-size:12.5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="chips">
+        <span class="chip primary mono">main @ 6634a71</span>
+        <span class="chip mono">parent: de04528</span>
+        <span class="chip">RTX 5060 Ti 16 GB · sm_120 · CUDA 12.8</span>
+      </div>
+      <h1>NVMoE Stage 3 止血瘦身与 Predictor B 切除 — 改动示意图</h1>
+      <p class="sub">点击架构图任意模块查看源码级改前缺陷与改后方案，支持切换「Diff 全景 / 改前 / 改后」与真机三臂消融数据。</p>
+    </div>
+    <div class="chips">
+      <span class="chip ok">✓ Rust 30/30</span>
+      <span class="chip ok">✓ Python 58/58</span>
+      <span class="chip ok">✓ 8-step bit-exact</span>
+      <button class="theme-btn" id="theme-toggle">切换深色/浅色</button>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><div class="label">代码净瘦身</div><div class="val mono" style="color:var(--ok)">-1,711 行</div><div class="meta mono">17 文件 (+4,459 / -6,170)</div></div>
+    <div class="kpi"><div class="label">修复 P0 缺陷</div><div class="val mono" style="color:var(--primary)">8 项</div><div class="meta">竞态 / 泄漏 / 死锁 / UTF-8</div></div>
+    <div class="kpi"><div class="label">预取无效读盘</div><div class="val mono" style="color:var(--ok)">0.00 GB</div><div class="meta">原 +4.67~6.51 GB · 命中 100%</div></div>
+    <div class="kpi"><div class="label">回收隐形开销</div><div class="val mono" style="color:var(--primary)">76.5 MiB</div><div class="meta">死锁页内存 + 258 sync/tok</div></div>
+    <div class="kpi"><div class="label">切除 CUDA 核</div><div class="val mono" style="color:var(--warn)">10 个</div><div class="meta">4 死核 + 3 预测核 + 3 移出 PTX</div></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>全链路推理架构改动图（点击节点查看详情）</h2>
+        <p class="sub">虚线红框为本提交切除的 Slop 与负收益路径，实线绿框为 P0 加固后的生产主链</p>
+      </div>
+      <div class="seg">
+        <button data-mode="diff" class="mode-btn active">对比全景 (Diff)</button>
+        <button data-mode="before" class="mode-btn">改前 (de04528)</button>
+        <button data-mode="after" class="mode-btn">改后 (6634a71)</button>
+      </div>
+    </div>
+
+    <div class="svg-wrap">
+      <svg viewBox="0 0 1060 445" style="width:100%;min-width:820px;height:auto;display:block" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="var(--ok)"/></marker>
+          <marker id="arr-err" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1L10 5L0 9z" fill="var(--err)"/></marker>
+        </defs>
+        <text x="16" y="22" font-size="11.5" font-weight="700" fill="var(--muted)">① 入口与显存治理</text>
+        <text x="275" y="22" font-size="11.5" font-weight="700" fill="var(--muted)">② 43 层主执行链 (Attention + Routed MoE)</text>
+        <text x="835" y="22" font-size="11.5" font-weight="700" fill="var(--muted)">③ 输出与测试验证</text>
+        <line x1="255" y1="10" x2="255" y2="435" stroke="var(--line2)" stroke-dasharray="4 4"/>
+        <line x1="815" y1="10" x2="815" y2="435" stroke="var(--line2)" stroke-dasharray="4 4"/>
+
+        <path d="M235 80L275 80" stroke="var(--ok)" stroke-width="1.8" fill="none" marker-end="url(#arr-ok)"/>
+        <path d="M235 190L275 190" stroke="var(--ok)" stroke-width="1.8" fill="none" marker-end="url(#arr-ok)"/>
+        <path d="M525 85L555 85" stroke="var(--ok)" stroke-width="1.8" fill="none" marker-end="url(#arr-ok)"/>
+        <path d="M525 195L555 195" stroke="var(--ok)" stroke-width="1.8" fill="none" marker-end="url(#arr-ok)"/>
+        <path d="M795 120L835 120" stroke="var(--ok)" stroke-width="1.8" fill="none" marker-end="url(#arr-ok)"/>
+        <path d="M940 165L940 205" stroke="var(--ok)" stroke-width="1.8" fill="none" marker-end="url(#arr-ok)"/>
+        <path id="edge-pred-b" d="M400 245L400 315L555 340" stroke="var(--err)" stroke-width="1.6" stroke-dasharray="5 4" fill="none" marker-end="url(#arr-err)"/>
+        <path id="edge-hash" d="M400 245L400 295L555 280" stroke="var(--ok)" stroke-width="1.8" fill="none" marker-end="url(#arr-ok)"/>
+
+        <g class="svg-node" data-id="gateway" transform="translate(16,42)">
+          <rect class="box" width="218" height="84" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">HTTP 网关 &amp; 入口</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">c/openai_server.py · main.rs</text>
+          <text x="12" y="58" font-size="11" fill="var(--ok)">✓ 首 token 超时 120s → 可配 600s</text>
+          <text x="12" y="73" font-size="11" fill="var(--ok)">✓ 修复 main.rs 断链与过时注释</text>
+        </g>
+
+        <g class="svg-node" data-id="budget" transform="translate(16,144)">
+          <rect class="box" width="218" height="102" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">统一 FlashVramBudget</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">b2_runtime.rs · generate.rs</text>
+          <text x="12" y="58" font-size="11" fill="var(--ok)">✓ 统一 3 套打架 Headroom (1024M)</text>
+          <text x="12" y="74" font-size="11" fill="var(--ok)">✓ 修正 scratch 估算 &amp; OOM 拦截</text>
+          <text x="12" y="90" font-size="11" fill="var(--ok)">✓ batched_ffn_scratch 释放再分配</text>
+        </g>
+
+        <g class="svg-node node-removed" data-id="deadcode" transform="translate(16,266)">
+          <rect class="box" width="218" height="154" rx="10" fill="var(--err-bg)" stroke="var(--err)" stroke-width="1.6" stroke-dasharray="6 4"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--err)">✕ 已切除：历史死代码</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">generate.rs · b2_* · v4_serve.rs</text>
+          <text x="12" y="60" font-size="11" fill="var(--ink)">• 删 >1,150 行不可达 B2/B4 路径</text>
+          <text x="12" y="78" font-size="11" fill="var(--ink)">• 拆解 1,101 行上帝函数与 IIFE</text>
+          <text x="12" y="96" font-size="11" fill="var(--ink)">• 删 4 个 0 引用死 CUDA 核</text>
+          <text x="12" y="114" font-size="11" fill="var(--ink)">• 3 仅测核标 #[cfg(test)] 移出 PTX</text>
+          <text x="12" y="132" font-size="11" fill="var(--ink)">• 去重 7 对复制粘贴核</text>
+        </g>
+
+        <g class="svg-node" data-id="attention" transform="translate(275,42)">
+          <rect class="box" width="250" height="106" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">编排与 Attention / Sinkhorn</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">generate.rs · attention_device_chain.rs</text>
+          <text x="12" y="58" font-size="11" fill="var(--ok)">✓ ActiveLayerGuard 堵 5 处常驻层泄漏</text>
+          <text x="12" y="74" font-size="11" fill="var(--ok)">✓ 修 device_attention topk >1024 静默失败</text>
+          <text x="12" y="90" font-size="11" fill="var(--ok)">✓ 删 56,416 次/tok 无人读 Sinkhorn trace</text>
+        </g>
+
+        <g class="svg-node" data-id="routed" transform="translate(275,164)">
+          <rect class="box" width="250" height="82" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">Routed 执行与 6-Lane 调度</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">layer_rows.rs · expert_slot.rs</text>
+          <text x="12" y="58" font-size="11" fill="var(--ok)">✓ 砍 258 sync/tok + 516 elapsed_ms</text>
+          <text x="12" y="73" font-size="11" fill="var(--ok)">✓ 回收 76.5 MiB 死锁页 + RAII Guard</text>
+        </g>
+
+        <g class="svg-node" data-id="vramcache" transform="translate(555,42)">
+          <rect class="box" width="240" height="148" rx="10" fill="var(--ok-bg)" stroke="var(--ok)" stroke-width="1.8"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">VRAM L1 路由专家缓存</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">vram_expert_cache.rs (核心留用)</text>
+          <text x="12" y="58" font-size="11" fill="var(--ok)">✓ Hit 零 cuMemGetInfo_v2 + 锁存</text>
+          <text x="12" y="75" font-size="11" fill="var(--ok)">✓ 锁外分配 VramExpertWeightSlot</text>
+          <text x="12" y="92" font-size="11" fill="var(--ok)">✓ wait+record 事件链消并发竞态</text>
+          <text x="12" y="109" font-size="11" fill="var(--ok)">✓ Lease Drop 守卫防永久泄漏</text>
+          <text x="12" y="126" font-size="11" fill="var(--ok)">✓ 修 Prefill 衰减 Protected 频次</text>
+          <text x="12" y="141" font-size="11" fill="var(--muted)">实测 Decode 中位 -50.6% / I/O -38.4%</text>
+        </g>
+
+        <g class="svg-node" data-id="hashprefetch" transform="translate(555,204)">
+          <rect class="box" width="240" height="96" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">L0..2 确定性预取 (hash_only)</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">expert_prefetch.rs · env_flags.rs</text>
+          <text x="12" y="58" font-size="11" fill="var(--ok)">✓ 100% 命中 · 0.00 GB 浪费读盘</text>
+          <text x="12" y="74" font-size="11" fill="var(--ok)">✓ worker catch_unwind 消死锁</text>
+          <text x="12" y="90" font-size="11" fill="var(--ok)">✓ 诚实 physical_read_bytes 账本</text>
+        </g>
+
+        <g class="svg-node node-removed" data-id="predictorb" transform="translate(555,314)">
+          <rect class="box" width="240" height="106" rx="10" fill="var(--err-bg)" stroke="var(--err)" stroke-width="1.8" stroke-dasharray="6 4"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--err)">✕ 已彻底切除：Predictor B</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">CrossLayerRouterPredictor + 3 CUDA 核</text>
+          <text x="12" y="58" font-size="11" fill="var(--ink)">• 含 WARP_RED 跨 warp 数据竞争</text>
+          <text x="12" y="74" font-size="11" fill="var(--ink)">• L3..42 误报 53–61%，废盘 +6.51 GB</text>
+          <text x="12" y="90" font-size="11" fill="var(--ink)">• 冷盘 E2E 反慢 +0.93s，稳态反慢</text>
+        </g>
+
+        <g class="svg-node" data-id="finalhead" transform="translate(835,42)">
+          <rect class="box" width="210" height="122" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">BF16 Final Head</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">final_head.rs (-139 行)</text>
+          <text x="12" y="58" font-size="11" fill="var(--ok)">✓ argmax 加 is_finite() 防 NaN</text>
+          <text x="12" y="75" font-size="11" fill="var(--ok)">✓ 去掉每步 16K 假零向量分配</text>
+          <text x="12" y="92" font-size="11" fill="var(--ok)">✓ 接入统一 headroom 预算</text>
+          <text x="12" y="109" font-size="11" fill="var(--ok)">✓ 删离线 replay 死代码</text>
+        </g>
+
+        <g class="svg-node" data-id="streaming" transform="translate(835,205)">
+          <rect class="box" width="210" height="95" rx="10" fill="var(--card)" stroke="var(--ok)" stroke-width="1.6"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">Serve 增量流式解码</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">IncrementalTokenDecoder</text>
+          <text x="12" y="58" font-size="11" fill="var(--ok)">✓ 彻底修复 UTF-8 重吐整段历史</text>
+          <text x="12" y="75" font-size="11" fill="var(--ok)">✓ 16-tok 滑窗，O(N²) → O(N)</text>
+          <text x="12" y="90" font-size="11" fill="var(--muted)">支持中文/4字节 emoji 跨 token</text>
+        </g>
+
+        <g class="svg-node" data-id="tests" transform="translate(835,314)">
+          <rect class="box" width="210" height="106" rx="10" fill="var(--card)" stroke="var(--primary)" stroke-width="1.6"/>
+          <text x="12" y="22" font-size="12" font-weight="700" fill="var(--ink)">去 Slop 测试 &amp; P0 回归</text>
+          <text x="12" y="40" font-size="11" fill="var(--muted)">tests.rs · test_openai_server.py</text>
+          <text x="12" y="58" font-size="11" fill="var(--err)">✕ 删 0 断言假测试与 +2.0 假 bias</text>
+          <text x="12" y="75" font-size="11" fill="var(--ok)">✓ 新增 5 项 P0 回归单测</text>
+          <text x="12" y="92" font-size="11" fill="var(--ok)">✓ 修复 1 项预热 decay 参数 bug</text>
+        </g>
+      </svg>
+    </div>
+
+    <div class="inspector">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+          <span id="ins-badge" class="chip mono"></span>
+          <strong id="ins-title" style="font-size:14px"></strong>
+        </div>
+        <div id="ins-files" class="mono" style="color:var(--muted);font-size:11.5px;margin-bottom:8px"></div>
+        <div style="font-weight:700;color:var(--err);margin-bottom:4px">改前问题（de04528）：</div>
+        <div id="ins-before" style="color:var(--ink2)"></div>
+      </div>
+      <div>
+        <div style="font-weight:700;color:var(--ok);margin-bottom:4px">改后方案（6634a71）：</div>
+        <div id="ins-after" style="margin-bottom:10px"></div>
+        <div style="font-weight:700;color:var(--primary);margin-bottom:4px">实测验证 / 收益：</div>
+        <div id="ins-impact" style="color:var(--ink2)"></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>RTX 5060 Ti 真机三臂消融（切除 Predictor B 铁证）</h2>
+          <p class="sub">同二进制 100% 逐位一致；红条为预取猜错浪费读盘</p>
+        </div>
+        <div class="seg">
+          <button data-wl="w2_warm" class="wl-btn active">180t 暖盘</button>
+          <button data-wl="w2_cold" class="wl-btn">180t 冷盘</button>
+          <button data-wl="w1_cold" class="wl-btn">极冷 1t</button>
+        </div>
+      </div>
+      <div id="ablation-body"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>17 文件改动热力分布（总净删 -1,711 行）</h2>
+          <p class="sub">绿条新增 / 红条删除，按改动量降序</p>
+        </div>
+        <select id="file-filter">
+          <option value="all">全部 17 个文件</option>
+          <option value="core">编排 / 预算 / 网关</option>
+          <option value="cache">缓存 / 预取 / Routed</option>
+          <option value="kernel">内核 / Attention / Head</option>
+          <option value="test">测试文件</option>
+        </select>
+      </div>
+      <div id="file-bars" class="file-list"></div>
+    </section>
+  </div>
+
+  <footer>
+    <div>
+      <strong>下一步真提速主攻点：</strong>
+      <span style="color:var(--ink2)">① 修 180-tok Prefill 后 step 1 的 100% <code class="mono">vram_bypass</code> 衔接 → ② 消灭每 token ~250 次 <code class="mono">stream.synchronize()</code>（真全 GPU 驻留） → ③ 重写 <code class="mono">wo_a</code> 合并访存 + FP4 激活预解包 + 多行 Batched Attention</span>
+    </div>
+    <span class="mono" style="color:var(--muted)">commit 6634a715</span>
+  </footer>
+</div>
+
+<script>
+const NODE_DETAILS = {
+  predictorb: {
+    badge: '已彻底切除', color: 'var(--err)', title: 'CrossLayerRouterPredictor（Predictor B）',
+    files: 'expert_prefetch.rs · kernels_module.rs · layer_rows.rs · env_flags.rs · tests.rs',
+    before: '跳过整层 FFN 残差 + 4×4 Sinkhorn + 下层 Attention 猜专家，导致 L3..42 真实误报率高达 53%–61%；预计算核存在 WARP_RED[0..3] 跨 warp Shared Memory WAR 竞态；每 token 强制主线程 sync 40 次；预取猜错的 4.67–6.51 GB 物理读盘从未计入 README 统计。',
+    after: '整块删除 CrossLayerRouterPredictor、3 个预测 CUDA 核（含 router_sqrtsoftplus）及 L3..10 / L11..42 硬编码限流；默认切换为纯 L0..2 确定性 tid2eid 预取（mode="hash_only"），并收口单调用方泛型封装 PrefetchPoolCore。',
+    impact: '极冷 1-tok E2E 更快，180-tok 中文冷盘稳态中位从 295.3 → 278.7 ms/tok（快 16.6 ms），浪费读盘直接从 6.51 GB 归零至 0.000 GB。'
+  },
+  vramcache: {
+    badge: 'P0 加固 + 留用核心', color: 'var(--ok)', title: 'VRAM L1 路由专家缓存',
+    files: 'rust/colibri-cuda/src/vram_expert_cache.rs',
+    before: 'prepare_access 在查表判断 Hit 之前就无条件调用 cuMemGetInfo_v2()，显存触及 headroom 后永久每 token 打 258 次 WDDM ioctl；Batched Prefill 持锁做 GPU 分配；多流并发 Hit 共用单 last_use_event 存在覆写竞态；Lease 无 Drop 守卫；probation_cap 为 0 读取死字段；BatchedPrefill 触发全局衰减把 Protected 热专家频次腰斩。',
+    after: '仅确认 Miss 且需新分配时懒查显存并锁存 headroom_exhausted；拆分两阶段锁外分配将 VramExpertWeightSlot::new 移出互斥锁；release_hit 改为 order_stream.wait(&slot.last_use_event) 后再 record 形成事件链；增加 Lease Drop 守卫；仅 Decode 推进衰减且 Bypass 不污染频率表；删除死字段与重言式分支。',
+    impact: '180-tok 实测 VRAM L1 将 Decode 中位从 621.8 压到 307.3 ms/tok（-50.6%），总物理读盘 103.25 → 63.60 GB（-38.4%），现已消除并发与泄漏隐患。'
+  },
+  hashprefetch: {
+    badge: '保留 + 诚实记账', color: 'var(--ok)', title: 'L0..2 确定性 Hash 预取（hash_only）',
+    files: 'expert_prefetch.rs · env_flags.rs · generate.rs',
+    before: 'worker_loop 无 catch_unwind，读盘 panic 后槽位卡死 Reading 导致 cancel_and_drain() 永久死锁；COLIBRI_V4_PREFETCH_CAP=0 仍对 L0..2 硬返回 6；账本漏算 cancel 丢弃与浪费读盘。',
+    after: 'worker_loop 包裹 catch_unwind，panic 自动复位槽位并唤醒；CAP=0 严格返回 0；新增 physical_read_bytes 与 total_physical_routed_read_bytes 诚实账本；保留 L0..2 确定性 tid2eid 表 6 专家预取。',
+    impact: '真机实测命中率 100.0%、wasted = 0、0.000 GB 浪费读盘，稳定节省 L0..2 路由耗时 -8~12 ms/tok。'
+  },
+  routed: {
+    badge: 'P0 防泄漏 + 去开销', color: 'var(--ok)', title: 'Routed 执行与 6-Lane 并发调度',
+    files: 'layer_rows.rs · expert_slot.rs',
+    before: 'step_flash_layer_device_fast 在 prepare_access 后有 3 处 ? 早退泄漏 VRAM Lease；层末在已同步后仍循环对 6 槽做 258 次/tok 多余 slot.complete.synchronize() + 516 次 elapsed_ms()；ExpertSlot::new_empty_for 白分配 76.5 MiB 从不读写的死锁页主机缓冲；RoutedWorkerPool::new 静默忽略线程绑定错误。',
+    after: '引入 FastLayerResourceGuard / BatchedLayerResourceGuard / BatchedVramLeaseGuard 保证早退或 panic 100% 归还资源；删掉 258 次多余同步并将 elapsed_ms 门控在 profile 模式；死锁页字段改为 Option 懒分配立省 76.5 MiB 锁页 RAM；绑定错误向上传播。',
+    impact: '消除资源/显存泄漏风险，减少默认推理主机同步开销，并立省 76.5 MiB 不可换出主机锁页内存。'
+  },
+  attention: {
+    badge: 'P0 越界修复 + 去死写', color: 'var(--ok)', title: '编排保护、Attention 与 Sinkhorn',
+    files: 'generate.rs · attention_device_chain.rs · device_attention.rs · kernels_module.rs',
+    before: 'resident[layer].take() 后存在 5 处 ? 早退导致 Serve 永久丢失常驻层；device_attention.rs 将未 clamp 的 csa_compressed_rows 传作 topk（>1024 行核内静默 return）；AttentionDeviceScratch 与 FfnDeviceScratch 分配并传入非空 Sinkhorn trace，每 token 白写 56,416 个无人读取的调试浮点。',
+    after: '引入 ActiveLayerGuard 自动归还 resident[layer]；device_attention.rs 按 spec.index_topk.min(INDEX_TOPK) 钳制；Sinkhorn 传空切片跳过死写；kernels_module.rs 净删 517 行（删 4 死核 + 3 预测核，3 仅测核移出 PTX，去重 7 对复制粘贴核）。',
+    impact: '消除长上下文静默算错与 Serve 权重退化隐患，显著压缩生产 PTX 体积。'
+  },
+  budget: {
+    badge: '统一显存治理', color: 'var(--ok)', title: '统一 FlashVramBudget 与 Batched Scratch',
+    files: 'b2_runtime.rs · generate.rs · final_head.rs',
+    before: '三套硬编码 Headroom 打架：FlashVramBudget 读 1024 MiB、固定权重死守 2 GiB、BF16 Head 死守 512 MiB；scratch 估算写死 256 MiB 严重低估；batched_ffn_scratch 先 alloc 新再 drop 旧（瞬时 2× 峰值），小 chunk=2 时把 80 MiB 预留空间清零导致后续 128 行 chunk 撞 OOM。',
+    after: '三大显存分配器统一接入 COLIBRI_V4_VRAM_HEADROOM_MIB；修正运行时 scratch 估算并在不足最小 KV_WINDOW=128 时清晰报错；batched_ffn_scratch 重建前先 sync 释放旧缓冲，按 MAX_BATCHED_PREFILL_CHUNK 差额诚实保留余量。',
+    impact: '消除长上下文与变长多轮对话下的隐性 OOM 炸弹，配额语义单一清晰。'
+  },
+  gateway: {
+    badge: 'Serve 可用性修复', color: 'var(--ok)', title: 'OpenAI HTTP 网关与入口清理',
+    files: 'c/openai_server.py · rust/colibri-cuda/src/main.rs',
+    before: 'c/openai_server.py 写死首 token 超时 timeout=120s，超过 ~550–800 新 token 就被网关强发 CANCEL 掐断；main.rs:145 指向已删除的 DSpark 文档断链。',
+    after: '新增可校验环境变量 COLIBRI_FIRST_TOKEN_TIMEOUT_S（默认 600s）；更新取消机制过时注释与 main.rs 断链（改引 commit 93423d8）。',
+    impact: '58/58 OpenAI Server 单测全过，长上下文 Serve 不再被 120s 硬超时误杀。'
+  },
+  finalhead: {
+    badge: 'P0 数值安全 + 清理', color: 'var(--ok)', title: 'BF16 常驻 Final Head',
+    files: 'rust/colibri-cuda/src/final_head.rs (-139 行)',
+    before: 'step_timed 每 token 临时分配 vec![0.0; 4096] 假权重和 norm_f32 只为套出 normalized_bf16；CPU argmax 未检 NaN，logits[0] 为 NaN 时静默返回 token 0；try_new 绕过统一预算；残留 120+ 行离线 replay 死代码。',
+    after: '新增 final_hc_collapse_and_norm_cpu 零假分配；新增 argmax_finite_f32 跳过非有限值并全非有限报错；新增 try_new_with_headroom 接入统一 headroom；删除离线 replay 死代码。',
+    impact: '保持与 CPU 参考 8/8 步 100% 逐位一致，消除每步冗余分配与 NaN 静默错选风险。'
+  },
+  streaming: {
+    badge: 'P0 输出损坏修复', color: 'var(--ok)', title: 'Serve 增量 UTF-8 流式解码器',
+    files: 'rust/colibri-cuda/src/generate.rs: IncrementalTokenDecoder',
+    before: '每生成 1 个 token 就对完整 generated 重跑 tokenizer.decode（O(N²)），再用 strip_prefix().unwrap_or(&next) 取增量；中文/emoji 跨 token 产生 \\u{FFFD} 后补全时 strip_prefix 必失败，直接把整段历史回复重复发给客户端。',
+    after: '实现带 16-token 滑窗的 IncrementalTokenDecoder：单步 O(1)、全程 O(N)，尾部未闭合 \\u{FFFD} 暂存待下个 token 补全后再增量发出，EOS/结束时 flush，绝不重复吐历史。',
+    impact: '新增多字节中文与 4 字节 emoji 跨 token 回归单测覆盖，彻底根治流式复读 bug。'
+  },
+  deadcode: {
+    badge: '大瘦身 (-1,711 行)', color: 'var(--err)', title: '历史 B2/B4 死代码、上帝函数与死核清理',
+    files: 'generate.rs (-991) · b2_runtime.rs (-137) · b2_generate.rs (-74) · kernels_module.rs (-517)',
+    before: '保留了 >1,150 行 0 调用的旧 B2/B4 路径，run_v4_b2_generate_arm 膨胀至 1,101 行套 1,060 行 IIFE 闭包；kernels_module.rs 塞进 4 个 0 引用死核、3 个混入生产 PTX 的仅测核以及 7 对逐字复制核。',
+    after: '彻底删除不可达 B2/B4 死代码，移除恒为 1 的 const REQUESTS 与空 lanes 参数，用 RunCleanupGuard 拆掉 1,060 行闭包并抽离 5 个 helper；删除 4 死核、3 仅测核标 #[cfg(test)]、7 对核抽 #[inline(always)] 去重。',
+    impact: '17 文件累计删除 6,170 行、净瘦身 -1,711 行，回归 AGENTS.md 小而直接原则。'
+  },
+  tests: {
+    badge: '单测去水分 + 加固', color: 'var(--primary)', title: '测试去 Slop 与 P0 回归补齐',
+    files: 'rust/colibri-cuda/src/tests.rs · vram_expert_cache.rs · c/tests/test_openai_server.py',
+    before: 'tests.rs 含零断言假单测与给 6 个专家硬灌 bias=2.0..1.25（噪声 40 倍）自嗨的预测器测试；vram_expert_cache 跨流单测因中途 to_host_vec 同步掩盖竞态；新 prefill 单测因 decay_period=8 与 20 步预热冲突失败。',
+    after: '删除零断言测试与 Predictor B 假自检；修复跨流测试与 prefill 保护单测；去重 60 行复制 FP8 参考函数；新增 5 项硬核 P0 回归测试。',
+    impact: '全量关键测试 30/30 Rust PASS + 58/58 Python PASS，0 FAIL。'
+  }
+};
+
+const ABLATION = {
+  w2_warm: {
+    subtitle: '180-tok 真实中文长 Prompt + 16-step（暖盘两轮交错均值，L1=0 对照）', maxMs: 650, maxGb: 108,
+    rows: [
+      { name: 'L1=0 (无缓存)', ms: 621.8, e2e: '53.90s', logicGb: 103.25, wasteGb: 0.00, note: '基线对照', color: 'var(--muted)' },
+      { name: 'off (纯 VRAM L1)', ms: 307.3, e2e: '51.11s', logicGb: 63.60, wasteGb: 0.00, note: '中位 -50.6%', color: 'var(--primary)' },
+      { name: 'hash_only (新默认)', ms: 304.8, e2e: '50.31s', logicGb: 63.56, wasteGb: 0.00, note: '100%命中 · E2E最优', color: 'var(--ok)', hl: true },
+      { name: 'full (+Predictor B)', ms: 299.4, e2e: '50.35s', logicGb: 63.64, wasteGb: 6.52, note: '误报53% · 废盘+6.52GB', color: 'var(--warn)' }
+    ]
+  },
+  w2_cold: {
+    subtitle: '180-tok 真实中文长 Prompt + 16-step（drop_caches 真冷盘，稳态 s5..15 中位）', maxMs: 420, maxGb: 72,
+    rows: [
+      { name: 'off (纯 VRAM L1)', ms: 283.6, e2e: '50.72s', logicGb: 59.59, wasteGb: 0.00, note: 'Dec均 382.0ms', color: 'var(--primary)' },
+      { name: 'hash_only (新默认)', ms: 278.7, e2e: '50.63s', logicGb: 59.86, wasteGb: 0.00, note: '稳态最快 · 0浪费', color: 'var(--ok)', hl: true },
+      { name: 'full (+Predictor B)', ms: 295.3, e2e: '49.92s', logicGb: 59.68, wasteGb: 6.51, note: '稳态反慢+16.6ms · 误报61%', color: 'var(--warn)' }
+    ]
+  },
+  w1_cold: {
+    subtitle: '极冷 1-tok + 16-step（drop_caches × 2 轮正反序，Predictor B 理论主场）', maxMs: 780, maxGb: 30,
+    rows: [
+      { name: 'off (纯 VRAM L1)', ms: 698.9, e2e: '27.01s', logicGb: 22.59, wasteGb: 0.00, note: 'E2E 最快', color: 'var(--primary)' },
+      { name: 'hash_only (新默认)', ms: 717.9, e2e: '27.44s', logicGb: 22.59, wasteGb: 0.00, note: 'L0..2 稳省-11.5ms · 0浪费', color: 'var(--ok)', hl: true },
+      { name: 'full (+Predictor B)', ms: 691.3, e2e: '27.94s', logicGb: 22.47, wasteGb: 4.67, note: 'E2E反慢+0.93s · 废盘+4.67GB', color: 'var(--warn)' }
+    ]
+  }
+};
+
+const FILES = [
+  { path: 'rust/colibri-cuda/src/generate.rs', add: 1440, del: 2431, cat: 'core', tag: '拆上帝函数/UTF-8/Guard' },
+  { path: 'rust/colibri-cuda/src/layer_rows.rs', add: 810, del: 760, cat: 'cache', tag: 'RAII/砍258sync/删预测' },
+  { path: 'rust/colibri-cuda/src/kernels_module.rs', add: 383, del: 900, cat: 'kernel', tag: '删7核/3测试核/7对去重' },
+  { path: 'rust/colibri-cuda/src/vram_expert_cache.rs', add: 660, del: 398, cat: 'cache', tag: '零Hit探显存/事件链/防衰减' },
+  { path: 'rust/colibri-cuda/src/tests.rs', add: 302, del: 438, cat: 'test', tag: '删假单测/+4 P0回归' },
+  { path: 'rust/colibri-cuda/src/expert_prefetch.rs', add: 315, del: 400, cat: 'cache', tag: '切Predictor B/防死锁/账本' },
+  { path: 'rust/colibri-cuda/src/expert_slot.rs', add: 238, del: 182, cat: 'cache', tag: '省76.5MiB死锁页/去重' },
+  { path: 'rust/colibri-cuda/src/b2_runtime.rs', add: 106, del: 243, cat: 'core', tag: '统一headroom/删B2死代码' },
+  { path: 'rust/colibri-cuda/src/final_head.rs', add: 78, del: 217, cat: 'kernel', tag: '防NaN/去假分配/删replay' },
+  { path: 'rust/colibri-cuda/src/b2_generate.rs', add: 40, del: 114, cat: 'core', tag: '删B2/B4死结构体' },
+  { path: 'rust/colibri-cuda/src/attention_device_chain.rs', add: 6, del: 52, cat: 'kernel', tag: '删Sinkhorn trace死写' },
+  { path: 'rust/colibri-cuda/src/env_flags.rs', add: 22, del: 19, cat: 'cache', tag: '简化hash_only/修cap=0' },
+  { path: 'c/tests/test_openai_server.py', add: 30, del: 2, cat: 'test', tag: '+600s超时单测' },
+  { path: 'c/openai_server.py', add: 23, del: 3, cat: 'core', tag: '可配600s首token超时' },
+  { path: 'rust/colibri-cuda/src/device_attention.rs', add: 4, del: 3, cat: 'kernel', tag: '修topk >1024越界' },
+  { path: 'rust/colibri-cuda/src/v4_serve.rs', add: 0, del: 5, cat: 'core', tag: '删死函数validate_submit' },
+  { path: 'rust/colibri-cuda/src/main.rs', add: 2, del: 3, cat: 'core', tag: '修DSpark文档断链' }
+];
+
+function selectNode(id){
+  const d = NODE_DETAILS[id]; if(!d) return;
+  document.querySelectorAll('.svg-node').forEach(e=>e.classList.toggle('node-selected', e.dataset.id===id));
+  const b = document.getElementById('ins-badge');
+  b.textContent = d.badge; b.style.color = d.color; b.style.borderColor = d.color;
+  document.getElementById('ins-title').textContent = d.title;
+  document.getElementById('ins-files').textContent = d.files;
+  document.getElementById('ins-before').textContent = d.before;
+  document.getElementById('ins-after').textContent = d.after;
+  document.getElementById('ins-impact').textContent = d.impact;
+}
+
+function setMode(m){
+  document.querySelectorAll('.mode-btn').forEach(b=>b.classList.toggle('active', b.dataset.mode===m));
+  const rem = document.querySelectorAll('.node-removed');
+  const ep = document.getElementById('edge-pred-b'), eh = document.getElementById('edge-hash');
+  if(m==='after'){ rem.forEach(e=>e.style.opacity='.15'); ep.style.opacity='.12'; eh.style.opacity='1'; }
+  else if(m==='before'){ rem.forEach(e=>e.style.opacity='1'); ep.style.opacity='1'; eh.style.opacity='.3'; }
+  else { rem.forEach(e=>e.style.opacity='.94'); ep.style.opacity='.85'; eh.style.opacity='1'; }
+}
+
+function renderAblation(k){
+  const data = ABLATION[k];
+  document.querySelectorAll('.wl-btn').forEach(b=>b.classList.toggle('active', b.dataset.wl===k));
+  document.getElementById('ablation-body').innerHTML =
+    `<div style="font-size:12px;color:var(--muted);margin-bottom:10px">${data.subtitle}</div>` +
+    data.rows.map(r=>{
+      const mp = Math.min(100, r.ms/data.maxMs*100);
+      const lp = Math.min(100, r.logicGb/data.maxGb*100);
+      const wp = Math.min(100-lp, r.wasteGb/data.maxGb*100);
+      return `<div class="ab-row ${r.hl?'hl':''}">
+        <div class="ab-top"><strong style="color:${r.hl?'var(--ok)':'var(--ink)'}">${r.name}</strong><span class="mono" style="color:var(--muted)">E2E ${r.e2e} · ${r.note}</span></div>
+        <div class="bar-line"><span style="color:var(--muted)">Decode</span><div class="track"><div class="fill" style="width:${mp.toFixed(1)}%;background:${r.color}"></div></div><span class="mono" style="text-align:right">${r.ms.toFixed(1)} ms</span></div>
+        <div class="bar-line"><span style="color:var(--muted)">物理读盘</span><div class="track"><div class="fill" style="width:${lp.toFixed(1)}%;background:var(--primary)"></div>${r.wasteGb>0?`<div class="fill" style="width:${wp.toFixed(1)}%;background:var(--err)" title="浪费 ${r.wasteGb.toFixed(2)} GB"></div>`:''}</div><span class="mono" style="text-align:right;color:${r.wasteGb>0?'var(--err)':'var(--ink)'};font-weight:${r.wasteGb>0?700:400}">${(r.logicGb+r.wasteGb).toFixed(2)} GB</span></div>
+      </div>`;
+    }).join('') +
+    `<div class="legend"><span><i class="dot" style="background:var(--primary)"></i>有效逻辑读盘</span><span><i class="dot" style="background:var(--err)"></i>Predictor B 猜错浪费读盘（已归零）</span></div>`;
+}
+
+function renderFiles(cat){
+  const list = cat==='all' ? FILES : FILES.filter(f=>f.cat===cat);
+  const maxC = Math.max(...FILES.map(f=>f.add+f.del));
+  document.getElementById('file-bars').innerHTML = list.map(f=>{
+    const net = f.add - f.del;
+    const aw = Math.max(1, f.add/maxC*100), dw = Math.max(1, f.del/maxC*100);
+    return `<div class="file-item">
+      <div class="file-top"><span class="mono" style="font-weight:600">${f.path.replace('rust/colibri-cuda/src/','src/')}</span><span class="mono" style="color:${net<=0?'var(--ok)':'var(--warn)'}">${net>0?'+':''}${net} 行</span></div>
+      <div style="display:flex;align-items:center;gap:10px">
+        <div class="track" style="flex:1;height:8px">${f.add>0?`<div class="fill" style="width:${aw.toFixed(1)}%;background:var(--ok)"></div>`:''}${f.del>0?`<div class="fill" style="width:${dw.toFixed(1)}%;background:var(--err)"></div>`:''}</div>
+        <span style="color:var(--muted);white-space:nowrap">${f.tag}</span>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+document.querySelectorAll('.svg-node').forEach(e=>e.addEventListener('click',()=>selectNode(e.dataset.id)));
+document.querySelectorAll('.mode-btn').forEach(b=>b.addEventListener('click',()=>setMode(b.dataset.mode)));
+document.querySelectorAll('.wl-btn').forEach(b=>b.addEventListener('click',()=>renderAblation(b.dataset.wl)));
+document.getElementById('file-filter').addEventListener('change',e=>renderFiles(e.target.value));
+document.getElementById('theme-toggle').addEventListener('click',()=>{
+  const r = document.documentElement;
+  r.dataset.theme = r.dataset.theme === 'dark' ? 'light' : 'dark';
+});
+
+selectNode('predictorb'); setMode('diff'); renderAblation('w2_warm'); renderFiles('all');
+</script>
+</body>
+</html>

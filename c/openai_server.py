@@ -743,6 +743,31 @@ def generation_options(body, limit):
     return maximum, float(temperature), float(top_p), grammar
 
 
+def _parse_stat_fields(fields):
+    if len(fields) < 5 or fields[0] != "STAT":
+        raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
+    stats = {
+        "completion_tokens": int(fields[1]),
+        "tokens_per_second": float(fields[2]),
+        "cache_hit_percent": float(fields[3]),
+        "rss_gb": float(fields[4]),
+        "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
+        "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
+    }
+    if len(fields) > 7: stats["ttft_ms"] = float(fields[7])
+    if len(fields) > 8: stats["itl_ms"] = float(fields[8])
+    if len(fields) > 9: stats["stop_reason"] = fields[9]
+    for extra in fields[10:]:
+        if extra.startswith("ids="):
+            stats["generated_ids"] = [int(value) for value in extra[4:].split(",") if value]
+        elif extra.startswith("cached="):
+            cached = int(extra[7:])
+            if cached < 0:
+                raise RuntimeError(f"invalid engine cached token count: {extra}")
+            stats["cached_tokens"] = cached
+    return stats
+
+
 def read_engine_turn(stream, sentinel, on_bytes):
     pending = b""
     while True:
@@ -760,22 +785,7 @@ def read_engine_turn(stream, sentinel, on_bytes):
             pending = pending[-len(sentinel):]
 
     fields = stream.readline().decode("utf-8", "replace").strip().split()
-    if len(fields) < 5 or fields[0] != "STAT":
-        raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
-    stats = {
-        "completion_tokens": int(fields[1]),
-        "tokens_per_second": float(fields[2]),
-        "cache_hit_percent": float(fields[3]),
-        "rss_gb": float(fields[4]),
-        "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
-        "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
-    }
-    if len(fields) > 7: stats["ttft_ms"] = float(fields[7])
-    if len(fields) > 8: stats["itl_ms"] = float(fields[8])
-    if len(fields) > 9: stats["stop_reason"] = fields[9]
-    if len(fields) > 10 and fields[10].startswith("ids="):
-        stats["generated_ids"] = [int(value) for value in fields[10][4:].split(",") if value]
-    return stats
+    return _parse_stat_fields(fields)
 
 
 class Engine:
@@ -807,22 +817,7 @@ class Engine:
 
     @staticmethod
     def _stats(fields):
-        if len(fields) < 5 or fields[0] != "STAT":
-            raise RuntimeError(f"invalid engine status: {' '.join(fields)}")
-        stats = {
-            "completion_tokens": int(fields[1]),
-            "tokens_per_second": float(fields[2]),
-            "cache_hit_percent": float(fields[3]),
-            "rss_gb": float(fields[4]),
-            "prompt_tokens": int(fields[5]) if len(fields) > 5 else 0,
-            "length_limited": bool(int(fields[6])) if len(fields) > 6 else False,
-        }
-        if len(fields) > 7: stats["ttft_ms"] = float(fields[7])
-        if len(fields) > 8: stats["itl_ms"] = float(fields[8])
-        if len(fields) > 9: stats["stop_reason"] = fields[9]
-        if len(fields) > 10 and fields[10].startswith("ids="):
-            stats["generated_ids"] = [int(value) for value in fields[10][4:].split(",") if value]
-        return stats
+        return _parse_stat_fields(fields)
 
     def _fail_pending(self, error):
         with self.pending_lock:
@@ -1453,8 +1448,17 @@ class APIHandler(BaseHTTPRequestHandler):
     def usage(stats):
         prompt = stats["prompt_tokens"]
         completion = stats["completion_tokens"]
-        usage = {"prompt_tokens": prompt, "completion_tokens": completion,
-                 "total_tokens": prompt + completion}
+        raw_cached = stats.get("cached_tokens", 0)
+        if isinstance(raw_cached, bool) or not isinstance(raw_cached, int) or raw_cached < 0:
+            cached_tokens = 0
+        else:
+            cached_tokens = min(raw_cached, max(0, prompt))
+        usage = {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+            "prompt_tokens_details": {"cached_tokens": cached_tokens},
+        }
         metrics = {key: stats[key] for key in (
             "generated_ids", "ttft_ms", "itl_ms", "tokens_per_second", "stop_reason"
         ) if key in stats}
