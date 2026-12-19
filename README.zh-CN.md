@@ -18,7 +18,7 @@
 
 **NVMoE**（**NV**Me 直读流式 + **NV**IDIA 消费级显卡 + **MoE**）是基于 Rust 与 `cuda-oxide` 构建的全量 MoE 推理引擎，可在单张 16 GB 消费级显卡上运行官方全量 `deepseek-ai/DeepSeek-V4-Flash-0731`（revision `9e165c30e2704aec5d9d593cce3eebd58bbef1cb`，`156 GiB`，43 层，256 选 6 路由专家，单专家 `12.75 MiB`），并提供 CLI 与 OpenAI 兼容的 `/v1/chat/completions` HTTP SSE 服务。
 
-无需多卡 H100 集群或有损重量化，NVMoE 将 NVMe 到显存的数据搬运作为一等推理任务调度：权重存于 WSL 原生 ext4 块设备，统一 `FlashVramBudget` 将 16 GB 显存（`15.93 GiB`，实测峰值 `14.8–15.1 GiB`，`0 OOM`）精细划分为 43 层固定权重（`6.40 GiB`）、常驻 BF16 Final Head（`1.01 GiB`）、全模型压缩 GPU KV（`DeviceModelKvCache`）以及自动占满剩余空闲显存的 **VRAM L1 级路由专家缓存**（`440–476` 槽，`~5.5–5.9 GiB`），配合 6 流专家并行与跨层路由前瞻预取。
+无需多卡 H100 集群或有损重量化，NVMoE 将 NVMe 到显存的数据搬运作为一等推理任务调度：权重存于 WSL 原生 ext4 块设备，统一 `FlashVramBudget` 将 16 GB 显存（`15.93 GiB`，实测峰值 `14.8–15.1 GiB`，`0 OOM`）精细划分为 43 层固定权重（`6.40 GiB`）、常驻 BF16 Final Head（`1.01 GiB`）、全模型压缩 GPU KV（`DeviceModelKvCache`）以及自动占满剩余空闲显存的 **VRAM L1 级路由专家缓存**（`440–476` 槽，`~5.5–5.9 GiB`），配合 6 流专家并行与 `L0..2` 确定性 `tid2eid` 跨层预取。
 
 ## 单卡 16 GB RTX 5060 Ti（`sm_120`）实测结果
 
@@ -45,7 +45,7 @@
 | `E` | 路由 6 专家 6 流并行 fan-out（`9799a0c`） | `2.39 → 1.98 s/tok`（1-tok）；`1.581 s/tok`（32-tok） | CLI 与服务面交错配对 A/B（峰值显存 `8.24 GB`） |
 | `F` | 服务面跨请求显存常驻与路由槽位缓冲复用（`9dc963a`） | 第 2 请求起 TTFT `18.5–19.1s → 13.6–14.4s` | 跨请求 `344/344` 层全显存命中 |
 | **阶段 1+2 + 长上下文** | 全链路 GPU 驻留单 token 与唯一专家去重批处理 Prefill（4-row tiled FP4 `block32`）+ BF16 Final Head 常驻（`1.01 GiB`，`~5.6–6.2 ms/step`）+ `DeviceModelKvCache` + 解除 `128` 上下文硬限制（`COLIBRI_V4_MAX_CONTEXT=8192`，支持 `32768+`）+ GPU `indexer_topk_v4_f32`（32K 实测 `74.9 µs/call`）+ LRU `PrefixKvCache` | 服务面基线 `905–974 ms/tok`；叠加 0-stack FP4（OFF）达 `0.653–0.671 s/tok` | 保留 `KV_WINDOW = 128` 模型滑动窗语义的同时彻底解除 `128` 长度上限；统一 `FlashVramBudget` |
-| **阶段 3（当前默认）** | **FP4 核去栈优化**（`0 B stack, 0 STL/LDL`，提速 `7.7×–8.5×`）+ **VRAM L1 级路由专家缓存**（`440–476` 槽，`2Q/LFRU + TinyLFU`）+ **跨层路由前瞻预取**（`76.5 MiB` 独立锁页池，0 VRAM 污染）+ `PinnedHostBuffer` 异步传输与 Serve `CANCEL` 即时中断 | CLI **`0.289–0.338 s/tok`（`2.96–3.46 tok/s`）**；Live SSE **`360–380 ms/tok`（`2.63–2.78 tok/s`）** | 同二进制 A/B 提速 `1.79×–2.26×`，路由读盘直降 `51%–78.8%`，`100%` bit-exact（峰值 `14.8–15.1 GiB`，`0 OOM`） |
+| **阶段 3（当前默认，经 `6634a71` / `9999d6c` 加固）** | **FP4 核去栈优化**（`0 B stack, 0 STL/LDL`，提速 `7.7×–8.5×`）+ **VRAM L1 级路由专家缓存**（`440–476` 槽，`2Q/LFRU + TinyLFU`，事件链释放）+ **`L0..2` 确定性 `tid2eid` 预取**（`mode=hash_only`，100% 命中 / 0 浪费读盘，真卡消融诚实切除负收益 `L3..42` Predictor B）+ `PinnedHostBuffer` 异步传输、O(1) UTF-8 `IncrementalTokenDecoder`、`sm_120` 启动预检与纯 CPU 护栏测试 | CLI **`0.289–0.338 s/tok`（`2.96–3.46 tok/s`）**；Live SSE **`360–380 ms/tok`（`2.63–2.78 tok/s`）** | 同二进制 A/B 提速 `1.79×–2.26×`，路由读盘直降 `51%–78.8%`，`100%` bit-exact（峰值 `14.8–15.1 GiB`，`0 OOM`）；`6634a71` 切除 `L3..42` Predictor B 消除 `+4.67~6.52 GB` 废盘并修复 8 项 P0 并发/内存缺陷 |
 
 ![sm_120 16GB显存预算与多轮服务收益](docs/assets/readme/26-sm120-residency-tradeoff.svg)
 
@@ -72,15 +72,22 @@
 - **字节预算 LRU `PrefixKvCache` 与多轮零重传复用**：通过 `COLIBRI_V4_PREFIX_CACHE_MIB`（默认 `512 MiB`）管理前缀缓存，结合 Serve 连续多轮 GPU KV 零重传复用——3 轮对话 Turn 3（`>256` 上下文）TTFT 直降 **`-72.2%`**，精确 Prefix 命中恢复（`82/82` tok）TTFT 仅 **`11.99 ms`**。
 - **统一 `FlashVramBudget`**：按「固定权重 → BF16 Final Head → GPU KV 与 Scratch → 安全余量（`COLIBRI_V4_VRAM_HEADROOM_MIB`，默认 `1024 MiB`）→ 剩余显存全部划给 VRAM L1 专家缓存」顺序编排。
 
-### 3. VRAM L1 级路由专家缓存与跨层前瞻预取
-- **零拷贝 VRAM L1 路由专家缓存（`COLIBRI_V4_VRAM_EXPERT_CACHE_SLOTS`）**：自动利用剩余空闲 VRAM 分配约 `440–476` 槽（单专家 `12.75 MiB`，合计 `~5.5–5.9 GiB`）；命中时 **零读盘、零 PCIe H2D、零 D2D 拷贝**，直接驱动 FP4 内核执行。
-- **抗扫描与防冲刷策略**：采用 `2Q/LFRU + TinyLFU` 策略抵御 43 层循环扫描与批处理 prefill 冲刷，并在 Serve 模式下跨请求持久化（Live 3 轮 SSE 命中率 `77.3%–77.5%`，CLI 稳态命中率 `94.6%–98.8%`）。
-- **跨层路由前瞻预取（`COLIBRI_V4_CROSS_LAYER_PREFETCH`）**：`L0..2` 利用确定性 `tid2eid` 精确预取，`L3..42` 由轻量预测核异步预取至 `76.5 MiB` 独立主机锁页池（`0` VRAM 污染）。
-- **低竞争异步下发与即时中断**：`PinnedHostBuffer` 异步 H2D 与主线程直发 VRAM 命中消除 CUDA 驱动锁竞争；Serve `CANCEL` 支持即时中断并排空在途预取任务。
+### 3. VRAM L1 级路由专家缓存与 `L0..2` 确定性预取（真卡消融诚实切除负收益 `L3..42` Predictor B）
+- **零拷贝 VRAM L1 路由专家缓存（`COLIBRI_V4_VRAM_EXPERT_CACHE_SLOTS`）**：自动利用剩余空闲 VRAM 分配约 `440–476` 槽（单专家 `12.75 MiB`，合计 `~5.5–5.9 GiB`）；命中时 **零读盘、零 PCIe H2D、零 D2D 拷贝**，直接驱动 FP4 内核执行。多流 `release_hit` 通过显式 wait+record 事件链与 RAII Lease 守卫彻底消除 Use-After-Evict 竞态。
+- **抗扫描与防冲刷策略**：采用 `2Q/LFRU + TinyLFU` 策略抵御 43 层循环扫描并防止批处理 prefill 衰减或冲刷热解码专家，在 Serve 模式下跨请求持久化（Live 3 轮 SSE 命中率 `77.3%–77.5%`，CLI 稳态命中率 `94.6%–98.8%`）。
+- **真卡消融诚实切除负收益 `L3..42` Predictor B（`6634a71`）**：在 RTX 5060 Ti（`sm_120`）上的三臂真机消融实测表明，原 `L3..42` 投机预测器（`CrossLayerRouterPredictor` 及 3 个预测 CUDA 核）纯命中率仅 **`39.2%–47.4%`**（误报 `53%–61%`），白烧 **`+4.67~6.52 GB`** 无效物理读盘，并导致冷盘端到端耗时反慢 **`+0.93 s`**（冷盘 180-tok 稳态中位反慢 **`+16.6 ms/tok`**，`295.3` vs `278.7 ms/tok`）。因此工程上诚实**彻底切除 Predictor B 及其 3 个 CUDA 核**，仅保留 **100% 命中、0 浪费读盘的 `L0..2` 确定性 `tid2eid` 预取**（`COLIBRI_V4_CROSS_LAYER_PREFETCH`，`mode = hash_only`，`wasted = 0 / hit_rate = 1.0`，独立 `76.5 MiB` 主机锁页池，`0 B` VRAM 污染，全局 `IoConcurrencyGate` 限流最大 6 并发 `pread`，并引入 `physical_read_bytes` 诚实物理读盘记账）。完整消融对比图与源码 diff 见 [`docs/commit-6634a71-changes.html`](docs/commit-6634a71-changes.html)。
+- **低竞争异步下发、O(1) UTF-8 流式解码与即时中断**：`PinnedHostBuffer` 异步 H2D 与主线程直发 VRAM 命中消除 CUDA 驱动锁竞争；O(1) 滑窗 `IncrementalTokenDecoder` 彻底根治中文/4 字节 emoji 跨 token 流式复读问题；Serve `CANCEL` 支持即时中断并排空在途预取任务（工作线程内置 `catch_unwind` 防死锁）。
 
-### 4. `sm_120` 数值可复现基线
+### 4. `sm_120` 启动预检、纯 CPU 护栏测试与数值可复现基线
 
-所有优化阶段均以 43 层贪婪解码结果逐位一致作为准入门槛：
+每次运行前均通过快速失败的硬件/存储/指纹预检，所有优化阶段以 43 层贪婪解码逐位一致作为准入门槛：
+
+- **启动预检（`arch_preflight.rs`、`v4_state.rs`、`cublas_exact.rs`）**：
+  - 默认在启动期校验 GPU Compute Capability `>= sm_120`（Blackwell），避免默认 `sm_120` PTX 在旧卡上触发不透明驱动报错；若在其他架构实验，需使用 `--arch sm_<XY>` 重新构建并显式设置 `COLIBRI_ALLOW_UNVERIFIED_ARCH=1`。
+  - 强制校验权重位于 WSL 原生块设备 `ext4`（拒绝 `/mnt/c`、`/mnt/d`、DrvFS/9p、符号链接与分片字节漂移），并锁定 `libcublas.so.12.8.5.5` 版本号（`120805`）与 SHA-256 指纹。
+- **零 GPU 纯 CPU 护栏测试与防漂移验证（`9999d6c`）**：
+  - `tests/cpu_guardrails.rs` + `tests/v4_chat.rs` 支持在无 GPU 环境下通过 `--no-default-features` 验证 `V4Spec` 模型几何、ext4 存储安全、FP4 布局、cuBLAS SHA-256 锁定、服务帧协议、对话模板与 `sm_120` 启动预检。
+  - `tools/verify/identity.py` 与 `tools/test_harness_scripts.py` 实现二进制 SHA-256、Git 状态与声明式 A/B 臂差异的防漂移采集比对，已接入 `serve_arm.sh`、`verify_delivery_arm.sh`、`verify_baseline.py`、`outputs_match.py` 及 CI（`rust-preflight.yml`）。
 
 ```text
 argmax                 55222
@@ -90,7 +97,7 @@ fp4_accum              block32
 final_head             gpu_bf16_resident（默认） | canonical_cpu_streamed_bf16（cpu 臂）
 ```
 
-由 `verify_baseline.py`（配合 `COLIBRI_V4_FLASH_FINAL_HEAD_ARM=cpu`）与 `outputs_match.py` 逐 token 校验的 8 步 `hidden_bf16_digest` 链：
+由 `verify_baseline.py`（默认同时兼容 `gpu_bf16_resident` 与 `canonical_cpu_streamed_bf16`，可用 `--final-head <label>` 锁定单一臂）与 `outputs_match.py` 逐 token 校验的 8 步 `hidden_bf16_digest` 链：
 
 ```text
 5ed8bf88beae3cfe, 316e5495ca424b39, a521547b2586e458, 1963dfeaaf30264c,
@@ -99,7 +106,14 @@ b970da7913a57a1c, 12c6b45cecf9d53b, e0f441542fa53991, 69ed859929ee9042
 
 - **长上下文逐位等价**：`260-tok + 8-step`（`2×128+4`）已与串行 host 参考链完成 `263/263` tok × `43` 层 `100%` bit-exact 验证；Live 3 轮中文 SSE（`>256` 上下文）逐 token 与全关基线 `100%` 一致。
 - **关于 `sm_120` 与官方 TileLang FP4 的说明**：在消费级 Blackwell（`sm_120`）上，官方 TileLang 0.1.8 FP4 内核存在跨次运行不一致；将官方 oracle 升级至 TileLang 0.1.14 后，双方首步 argmax 均对齐到 `55222`（第 0–7 层逐位一致，第 8 层 `route_weight_bits` 首次分叉）。早期 Ada `sm_89` 的 `43/43` 对齐记录保存在[归档 README](docs/archive/README.sm89-12gb-rtx4080.zh-CN.md)。
-- **移除 `DSpark` 投机解码臂（`2026-10-01`）**：设置 `COLIBRI_V4_FLASH_DSPARK` 将显式报错，详见 [`docs/experiments/2026-09-18-sm120-dspark-acceptance.md`](docs/experiments/2026-09-18-sm120-dspark-acceptance.md)。
+- **移除 `DSpark` 投机解码臂（`2026-10-01`，commit `93423d8`）**：设置 `COLIBRI_V4_FLASH_DSPARK` 将显式报错，详见 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#5-当前已知边界后续演进入口)。
+
+## 当前已知边界
+
+1. **单槽位串行服务（`kv_slots = 1`）**：本地服务进程当前仅接受 `cache_slot == 0`，并发 HTTP 请求由 `c/openai_server.py` 排队串行处理，尚未支持多请求并发批处理（continuous batching）。
+2. **仅支持纯贪婪解码（`temperature = 0.0`）**：`v4_serve` 强制校验 `temperature == 0.0` 且 `0.0 <= top_p <= 1.0`，非零温度采样尚未接入。
+3. **暂不支持 Grammar 约束与 Tool Calling**：`grammar_bytes > 0` 会被服务内核显式拒绝（`DSPARK_AND_GRAMMAR_DEFERRED`），`DSpark` 投机解码臂已移除且不再支持。
+4. **存储、cuBLAS 与架构硬约束**：权重目录必须位于 WSL 原生块设备 `ext4` 上（拒绝 `/mnt/c`、`/mnt/d`、DrvFS/9p、符号链接与分片字节漂移）；精确 GEMM 路径锁定 `libcublas.so.12.8.5.5`（`120805` + SHA-256）；启动预检默认要求 `>= sm_120`，其他架构实验需使用 `--arch sm_<XY>` 重新构建并设置 `COLIBRI_ALLOW_UNVERIFIED_ARCH=1`。
 
 ## 快速开始
 
@@ -123,14 +137,24 @@ cargo oxide doctor
 ./run-identified.sh build --arch sm_120 -- --release -p colibri-cuda
 ```
 
-### 2. CLI 生成与数值基线校验
+### 2. CLI 生成、数值基线校验与纯 CPU 护栏测试
 
-使用默认启动脚本执行 8 步贪婪解码（若运行旧版 `verify_baseline.py` 校验 `canonical_cpu_streamed_bf16`，可显式指定 `COLIBRI_V4_FLASH_FINAL_HEAD_ARM=cpu`）：
+使用默认启动脚本执行 8 步贪婪解码并直接校验黄金基线（`verify_baseline.py` 默认同时接受 `gpu_bf16_resident` 与 `canonical_cpu_streamed_bf16`；若需锁定 CPU 臂可加 `--final-head canonical_cpu_streamed_bf16`）：
 
 ```bash
 COLIBRI_V4_RESULT_JSONL="$PWD/flash-result.jsonl" ./colibri-cuda/tools/run_flash_cli.sh
+python3 colibri-cuda/tools/verify/verify_baseline.py "$PWD/flash-result.jsonl"
+
+# 可选：显式校验 CPU 流式 Final Head 臂
 COLIBRI_V4_FLASH_FINAL_HEAD_ARM=cpu COLIBRI_V4_RESULT_JSONL="$PWD/flash-cpu-check.jsonl" ./colibri-cuda/tools/run_flash_cli.sh
-python3 colibri-cuda/tools/verify/verify_baseline.py "$PWD/flash-cpu-check.jsonl"
+python3 colibri-cuda/tools/verify/verify_baseline.py --final-head canonical_cpu_streamed_bf16 "$PWD/flash-cpu-check.jsonl"
+```
+
+无 GPU 环境下运行纯 CPU 护栏集成测试与工具链单测：
+
+```bash
+RUSTC_WRAPPER="$PWD/rustc-human-wrapper.sh" cargo test --locked -p colibri-cuda --no-default-features --test v4_chat --test cpu_guardrails
+python3 -m unittest discover -s colibri-cuda/tools -p 'test_*.py' -v
 ```
 
 <details>
@@ -141,10 +165,13 @@ python3 colibri-cuda/tools/verify/verify_baseline.py "$PWD/flash-cpu-check.jsonl
 | `COLIBRI_V4_MAX_CONTEXT` | `8192` | 统一最大上下文长度（按显存预算支持 `32768+`，保留 `KV_WINDOW = 128` 滑动窗语义） |
 | `COLIBRI_V4_PREFIX_CACHE_MIB` | `512` | `PrefixKvCache` 主机内存字节预算（MiB，`0` 为关闭） |
 | `COLIBRI_V4_VRAM_EXPERT_CACHE_SLOTS` | `auto` | VRAM L1 路由专家缓存槽位（`auto` 在 16 GB 卡自动分配 `~440–476` 槽；`0` 关闭；`<N>` 指定上限） |
-| `COLIBRI_V4_CROSS_LAYER_PREFETCH` | `1` | 跨层路由前瞻预取至 `76.5 MiB` 锁页主机池（`1` 开，`0` 关） |
-| `COLIBRI_V4_VRAM_HEADROOM_MIB` | `1024` | `FlashVramBudget` 保留的显存安全余量（MiB） |
+| `COLIBRI_V4_CROSS_LAYER_PREFETCH` | `1`（`hash_only`） | `L0..2` 确定性 `tid2eid` 预取至 `76.5 MiB` 锁页主机池（`1`/`true`/`on`/`hash_only` 开，`0`/`false`/`off` 关；`L3..42` Predictor B 已切除） |
+| `COLIBRI_V4_PREFETCH_CAP` | `6` | `L0..2` 每层确定性预取专家上限（`0..=6`） |
+| `COLIBRI_V4_VRAM_HEADROOM_MIB` | `1024` | `FlashVramBudget` 保留的显存安全余量（MiB，统一覆盖固定权重、Final Head、KV 与 L1 缓存） |
 | `COLIBRI_V4_FIXED_RESIDENT_GIB` | `10` | 43 层固定权重显存常驻上限（设 `0` 关闭常驻，峰值可压回约 `1.8 GB`） |
 | `COLIBRI_V4_FLASH_FINAL_HEAD_ARM` | `gpu_bf16` | Final Head 执行臂（`gpu_bf16` 常驻 `1.01 GiB`，`~5.6–6.2 ms/step`；`cpu` 为流式 BF16） |
+| `COLIBRI_ALLOW_UNVERIFIED_ARCH` | 未设（`0`） | 设为 `1`（并配合 `--arch sm_<XY>` 重新构建）可跳过 `>= sm_120` 启动架构预检 |
+| `COLIBRI_FIRST_TOKEN_TIMEOUT_S` | `600` | `c/openai_server.py` 网关首 token 超时阈值（秒），避免长冷盘 Prefill 被过早 `CANCEL` |
 
 直接调用二进制示例：
 
@@ -189,11 +216,12 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 | 路径 | 职责说明 |
 | --- | --- |
-| [`rust/colibri-cuda/`](rust/colibri-cuda/) | 面向 `sm_120` 的 `DeepSeek-V4-Flash-0731` Rust + `cuda-oxide` 主推理引擎（含 `vram_expert_cache.rs` 与 `expert_prefetch.rs`） |
-| [`rust/colibri-cuda/tools/`](rust/colibri-cuda/tools/) | CLI 与服务启动脚本（`run_flash_cli.sh`、`run_flash_serve.sh`）、A/B 评测脚本及数值校验工具（`verify/`） |
+| [`rust/colibri-cuda/`](rust/colibri-cuda/) | 面向 `sm_120` 的 `DeepSeek-V4-Flash-0731` Rust + `cuda-oxide` 主推理引擎（含 `vram_expert_cache.rs`、`expert_prefetch.rs`、`arch_preflight.rs`、`tests/cpu_guardrails.rs`，模块地图见 [`MODULE_LAYOUT.md`](rust/colibri-cuda/MODULE_LAYOUT.md)） |
+| [`rust/colibri-cuda/tools/`](rust/colibri-cuda/tools/) | CLI 与服务启动脚本（`run_flash_cli.sh`、`run_flash_serve.sh`）、同批 A/B 验收脚本（`verify_delivery_arm.sh`）、防漂移身份校验（`verify/identity.py`）、数值校验（`verify/`）与工具单测（`test_harness_scripts.py`） |
 | [`c/`](c/) | 上游 Colibri C/CUDA 引擎与 [`openai_server.py`](c/openai_server.py) OpenAI 兼容 HTTP SSE 网关 |
 | [`tools/download_modelscope_0731.py`](tools/download_modelscope_0731.py) | 支持断点续传与 SHA-256 校验的 `Flash-0731` ModelScope 权重下载脚本 |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 端到端调用链、16 GB 显存预算与数据搬运架构说明 |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 端到端调用链、16 GB 显存预算、黄金数值基线与当前已知边界说明 |
+| [`docs/commit-6634a71-changes.html`](docs/commit-6634a71-changes.html) | 交互式改动示意图与 RTX 5060 Ti 真机三臂消融报告（记录 P0 加固与 `L3..42` Predictor B 切除） |
 | [`docs/experiments/`](docs/experiments/) | RTX 5060 Ti（`sm_120`）上的全套实测优化记录与消融实验数据 |
 
 ## 许可证与致谢

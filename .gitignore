@@ -46,6 +46,7 @@ stats*.txt
 *.log
 /docs/*.md
 !/docs/ARCHITECTURE.md
+!/docs/RELEASE_v0.1.0_READY.md
 /docs/research/
 /docs/assets/readme/data/
 
