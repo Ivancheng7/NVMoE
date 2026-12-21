@@ -134,7 +134,10 @@ jobs:
           (cd artifacts && sha256sum colibri-*) > artifacts/SHA256SUMS.txt
           cat artifacts/SHA256SUMS.txt
           # Extract the latest version section from CHANGELOG
-          NOTES=$(awk "/^## \\[${TAG#v}\\]/{found=1;next} /^## \\[/{if(found)exit} found{print}" CHANGELOG.md)
+          NOTES=""
+          if [ -f CHANGELOG.md ]; then
+            NOTES=$(awk "/^## \\[${TAG#v}\\]/{found=1;next} /^## \\[/{if(found)exit} found{print}" CHANGELOG.md || true)
+          fi
           if [ -z "$NOTES" ]; then
             NOTES="Release ${TAG}"
           fi
